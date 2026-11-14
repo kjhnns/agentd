@@ -327,6 +327,7 @@ func serve(args []string) {
 
 	bus := eventbus.New()
 	logPath := filepath.Join(cfg.Server.StateDir, "runlog.jsonl")
+	runlog.Rotate(logPath)
 	rl, err := runlog.Open(logPath)
 	if err != nil {
 		log.Fatalf("runlog: %v", err)
