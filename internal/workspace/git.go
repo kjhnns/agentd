@@ -177,10 +177,10 @@ func (w *Workspace) GitCommitAll(msg string) (string, error) {
 	if err != nil || out == "" {
 		return "", err
 	}
-	return w.commitStatus(msg, out)
+	return w.commitStatus(msg, out, false)
 }
 
-func (w *Workspace) commitStatus(msg, status string) (string, error) {
+func (w *Workspace) commitStatus(msg, status string, summarize bool) (string, error) {
 	_, untracked := statusPaths(status)
 	nested, err := w.nestedRepos(untracked)
 	if err != nil {
@@ -198,6 +198,13 @@ func (w *Workspace) commitStatus(msg, status string) (string, error) {
 		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
 			return "", err
 		}
+	}
+	if summarize {
+		staged, err := w.git("diff", "--cached", "--name-only", "-z")
+		if err != nil {
+			return "", err
+		}
+		msg += ": " + summarizeChanges(strings.Split(strings.TrimSuffix(staged, "\x00"), "\x00"))
 	}
 	if _, err := w.git("commit", "-m", msg); err != nil {
 		return "", err
@@ -221,8 +228,7 @@ func (w *Workspace) AutoCommit(prefix string) (string, error) {
 	if err != nil || out == "" {
 		return "", err
 	}
-	paths, _ := statusPaths(out)
-	return w.commitStatus(prefix+": "+summarizeChanges(paths), out)
+	return w.commitStatus(prefix, out, true)
 }
 
 // summarizeChanges builds a compact, informative commit subject from changed

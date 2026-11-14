@@ -119,6 +119,10 @@ func TestAutoCommitSkipsNestedEmptyRepo(t *testing.T) {
 	if err != nil || out != "updated handoff" {
 		t.Fatalf("committed content=%q err=%v", out, err)
 	}
+	subject, err := w.git("log", "-1", "--pretty=%s")
+	if err != nil || subject != "turn: context.md\n" {
+		t.Fatalf("commit subject=%q err=%v", subject, err)
+	}
 	out, err = w.git("ls-files", "--stage", "work")
 	if err != nil || out != "" {
 		t.Fatalf("nested repo staged: %q, %v", out, err)
