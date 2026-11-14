@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -18,32 +19,33 @@ import (
 
 // Server is the [server] table.
 type Server struct {
-	Bind      string // e.g. "127.0.0.1:8787"
-	APIBearer string // bearer token gating the local API
-	StateDir  string // durable state dir (run-log, etc.)
+	Bind      string `conf:"bind"`       // e.g. "127.0.0.1:8787"
+	APIBearer string `conf:"api_bearer"` // bearer token gating the local API
+	StateDir  string `conf:"state_dir"`  // durable state dir (run-log, etc.)
 	// PublicBind is an OPTIONAL second listener that serves ONLY the public
 	// routes (today: the watch channel under /watch/, gated by its own token).
 	// Meant for a tailnet address that a public HTTPS proxy forwards to; the
 	// code-executing API never appears on it. "" = off.
-	PublicBind string
+	PublicBind string `conf:"public_bind"`
 }
 
 // Harness is one [[harness]] entry.
 type Harness struct {
-	Bin             string // optional CLI executable path; defaults to the backend command
-	Kind            string // "claude-code", "codex", ...
-	Model           string // per-session default model (optional)
-	Cwd             string // default working dir for sessions
-	SkipPermissions bool   // bypass the harness's own tool-approval prompts
-	PromptDir       string // claude-code: pass the system prompt through a 0600 file in this dir, not argv
+	Bin             string `conf:"bin"`              // optional CLI executable path; defaults to the backend command
+	Kind            string `conf:"kind"`             // "claude-code", "codex", ...
+	Model           string `conf:"model"`            // per-session default model (optional)
+	Cwd             string `conf:"cwd"`              // default working dir for sessions
+	SkipPermissions bool   `conf:"skip_permissions"` // bypass the harness's own tool-approval prompts
+	PromptDir       string `conf:"prompt_dir"`       // claude-code: pass the system prompt through a 0600 file in this dir, not argv
 }
 
 // Workspace is the [workspace] table: where agent workspaces live and which
 // one sessions use by default. See internal/workspace.
 type Workspace struct {
-	Root          string // dir holding workspaces; default ~/.agentd/workspaces
-	Default       string // workspace name used when a session names none; default "default"
-	GitAutocommit bool   // commit workspace changes after each completed turn (default true)
+	Root          string `conf:"root"`           // dir holding workspaces; default ~/.agentd/workspaces
+	Default       string `conf:"default"`        // workspace name used when a session names none; default "default"
+	GitAutocommit bool   `conf:"git_autocommit"` // commit workspace changes after each completed turn (default true)
+	HandoffKiB    int    `conf:"handoff_kib"`    // context.md injection budget in KiB (4..64; default 32)
 }
 
 // Session is the [session] table: the SESSION LIFECYCLE + CONTEXT-RESET tuning.
@@ -51,37 +53,37 @@ type Workspace struct {
 // a controlled RESET (checkpoint-flush -> teardown -> fresh re-hydrated process)
 // when a threshold trips. These are the config-tunable triggers + backstops.
 type Session struct {
-	ContextResetPressure float64       // reset when context pressure (0..1) crosses this after a turn (default 0.75)
-	IdleTimeout          time.Duration // a session idle this long is checkpoint-flushed + reclaimed (default 30m)
-	MaxTurns             int           // hard backstop: force a reset after this many turns (0 = off; default 200)
-	MaxWallclock         time.Duration // hard backstop: force a reset after this session age (0 = off; default 8h)
-	ContextWindow        int           // model context window (tokens) for real pressure (default 200000)
-	GCInterval           time.Duration // how often the sweeper enforces idle/dead reclaim (default 1m)
-	CheckpointTimeout    time.Duration // bound on the checkpoint-flush turn before teardown proceeds anyway (default 120s)
-	TurnTimeout          time.Duration // QUIET window on ONE inbound turn: abandoned after this long with NO progress event; progress resets it (default 15m)
-	TurnCeiling          time.Duration // absolute wallclock backstop on one turn, so the inactivity bound cannot make a runaway unkillable (default 2h; negative = off)
+	ContextResetPressure float64       `conf:"context_reset_pressure"` // reset when context pressure (0..1) crosses this after a turn (default 0.75)
+	IdleTimeout          time.Duration `conf:"idle_timeout"`           // a session idle this long is checkpoint-flushed + reclaimed (default 30m)
+	MaxTurns             int           `conf:"max_turns"`              // hard backstop: force a reset after this many turns (0 = off; default 200)
+	MaxWallclock         time.Duration `conf:"max_wallclock"`          // hard backstop: force a reset after this session age (0 = off; default 8h)
+	ContextWindow        int           `conf:"context_window"`         // model context window (tokens) for real pressure (default 200000)
+	GCInterval           time.Duration `conf:"gc_interval"`            // how often the sweeper enforces idle/dead reclaim (default 1m)
+	CheckpointTimeout    time.Duration `conf:"checkpoint_timeout"`     // bound on the checkpoint-flush turn before teardown proceeds anyway (default 120s)
+	TurnTimeout          time.Duration `conf:"turn_timeout"`           // QUIET window on ONE inbound turn: abandoned after this long with NO progress event; progress resets it (default 15m)
+	TurnCeiling          time.Duration `conf:"turn_ceiling"`           // absolute wallclock backstop on one turn, so the inactivity bound cannot make a runaway unkillable (default 2h; negative = off)
 	// SummaryBudget is the character budget of the LAST message of a reply, the
 	// part a wrist notification previews. Above it, the agent is asked to send
 	// the full answer first and a summary after it. 0 = off (one verbatim reply).
-	SummaryBudget int
+	SummaryBudget int `conf:"summary_budget"`
 }
 
 // Channel is one [[channel]] entry.
 type Channel struct {
-	Kind    string   // "telegram", "web", ...
-	Token   string   // literal, or "env:VAR" (resolve with ResolveToken)
-	Allow   []string // chat-id allowlist, server-enforced
-	Enabled bool     // default true; enabled=false parks the channel
-	Title   string   // web / watch channel: UI title
+	Kind    string   `conf:"kind"`    // "telegram", "web", ...
+	Token   string   `conf:"token"`   // literal, or "env:VAR" (resolve with ResolveToken)
+	Allow   []string `conf:"allow"`   // chat-id allowlist, server-enforced
+	Enabled bool     `conf:"enabled"` // default true; enabled=false parks the channel
+	Title   string   `conf:"title"`   // web / watch channel: UI title
 	// ShareSession (watch channel) routes wrist messages into the Telegram
 	// chat's session instead of a session of its own: one brain, two surfaces.
-	ShareSession bool
+	ShareSession bool `conf:"share_session"`
 	// Mirror (watch channel) echoes every wrist transcript and reply into the
 	// Telegram chat, so the phone keeps the record and pushes replies.
-	Mirror bool
+	Mirror bool `conf:"mirror"`
 	// Reactions toggles emoji progress feedback on the user's own inbound
 	// message (telegram: setMessageReaction 👀 -> ⚡ -> 👍 / 😱). Default true.
-	Reactions bool
+	Reactions bool `conf:"reactions"`
 }
 
 // Job is one [[job]] entry: a declaratively configured proactive job for the
@@ -89,26 +91,26 @@ type Channel struct {
 // task prompt; a job run is an ordinary harness turn on the workspace's warm
 // session.
 type Job struct {
-	Name      string // unique job name (also its id in the API/CLI)
-	Enabled   bool   // default true; enabled = false parks the job
-	Trigger   string // "schedule" (default)
-	Schedule  string // schedule spec: "@every 30m" | "@daily 07:00" | "M H DOM MON DOW"
-	TZ        string // IANA tz for @daily/cron (default: server local time)
-	Workspace string // target workspace ("" = the default workspace)
-	Prompt    string // the task told to the harness
-	Notify    string // "issues" (default) | "always" | "never"
+	Name      string `conf:"name"`      // unique job name (also its id in the API/CLI)
+	Enabled   bool   `conf:"enabled"`   // default true; enabled = false parks the job
+	Trigger   string `conf:"trigger"`   // "schedule" (default)
+	Schedule  string `conf:"schedule"`  // schedule spec: "@every 30m" | "@daily 07:00" | "M H DOM MON DOW"
+	TZ        string `conf:"tz"`        // IANA tz for @daily/cron (default: server local time)
+	Workspace string `conf:"workspace"` // target workspace ("" = the default workspace)
+	Prompt    string `conf:"prompt"`    // the task told to the harness
+	Notify    string `conf:"notify"`    // "issues" (default) | "always" | "never"
 }
 
 // Media is the [media] table: the CORE multimodal media capability
 // (internal/media). Channel-agnostic by design; channels only acquire bytes.
 type Media struct {
-	Enabled      bool          // default true; false parks all media handling
-	WhisperKey   string        // OpenAI API key: literal or "env:VAR" (ResolveToken)
-	WhisperModel string        // default "gpt-4o-transcribe" (OPS-81)
-	WhisperLang  string        // optional ISO-639-1 hint; "" = auto-detect
-	MaxFileMB    int           // per-file cap in MB (default 20)
-	Retention    time.Duration // media files older than this are swept (default 168h)
-	Dir          string        // storage override; empty = <default workspace>/work/media
+	Enabled      bool          `conf:"enabled"`       // default true; false parks all media handling
+	WhisperKey   string        `conf:"whisper_key"`   // OpenAI API key: literal or "env:VAR" (ResolveToken)
+	WhisperModel string        `conf:"whisper_model"` // default "gpt-4o-transcribe" (OPS-81)
+	WhisperLang  string        `conf:"whisper_lang"`  // optional ISO-639-1 hint; "" = auto-detect
+	MaxFileMB    int           `conf:"max_file_mb"`   // per-file cap in MB (default 20)
+	Retention    time.Duration `conf:"retention"`     // media files older than this are swept (default 168h)
+	Dir          string        `conf:"media_dir"`     // storage override; empty = <default workspace>/work/media
 }
 
 // DefaultMedia returns the built-in media settings applied when [media] is
@@ -124,13 +126,13 @@ func DefaultMedia() Media {
 
 // Config is the whole parsed file.
 type Config struct {
-	Server    Server
-	Workspace Workspace
-	Session   Session
-	Media     Media
-	Harness   []Harness
-	Channel   []Channel
-	Job       []Job
+	Server    Server    `conf:"server"`
+	Workspace Workspace `conf:"workspace"`
+	Session   Session   `conf:"session"`
+	Media     Media     `conf:"media"`
+	Harness   []Harness `conf:"harness"`
+	Channel   []Channel `conf:"channel"`
+	Job       []Job     `conf:"job"`
 }
 
 // DefaultSession returns the built-in session-lifecycle tuning applied when
@@ -169,11 +171,37 @@ func Load(path string) (*Config, error) {
 	return Parse(data)
 }
 
+// ParseError records a config error and its source location.
+type ParseError struct {
+	Line    int
+	Section string
+	Key     string
+	Err     error
+}
+
+func (e *ParseError) Error() string {
+	return fmt.Sprintf("config line %d: %v", e.Line, e.Err)
+}
+
+func (e *ParseError) Unwrap() error { return e.Err }
+
+// Diagnostic omits secret values and malformed source lines.
+func (e *ParseError) Diagnostic() string {
+	if e.Key == "" {
+		return fmt.Sprintf("config line %d: invalid section or key = value syntax", e.Line)
+	}
+	switch e.Key {
+	case "api_bearer", "token", "whisper_key":
+		return fmt.Sprintf("config line %d: invalid [%s] %s", e.Line, e.Section, e.Key)
+	}
+	return e.Error()
+}
+
 // Parse parses config bytes.
 func Parse(data []byte) (*Config, error) {
 	cfg := &Config{
 		Server:    Server{Bind: "127.0.0.1:8787", StateDir: "state"},
-		Workspace: Workspace{GitAutocommit: true}, // Root/Default resolved by workspace.NewStore
+		Workspace: Workspace{GitAutocommit: true, HandoffKiB: 32}, // Root/Default resolved by workspace.NewStore
 		Session:   DefaultSession(),
 		Media:     DefaultMedia(),
 	}
@@ -214,13 +242,18 @@ func Parse(data []byte) (*Config, error) {
 				curChannel = nil
 				section = "job"
 			default:
-				return nil, fmt.Errorf("config line %d: unknown array table [[%s]]", lineNo, name)
+				return nil, &ParseError{Line: lineNo, Section: name, Err: fmt.Errorf("unknown array table [[%s]]", name)}
 			}
 			continue
 		}
 		// Table header: [name]
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			section = strings.TrimSpace(line[1 : len(line)-1])
+			switch section {
+			case "server", "workspace", "session", "media":
+			default:
+				return nil, &ParseError{Line: lineNo, Section: section, Err: fmt.Errorf("unknown table [%s]", section)}
+			}
 			curHarness = nil
 			curChannel = nil
 			curJob = nil
@@ -229,12 +262,12 @@ func Parse(data []byte) (*Config, error) {
 		// key = value
 		eq := strings.IndexByte(line, '=')
 		if eq < 0 {
-			return nil, fmt.Errorf("config line %d: expected key = value, got %q", lineNo, line)
+			return nil, &ParseError{Line: lineNo, Section: section, Err: fmt.Errorf("expected key = value, got %q", line)}
 		}
 		key := strings.TrimSpace(line[:eq])
 		raw := strings.TrimSpace(line[eq+1:])
 		if err := assign(cfg, section, curHarness, curChannel, curJob, key, raw); err != nil {
-			return nil, fmt.Errorf("config line %d: %w", lineNo, err)
+			return nil, &ParseError{Line: lineNo, Section: section, Key: key, Err: err}
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -243,271 +276,104 @@ func Parse(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
-func assign(cfg *Config, section string, h *Harness, ch *Channel, j *Job, key, raw string) error {
-	switch section {
-	case "server":
-		s, err := asString(raw)
-		if err != nil {
-			return err
+// sectionFields indexes each section's keys from its field tags.
+var sectionFields = func() map[string]map[string]int {
+	tables := make(map[string]map[string]int)
+	t := reflect.TypeOf(Config{})
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		section := f.Type
+		if section.Kind() == reflect.Slice {
+			section = section.Elem()
 		}
-		switch key {
-		case "bind":
-			cfg.Server.Bind = s
-		case "api_bearer":
-			cfg.Server.APIBearer = s
-		case "public_bind":
-			cfg.Server.PublicBind = s
-		case "state_dir":
-			cfg.Server.StateDir = s
-		default:
-			return fmt.Errorf("unknown [server] key %q", key)
+		fields := make(map[string]int)
+		for j := 0; j < section.NumField(); j++ {
+			if key := section.Field(j).Tag.Get("conf"); key != "" {
+				fields[key] = j
+			}
 		}
-	case "workspace":
-		if key == "git_autocommit" {
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("git_autocommit: %w", err)
-			}
-			cfg.Workspace.GitAutocommit = b
-			return nil
-		}
-		s, err := asString(raw)
-		if err != nil {
-			return err
-		}
-		switch key {
-		case "root":
-			cfg.Workspace.Root = s
-		case "default":
-			cfg.Workspace.Default = s
-		default:
-			return fmt.Errorf("unknown [workspace] key %q", key)
-		}
-	case "session":
-		switch key {
-		case "context_reset_pressure":
-			f, err := asFloat(raw)
-			if err != nil {
-				return fmt.Errorf("context_reset_pressure: %w", err)
-			}
-			cfg.Session.ContextResetPressure = f
-		case "idle_timeout":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("idle_timeout: %w", err)
-			}
-			cfg.Session.IdleTimeout = d
-		case "max_turns":
-			n, err := asInt(raw)
-			if err != nil {
-				return fmt.Errorf("max_turns: %w", err)
-			}
-			cfg.Session.MaxTurns = int(n)
-		case "max_wallclock":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("max_wallclock: %w", err)
-			}
-			cfg.Session.MaxWallclock = d
-		case "context_window":
-			n, err := asInt(raw)
-			if err != nil {
-				return fmt.Errorf("context_window: %w", err)
-			}
-			cfg.Session.ContextWindow = int(n)
-		case "gc_interval":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("gc_interval: %w", err)
-			}
-			cfg.Session.GCInterval = d
-		case "checkpoint_timeout":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("checkpoint_timeout: %w", err)
-			}
-			cfg.Session.CheckpointTimeout = d
-		case "turn_timeout":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("turn_timeout: %w", err)
-			}
-			cfg.Session.TurnTimeout = d
-		case "turn_ceiling":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("turn_ceiling: %w", err)
-			}
-			cfg.Session.TurnCeiling = d
-		case "summary_budget":
-			n, err := asInt(raw)
-			if err != nil {
-				return fmt.Errorf("summary_budget: %w", err)
-			}
-			cfg.Session.SummaryBudget = int(n)
-		default:
-			return fmt.Errorf("unknown [session] key %q", key)
-		}
-	case "media":
-		switch key {
-		case "enabled":
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("enabled: %w", err)
-			}
-			cfg.Media.Enabled = b
-			return nil
-		case "max_file_mb":
-			n, err := asInt(raw)
-			if err != nil {
-				return fmt.Errorf("max_file_mb: %w", err)
-			}
-			cfg.Media.MaxFileMB = int(n)
-			return nil
-		case "retention":
-			d, err := asDuration(raw)
-			if err != nil {
-				return fmt.Errorf("retention: %w", err)
-			}
-			cfg.Media.Retention = d
-			return nil
-		}
-		s, err := asString(raw)
-		if err != nil {
-			return err
-		}
-		switch key {
-		case "whisper_key":
-			cfg.Media.WhisperKey = s
-		case "whisper_model":
-			cfg.Media.WhisperModel = s
-		case "whisper_lang":
-			cfg.Media.WhisperLang = s
-		case "media_dir":
-			cfg.Media.Dir = s
-		default:
-			return fmt.Errorf("unknown [media] key %q", key)
-		}
-	case "harness":
-		if key == "skip_permissions" {
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("skip_permissions: %w", err)
-			}
-			h.SkipPermissions = b
-			return nil
-		}
-		s, err := asString(raw)
-		if err != nil {
-			return err
-		}
-		switch key {
-		case "bin":
-			h.Bin = s
-		case "kind":
-			h.Kind = s
-		case "model":
-			h.Model = s
-		case "cwd":
-			h.Cwd = s
-		case "prompt_dir":
-			h.PromptDir = s
-		default:
-			return fmt.Errorf("unknown [[harness]] key %q", key)
-		}
-	case "channel":
-		switch key {
-		case "enabled":
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("enabled: %w", err)
-			}
-			ch.Enabled = b
-			return nil
-		case "reactions":
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("reactions: %w", err)
-			}
-			ch.Reactions = b
-			return nil
-		case "share_session":
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("share_session: %w", err)
-			}
-			ch.ShareSession = b
-			return nil
-		case "mirror":
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("mirror: %w", err)
-			}
-			ch.Mirror = b
-			return nil
-		case "allow":
-			arr, err := asStringArray(raw)
-			if err != nil {
-				return err
-			}
-			ch.Allow = arr
-			return nil
-		}
-		s, err := asString(raw)
-		if err != nil {
-			return err
-		}
-		switch key {
-		case "kind":
-			switch s {
-			case "telegram", "web", "watch":
-				ch.Kind = s
-			default:
-				return fmt.Errorf("unknown channel kind %q (want telegram, web or watch)", s)
-			}
-		case "token":
-			ch.Token = s
-		case "title":
-			ch.Title = s
-		default:
-			return fmt.Errorf("unknown [[channel]] key %q", key)
-		}
-	case "job":
-		switch key {
-		case "enabled":
-			b, err := asBool(raw)
-			if err != nil {
-				return fmt.Errorf("enabled: %w", err)
-			}
-			j.Enabled = b
-			return nil
-		}
-		s, err := asString(raw)
-		if err != nil {
-			return err
-		}
-		switch key {
-		case "name":
-			j.Name = s
-		case "trigger":
-			j.Trigger = s
-		case "schedule":
-			j.Schedule = s
-		case "tz":
-			j.TZ = s
-		case "workspace":
-			j.Workspace = s
-		case "prompt":
-			j.Prompt = s
-		case "notify":
-			j.Notify = s
-		default:
-			return fmt.Errorf("unknown [[job]] key %q", key)
-		}
-	default:
-		return fmt.Errorf("key %q outside a known section", key)
+		tables[f.Tag.Get("conf")] = fields
 	}
+	return tables
+}()
+
+// valueHooks keep per-key rules beside the field table.
+var valueHooks = map[string]func(reflect.Value) error{
+	"channel.kind": func(v reflect.Value) error {
+		switch v.String() {
+		case "telegram", "web", "watch":
+			return nil
+		default:
+			return fmt.Errorf("unknown channel kind %q (want telegram, web or watch)", v.String())
+		}
+	},
+	"workspace.handoff_kib": func(v reflect.Value) error {
+		if v.Int() < 4 || v.Int() > 64 {
+			return fmt.Errorf("handoff_kib must be between 4 and 64")
+		}
+		return nil
+	},
+}
+
+func assign(cfg *Config, section string, h *Harness, ch *Channel, j *Job, key, raw string) error {
+	targets := map[string]any{
+		"server": &cfg.Server, "workspace": &cfg.Workspace,
+		"session": &cfg.Session, "media": &cfg.Media,
+		"harness": h, "channel": ch, "job": j,
+	}
+	target, ok := targets[section]
+	if !ok {
+		return fmt.Errorf("key %q outside a known section [%s]", key, section)
+	}
+	label := "[" + section + "]"
+	if section == "harness" || section == "channel" || section == "job" {
+		label = "[" + label + "]"
+	}
+	i, ok := sectionFields[section][key]
+	if !ok {
+		return fmt.Errorf("unknown %s key %q", label, key)
+	}
+	v := reflect.ValueOf(target)
+	if v.IsNil() {
+		return fmt.Errorf("key %q requires %s", key, label)
+	}
+	field := v.Elem().Field(i)
+	value, err := parseValue(field.Type(), raw)
+	if err != nil {
+		if field.Kind() == reflect.String || field.Kind() == reflect.Slice {
+			return err
+		}
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	parsed := reflect.ValueOf(value).Convert(field.Type())
+	if hook := valueHooks[section+"."+key]; hook != nil {
+		if err := hook(parsed); err != nil {
+			return err
+		}
+	}
+	field.Set(parsed)
 	return nil
+}
+
+func parseValue(t reflect.Type, raw string) (any, error) {
+	if t == reflect.TypeOf(time.Duration(0)) {
+		return asDuration(raw)
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return asString(raw)
+	case reflect.Bool:
+		return asBool(raw)
+	case reflect.Int, reflect.Int64:
+		return asInt(raw)
+	case reflect.Float64:
+		return asFloat(raw)
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.String {
+			return asStringArray(raw)
+		}
+	}
+	return nil, fmt.Errorf("unsupported config type %s", t)
 }
 
 // stripComment removes a trailing "# ..." comment that is not inside a string.

@@ -41,9 +41,10 @@ import (
 
 // Workspace is one agent home directory rooted at Root.
 type Workspace struct {
-	Name    string // directory basename, e.g. "default"
-	Root    string // absolute path of the workspace root
-	gitRepo atomic.Bool
+	Name         string // directory basename, e.g. "default"
+	Root         string // absolute path of the workspace root
+	gitRepo      atomic.Bool
+	handoffBytes int
 }
 
 // Path helpers. All content lives under Root.
@@ -160,10 +161,15 @@ func writeIfAbsent(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o644)
 }
 
-// maxSectionBytes caps each injected section so a runaway instruction file or
-// handoff cannot blow the context budget. The memory CORPUS is never injected
-// at all (index-in, pages-on-demand); this cap guards the three small parts.
+// maxSectionBytes caps instructions and the memory index, and defaults the handoff budget.
 const maxSectionBytes = 32 * 1024
+
+func (w *Workspace) handoffBudget() int {
+	if w.handoffBytes > 0 {
+		return w.handoffBytes
+	}
+	return maxSectionBytes
+}
 
 // ComposeSystemPrompt builds the injected system prompt for a session started
 // in this workspace: root instructions + memory INDEX + current handoff. It is
@@ -172,15 +178,15 @@ const maxSectionBytes = 32 * 1024
 // them on demand (see package comment). The optional root filename identifies
 // instructions the harness loads natively.
 func (w *Workspace) ComposeSystemPrompt(nativeRootFile ...string) (string, error) {
-	instr, err := readSection(w.AgentsMD())
+	instr, err := readSection(w.AgentsMD(), maxSectionBytes)
 	if err != nil {
 		return "", fmt.Errorf("workspace %s: %w", w.Name, err)
 	}
-	index, err := readSection(w.IndexMD())
+	index, err := readSection(w.IndexMD(), maxSectionBytes)
 	if err != nil {
 		return "", fmt.Errorf("workspace %s: %w", w.Name, err)
 	}
-	handoff, err := readSection(w.ContextMD())
+	handoff, err := readSection(w.ContextMD(), w.handoffBudget())
 	if err != nil {
 		// A missing handoff is not fatal; treat as empty.
 		handoff = "(no handoff recorded)"
@@ -214,17 +220,17 @@ func (w *Workspace) ComposeSystemPrompt(nativeRootFile ...string) (string, error
 	return b.String(), nil
 }
 
-func readSection(path string) (string, error) {
+func readSection(path string, budget int) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	truncated := len(data) > maxSectionBytes
+	truncated := len(data) > budget
 	if truncated {
-		cut := sectionBoundary(data)
+		cut := sectionBoundary(data, budget)
 		if cut == 0 {
 			// One line longer than the budget: cut at a rune boundary.
-			cut = maxSectionBytes
+			cut = budget
 			for cut > 0 && !utf8.RuneStart(data[cut]) {
 				cut--
 			}
@@ -244,8 +250,8 @@ func readSection(path string) (string, error) {
 }
 
 // sectionBoundary keeps complete lines within the injection budget.
-func sectionBoundary(data []byte) int {
-	limit := min(len(data), maxSectionBytes)
+func sectionBoundary(data []byte, budget int) int {
+	limit := min(len(data), budget)
 	return bytes.LastIndexByte(data[:limit], '\n') + 1
 }
 
@@ -254,8 +260,9 @@ func sectionBoundary(data []byte) int {
 // Store resolves workspace names to directories under Root
 // (default ~/.agentd/workspaces), with a configurable default name.
 type Store struct {
-	Root    string // dir containing one subdir per workspace
-	Default string // workspace used when a session names none; "default" if empty
+	Root         string // dir containing one subdir per workspace
+	Default      string // workspace used when a session names none; "default" if empty
+	handoffBytes int
 }
 
 // DefaultRoot returns ~/.agentd/workspaces.
@@ -268,14 +275,27 @@ func DefaultRoot() string {
 }
 
 // NewStore builds a Store, applying defaults for empty fields.
-func NewStore(root, def string) *Store {
+func NewStore(root, def string, options ...func(*Store)) *Store {
 	if root == "" {
 		root = DefaultRoot()
 	}
 	if def == "" {
 		def = "default"
 	}
-	return &Store{Root: root, Default: def}
+	s := &Store{Root: root, Default: def}
+	for _, option := range options {
+		option(s)
+	}
+	return s
+}
+
+// WithHandoffKiB sets the handoff budget. Invalid values leave the default in place.
+func WithHandoffKiB(kib int) func(*Store) {
+	return func(s *Store) {
+		if kib >= 4 && kib <= 64 {
+			s.handoffBytes = kib * 1024
+		}
+	}
 }
 
 // Path returns the directory for a named workspace ("" means the default).
@@ -289,7 +309,12 @@ func (s *Store) Path(name string) string {
 // Resolve loads a named workspace ("" means the default). It fails if the
 // workspace does not exist.
 func (s *Store) Resolve(name string) (*Workspace, error) {
-	return Load(s.Path(name))
+	w, err := Load(s.Path(name))
+	if err != nil {
+		return nil, err
+	}
+	w.handoffBytes = s.handoffBytes
+	return w, nil
 }
 
 // Ensure loads a named workspace, scaffolding it first if absent, so the
@@ -301,5 +326,5 @@ func (s *Store) Ensure(name string) (*Workspace, error) {
 			return nil, err
 		}
 	}
-	return Load(p)
+	return s.Resolve(name)
 }

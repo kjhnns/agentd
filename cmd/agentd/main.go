@@ -48,12 +48,14 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		serve(os.Args[1:])
+		os.Exit(checkConfig(os.Args[1:], os.Stdout, os.Stderr, true))
 		return
 	}
 	switch os.Args[1] {
 	case "serve":
-		serve(os.Args[2:])
+		os.Exit(checkConfig(os.Args[2:], os.Stdout, os.Stderr, true))
+	case "check-config":
+		os.Exit(checkConfig(os.Args[2:], os.Stdout, os.Stderr, false))
 	case "chat":
 		os.Exit(cli.Chat(os.Args[2:], os.Stdout, os.Stderr, os.Stdin))
 	case "run":
@@ -67,7 +69,8 @@ func main() {
 	case "jobs":
 		os.Exit(cli.Jobs(os.Args[2:], os.Stdout, os.Stderr))
 	case "-h", "--help", "help":
-		fmt.Println("usage: agentd [serve|chat|run|sessions|init-workspace|memory|jobs] [flags]")
+		fmt.Println("usage: agentd [serve|check-config|chat|run|sessions|init-workspace|memory|jobs] [flags]")
+		fmt.Println("  check-config -config PATH          validate a config without starting the daemon")
 		fmt.Println("  chat                               interactive REPL against the RUNNING daemon")
 		fmt.Println("  run \"<prompt>\"                     one-shot turn for scripts (answer on stdout)")
 		fmt.Println("  sessions                           list the daemon's live sessions")
@@ -75,7 +78,7 @@ func main() {
 		fmt.Println("  memory index|links|add|get [...]   maintain a workspace's memory wiki")
 		fmt.Println("  jobs list|run <name>|runs <name>   inspect and fire scheduler jobs (talks to the running daemon)")
 	default:
-		serve(os.Args[1:])
+		os.Exit(checkConfig(os.Args[1:], os.Stdout, os.Stderr, true))
 	}
 }
 
@@ -224,6 +227,94 @@ func memoryCmd(args []string) {
 	}
 }
 
+// checkConfig validates both command paths before serve opens state or listeners.
+func checkConfig(args []string, stdout, stderr io.Writer, start bool) int {
+	name := "check-config"
+	if start {
+		name = "serve"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "config.toml", "path to config.toml")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 1
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, name+": unexpected positional arguments")
+		return 1
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		message := err.Error()
+		if parseErr, ok := err.(*config.ParseError); ok {
+			message = parseErr.Diagnostic()
+		}
+		fmt.Fprintln(stderr, strings.ReplaceAll(message, "\n", " "))
+		return 1
+	}
+	// Diagnostics never include configured credentials, including env values.
+	secrets := []string{cfg.Server.APIBearer, cfg.Media.WhisperKey}
+	for _, c := range cfg.Channel {
+		secrets = append(secrets, c.Token)
+	}
+	report := func(message string) {
+		for _, secret := range secrets {
+			for _, value := range []string{secret, config.ResolveToken(secret)} {
+				if value != "" {
+					message = strings.ReplaceAll(message, value, "[redacted]")
+				}
+			}
+		}
+		fmt.Fprintln(stderr, strings.ReplaceAll(message, "\n", " "))
+	}
+	var problems []string
+	if _, err := configuredHarness(cfg); err != nil {
+		problems = append(problems, err.Error())
+	}
+	seen := make(map[string]bool)
+	for _, job := range cfg.Job {
+		if seen[job.Name] {
+			problems = append(problems, fmt.Sprintf("scheduler: duplicate job name %q", job.Name))
+		}
+		seen[job.Name] = true
+		if _, err := scheduler.FromConfig([]config.Job{job}); err != nil {
+			problems = append(problems, "jobs config: "+err.Error())
+		}
+	}
+	for _, c := range cfg.Channel {
+		if !c.Enabled {
+			continue
+		}
+		switch c.Kind {
+		case "telegram", "web", "watch":
+		default:
+			problems = append(problems, fmt.Sprintf("agentd: unknown channel kind %q", c.Kind))
+		}
+	}
+	if config.ResolveToken(cfg.Server.APIBearer) == "" {
+		if start {
+			problems = append(problems, "agentd: [server] api_bearer resolves to empty; refusing to start an unauthenticated API (set a literal or env:VAR)")
+		} else {
+			report("note: [server] api_bearer resolves to empty; the service environment must supply it")
+		}
+	}
+	for _, problem := range problems {
+		report(problem)
+	}
+	if len(problems) > 0 {
+		return 1
+	}
+	if start {
+		serve(args)
+	} else {
+		fmt.Fprintln(stdout, "ok")
+	}
+	return 0
+}
+
 func serve(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	cfgPath := fs.String("config", "config.toml", "path to config.toml")
@@ -288,7 +379,7 @@ func serve(args []string) {
 	// Workspaces: every session is homed in a workspace (cwd = workspace root,
 	// composed injection via --append-system-prompt). See internal/workspace.
 	mgr.Reply = session.ReplyPolicy{SummaryBudget: cfg.Session.SummaryBudget}
-	mgr.Workspaces = workspace.NewStore(cfg.Workspace.Root, cfg.Workspace.Default)
+	mgr.Workspaces = workspace.NewStore(cfg.Workspace.Root, cfg.Workspace.Default, workspace.WithHandoffKiB(cfg.Workspace.HandoffKiB))
 	mgr.GitAutoCommit = cfg.Workspace.GitAutocommit
 	log.Printf("agentd: harness=%s skip_permissions=%v workspaces=%s default=%q git_autocommit=%v",
 		adapter.Name(), mgr.SkipPermissions, mgr.Workspaces.Root, mgr.Workspaces.Default, mgr.GitAutoCommit)

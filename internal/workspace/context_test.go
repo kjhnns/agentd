@@ -2,8 +2,10 @@ package workspace
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -30,7 +32,7 @@ func TestRotateContext(t *testing.T) {
 			if err != nil || before != after {
 				t.Fatalf("injection changed after rotation: %v", err)
 			}
-			cut := sectionBoundary(data)
+			cut := sectionBoundary(data, maxSectionBytes)
 			live, err := os.ReadFile(w.ContextMD())
 			if err != nil || !bytes.Equal(live, data[:cut]) {
 				t.Fatalf("wrong live prefix: %v", err)
@@ -101,5 +103,89 @@ func TestRotateContextKeepsAFileWithoutLineBoundary(t *testing.T) {
 	}
 	if archives, _ := filepath.Glob(filepath.Join(w.Root, "context-archive", "*.md")); len(archives) != 0 {
 		t.Fatalf("unexpected archive: %v", archives)
+	}
+}
+
+func TestStoreHandoffBudget(t *testing.T) {
+	for _, kib := range []int{0, 16} {
+		t.Run(fmt.Sprintf("%dKiB", kib), func(t *testing.T) {
+			budget := 32 * 1024
+			store := NewStore(t.TempDir(), "default")
+			if kib != 0 {
+				budget = kib * 1024
+				store = NewStore(store.Root, store.Default, WithHandoffKiB(kib))
+			}
+			w, err := store.Ensure("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.handoffBudget() != budget {
+				t.Fatalf("Ensure budget = %d, want %d", w.handoffBudget(), budget)
+			}
+			w, err = store.Resolve("")
+			if err != nil || w.handoffBudget() != budget {
+				t.Fatalf("Resolve budget: %v, %v", w, err)
+			}
+			data := bytes.Repeat([]byte("c\n"), budget)
+			for path, content := range map[string][]byte{
+				w.ContextMD(): data,
+				w.AgentsMD():  bytes.Repeat([]byte("i\n"), maxSectionBytes),
+				w.IndexMD():   bytes.Repeat([]byte("m\n"), maxSectionBytes),
+			} {
+				if err := os.WriteFile(path, content, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prompt, err := w.ComposeSystemPrompt()
+			if err != nil {
+				t.Fatal(err)
+			}
+			handoff := strings.Split(prompt, "## Current handoff (context.md)\n\n")[1]
+			want := strings.TrimSpace(string(data[:budget])) + "\n[truncated: older handoffs are in context-archive/]\n"
+			if handoff != want {
+				t.Fatalf("handoff content differs from %d-byte prefix", budget)
+			}
+			for _, line := range []string{"i\n", "m\n"} {
+				if !strings.Contains(prompt, strings.TrimSpace(strings.Repeat(line, maxSectionBytes/2))) || strings.Contains(prompt, strings.Repeat(line, maxSectionBytes/2+1)) {
+					t.Fatal("instructions or index cap changed")
+				}
+			}
+			if err := w.RotateContext(); err != nil {
+				t.Fatal(err)
+			}
+			live, err := os.ReadFile(w.ContextMD())
+			if err != nil || !bytes.Equal(live, data) {
+				t.Fatalf("rotated at exactly twice the budget: %v", err)
+			}
+			data = append(data, 'c')
+			if err := os.WriteFile(w.ContextMD(), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.RotateContext(); err != nil {
+				t.Fatal(err)
+			}
+			live, err = os.ReadFile(w.ContextMD())
+			if err != nil || !bytes.Equal(live, data[:budget]) {
+				t.Fatalf("wrong rotation boundary: %v", err)
+			}
+			archive, err := os.ReadFile(filepath.Join(w.Root, "context-archive", time.Now().Format("2006-01")+".md"))
+			if err != nil || !bytes.Equal(archive, data[budget:]) {
+				t.Fatalf("wrong archive: %v", err)
+			}
+		})
+	}
+}
+
+func TestHandoffOptionRange(t *testing.T) {
+	for _, kib := range []int{0, 3, 4, 64, 65} {
+		s := NewStore("unused", "default", WithHandoffKiB(kib))
+		w := &Workspace{handoffBytes: s.handoffBytes}
+		want := maxSectionBytes
+		if kib >= 4 && kib <= 64 {
+			want = kib * 1024
+		}
+		if w.handoffBudget() != want {
+			t.Fatalf("WithHandoffKiB(%d): %d, want %d", kib, w.handoffBudget(), want)
+		}
 	}
 }

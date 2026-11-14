@@ -186,7 +186,7 @@ func TestReadSectionLineBoundary(t *testing.T) {
 		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		got, err := readSection(path)
+		got, err := readSection(path, maxSectionBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -199,7 +199,7 @@ func TestReadSectionLineBoundary(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Repeat("界", maxSectionBytes)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := readSection(path)
+	got, err := readSection(path, maxSectionBytes)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,10 +10,10 @@ import (
 // The caller must serialize workspace writes.
 func (w *Workspace) RotateContext() error {
 	data, err := os.ReadFile(w.ContextMD())
-	if err != nil || len(data) <= 2*maxSectionBytes {
+	if err != nil || len(data) <= 2*w.handoffBudget() {
 		return err
 	}
-	cut := sectionBoundary(data)
+	cut := sectionBoundary(data, w.handoffBudget())
 	if cut == 0 {
 		// No line boundary inside the budget: leave the file alone.
 		return nil
