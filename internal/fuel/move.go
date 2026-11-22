@@ -88,7 +88,10 @@ func (s *Service) moveTargets(out *ModelOutput) ([]DayItem, []string) {
 	if hasNewest {
 		inEntry := map[string]bool{}
 		for _, id := range newest.ItemIDs {
-			inEntry[id] = true
+			// Mixed batches also reference older items they corrected.
+			if it, ok := s.journal.Item(id); ok && it.EntryID == newest.ID {
+				inEntry[id] = true
+			}
 		}
 		s.stateMu.RLock()
 		byKey := map[string]DayItem{}

@@ -891,3 +891,52 @@ func TestUnnamedLastNeverFallsBackToOlderItems(t *testing.T) {
 		t.Fatalf("today %q", dayNames(h.day("")))
 	}
 }
+
+func TestMoveLastMealExcludesMixedBatchCorrectionTargets(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, reverse := range []bool{false, true} {
+			for _, explicitLast := range []bool{false, true} {
+				t.Run(fmt.Sprintf("local=%v/reverse=%v/last=%v", local, reverse, explicitLast), func(t *testing.T) {
+					h := spreadHarness(t, local)
+					d := testSpread().Dishes[0]
+					soup := d
+					soup.Name = "Soup"
+					sp, turn := seedSpread(t, h, "", d, soup)
+					h.svc.turnClose(turn)
+					applySpread(t, h, sp, "move-mixed-seed", spreadChange{"d2", 3})
+					h.clk.Add(time.Second)
+					changes := []spreadChange{{"d1", 3}, {"d2", -1}}
+					if reverse {
+						changes[0], changes[1] = changes[1], changes[0]
+					}
+					applySpread(t, h, sp, "move-mixed-apply", changes...)
+					h.model.fn = func(ModelInput) string {
+						out := moveOut(`"yesterday"`)
+						if explicitLast {
+							out = strings.Replace(out, `"targets":[]`, `"targets":[{"ref":"last","names":[],"which":null,"volume_ml":null,"portion_g":null}]`, 1)
+						}
+						return out
+					}
+					moved := h.tell("move-mixed-last", "move the last meal to yesterday")
+					if moved.Status != StatusDone || len(moved.Items) != 1 || moved.Items[0].Item != "Croquette" {
+						t.Fatalf("moved correction targets from an older meal: %+v", moved)
+					}
+					today := h.day("")
+					yesterday := h.day("?date=" + dateAdd(h.svc.today(), -1))
+					if dayNames(today) != "Soup" || macro(today.Snapshot, "kcal").Consumed != 100 {
+						t.Fatalf("earlier corrected meal changed: %+v", today)
+					}
+					if dayNames(yesterday) != "Croquette" || macro(yesterday.Snapshot, "kcal").Consumed != 150 {
+						t.Fatalf("wrong meal moved: %+v", yesterday)
+					}
+					// Once the new items have moved, the mixed entry must not
+					// fall back to its still-active correction targets.
+					again := h.tell("move-mixed-again", "move the last meal to yesterday")
+					if len(again.Items) != 0 || !strings.Contains(again.Blocks[0].Text, "nothing in the last entry") {
+						t.Fatalf("moved an older meal after the newest was empty: %+v", again)
+					}
+				})
+			}
+		}
+	}
+}
