@@ -472,7 +472,9 @@ func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 			var chosen *DayItem
 			for i := range candidates {
 				d := &candidates[i]
-				if d.SpreadID == sp.ID && d.DishID == dish.ID && d.UnitCount != nil && *d.UnitCount > 0 {
+				// dayItems contains active rows, including fractions whose display
+				// count rounds to zero.
+				if d.SpreadID == sp.ID && d.DishID == dish.ID {
 					if chosen == nil || s.newerSpreadItem(d.RowKey, chosen.RowKey) {
 						chosen = d
 					}
@@ -557,16 +559,20 @@ func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 	s.answerTap(ctx, w, e)
 }
 func (s *Service) newerSpreadItem(a, b string) bool {
-	ai, _ := s.journal.Item(a)
-	bi, _ := s.journal.Item(b)
-	ae, _ := s.journal.Entry(ai.EntryID)
-	be, _ := s.journal.Entry(bi.EntryID)
-	if !ae.CreatedAt.Equal(be.CreatedAt) {
-		return ae.CreatedAt.After(be.CreatedAt)
+	createdAt := func(id string) time.Time {
+		for _, op := range s.journal.ItemOps(id) {
+			if op.Kind == "original" {
+				return op.CreatedAt
+			}
+		}
+		it, _ := s.journal.Item(id)
+		e, _ := s.journal.Entry(it.EntryID)
+		return e.CreatedAt
 	}
-	ao, bo := s.journal.ItemOps(a), s.journal.ItemOps(b)
-	if len(ao) > 0 && len(bo) > 0 && !ao[0].CreatedAt.Equal(bo[0].CreatedAt) {
-		return ao[0].CreatedAt.After(bo[0].CreatedAt)
+	// A chat entry can predate an app tap while creating its item after it.
+	at, bt := createdAt(a), createdAt(b)
+	if !at.Equal(bt) {
+		return at.After(bt)
 	}
 	return a > b
 }

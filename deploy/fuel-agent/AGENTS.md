@@ -89,8 +89,11 @@ a reason).
      display digit by digit (a timer next to it is not the weight). When the scale
      weighs parts that are not eaten (bones, shell, peel, a plate), estimate the edible
      part and name the item for it ("roast chicken, meat and skin").
-   - A staple of the STAPLES line: set staple_key and portion_g; fueld uses the label
-     values.
+   - A staple of the STAPLES line without a spread association: set staple_key and
+     portion_g; fueld uses the label values. A spread-bound item MUST omit
+     staple_key: take the nutrient values from the staple yourself and supply them
+     scaled to the item's portion. Use those same staple values, scaled to one
+     unit, for the dish template's per_unit nutrients.
    - A drink: "kind": "drink", volume_ml (a glass of water 250 ml, a cup of coffee
      200 ml, an espresso 30 ml, a beer 330 ml, a glass of wine 150 ml when he gives no
      amount), caffeine_mg for coffee, tea, cola and energy drinks (espresso about 65,
@@ -217,6 +220,9 @@ a reason).
   photo, then `fuel-op items` with spread_id, dish_id and unit_count for countable
   or spoonable items. Use the returned ids. The item's portion must equal its unit
   amount times unit_count within 1 percent. A saved template is not eaten food.
+  For a recognized staple, follow rule 5's spread-bound exception: omit staple_key
+  and supply the staple's nutrient values scaled to the eaten portion (and to one
+  unit in the template).
 - Spread JSON: title (1..60 characters), dishes (1..20); omit photo_ids to use the
   current turn's photos. Each dish has name (1..60), kind (food/drink/supplement),
   photo_index (0..3), x and y (centre, 0..1 from the top left, or null), unit,

@@ -184,6 +184,86 @@ func TestSpreadTapsReplayCountsAndReads(t *testing.T) {
 		})
 	}
 }
+func TestSpreadDecrementUsesOriginalOperationTime(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprint(local), func(t *testing.T) {
+			h := spreadHarness(t, local)
+			// The chat starts before the app tap, but relogs its item later.
+			sp, turn := seedSpread(t, h, "")
+			h.clk.Add(time.Minute)
+			app := tapSpread(t, h, sp, "spread-order-plus", 1, "")
+			w := h.get("/fuel/recent")
+			localCheck(t, w)
+			var key string
+			for _, it := range decode[struct {
+				Items []RecentItem `json:"items"`
+			}](t, w).Items {
+				if it.SpreadID == sp.ID {
+					key = it.Key
+				}
+			}
+			if key == "" {
+				t.Fatal("missing recent spread item")
+			}
+			h.clk.Add(time.Minute)
+			w = spreadAgent(h, turn, "/fuel/relog", map[string]any{"client_id": "spread-order-relog", "key": key, "new": true})
+			localCheck(t, w)
+			relogged := decode[turnWriteResponse](t, w)
+			h.svc.turnClose(turn)
+			if len(relogged.Items) != 1 || relogged.EntryID != turn.entryID {
+				t.Fatalf("relog did not use the older chat entry: %+v", relogged)
+			}
+			// A later correction must not make the older item the newest original.
+			h.clk.Add(time.Minute)
+			localCheck(t, h.fix("spread-order-fix", app.Items[0].ItemID, map[string]any{"portion_g": 50}))
+			r := tapSpread(t, h, sp, "spread-order-minus", -1, "")
+			if len(r.Items) != 1 || r.Items[0].ItemID != relogged.Items[0].ItemID || !r.Items[0].Undone || r.Counts["d1"] != 2 {
+				t.Fatalf("decrement did not undo the newest original: %+v", r)
+			}
+		})
+	}
+}
+
+func TestSpreadDecrementRemovesFractionRoundedToZero(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, older := range []bool{false, true} {
+			t.Run(fmt.Sprintf("local=%t/older=%t", local, older), func(t *testing.T) {
+				h := spreadHarness(t, local)
+				sp, turn := seedSpread(t, h, "")
+				defer h.svc.turnClose(turn)
+				wantCount := 0.0
+				if older {
+					tapSpread(t, h, sp, "spread-fraction-older", 1, "")
+					wantCount = 1
+				}
+				h.clk.Add(time.Minute)
+				added := tapSpread(t, h, sp, "spread-fraction-plus", 1, "")
+				id := added.Items[0].ItemID
+				localCheck(t, spreadAgent(h, turn, "/fuel/fix", map[string]any{"client_id": "spread-fraction-fix", "item_id": id, "portion_g": 1}))
+				w := h.get("/fuel/day")
+				localCheck(t, w)
+				found := false
+				for _, it := range decode[struct {
+					Items []DayItem `json:"items"`
+				}](t, w).Items {
+					if it.RowKey == id {
+						found = true
+						if it.UnitCount == nil || *it.UnitCount != 0 || it.PortionG == nil || *it.PortionG != 1 || it.Macros.Kcal.float() <= 0 {
+							t.Fatalf("expected active 1 g fraction displayed as zero: %+v", it)
+						}
+					}
+				}
+				if !found {
+					t.Fatal("fraction missing from active rows")
+				}
+				r := tapSpread(t, h, sp, "spread-fraction-minus", -1, "")
+				if len(r.Items) != 1 || r.Items[0].ItemID != id || !r.Items[0].Undone || r.Items[0].Effective.Kcal.float() != 0 || r.Counts["d1"] != wantCount {
+					t.Fatalf("decrement did not undo the fraction: %+v", r)
+				}
+			})
+		}
+	}
+}
 func TestSpreadOriginalCountAndDay(t *testing.T) {
 	h := spreadHarness(t, true)
 	sp, turn := seedSpread(t, h, "")
