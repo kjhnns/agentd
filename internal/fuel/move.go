@@ -339,7 +339,7 @@ func (s *Service) finishMove(ctx context.Context, w http.ResponseWriter, out *Mo
 			basis = "unspecified"
 		}
 		kind, _ := g.orig.Data["kind"].(string)
-		ni := Item{ID: newID("it_"), Date: date, Name: d.Item, PortionG: portion, Basis: basis, Kind: kind,
+		ni := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), Date: date, Name: d.Item, PortionG: portion, Basis: basis, Kind: kind,
 			Orig: requiredKnown(eff), EatenAt: at}
 		// The new row carries the item's CURRENT lever amounts (tagged levers
 		// only) and its brew method (spec 18.6).

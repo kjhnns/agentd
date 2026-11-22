@@ -132,7 +132,7 @@ func agentScope(r *http.Request) *apiError {
 		switch p {
 		case "/fuel/preview":
 			return nil
-		case "/fuel/items", "/fuel/fix", "/fuel/undo", "/fuel/move", "/fuel/relog":
+		case "/fuel/spreads", "/fuel/items", "/fuel/fix", "/fuel/undo", "/fuel/move", "/fuel/relog":
 			if r.Header.Get(turnHeader) != "" {
 				return nil
 			}
@@ -166,6 +166,15 @@ func (s *Service) turnBound(h http.HandlerFunc) http.HandlerFunc {
 		defer t.mu.Unlock()
 		if t.closed {
 			writeErr(w, errTurnClosed)
+			return
+		}
+		e, _ := s.journal.Entry(t.entryID)
+		if e.IntentHint == intentAsk {
+			writeErr(w, errf(403, "agent_scope", false, "ask turns cannot write"))
+			return
+		}
+		if e.IntentHint == intentLater && r.URL.Path != "/fuel/spreads" {
+			writeErr(w, errf(409, "later_logs_nothing", false, "save dish buttons only, log nothing"))
 			return
 		}
 		t.cur = ""

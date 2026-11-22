@@ -91,7 +91,12 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 	// The items go through the validation of a model answer.
 	items := make([]json.RawMessage, 0, len(body.Items))
 	for _, raw := range body.Items {
-		it, err := itemDefaults(raw)
+		clean, err := stripSpreadItem(raw)
+		if err != nil {
+			writeErr(w, errf(400, "bad_input", false, "%v", err))
+			return
+		}
+		it, err := itemDefaults(clean)
 		if err != nil {
 			writeErr(w, errf(http.StatusBadRequest, "bad_input", false, "%v", err))
 			return
@@ -105,6 +110,10 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errf(http.StatusBadRequest, "bad_input", false, "%v", verr))
 		return
 	}
+	if ae := s.bindSpreadItems(turnOf(r), body.Items, out); ae != nil {
+		writeErr(w, ae)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.o.Budget)
 	defer cancel()
 	now := s.o.Now()
@@ -113,6 +122,12 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 		hh = sha256.Sum256(append(hh[:], "new"...))
 	}
 	hash := hex.EncodeToString(hh[:])
+	for _, mi := range out.Items {
+		if mi.spread.SpreadID != "" {
+			hash = hashOf(hash, body.Items)
+			break
+		}
+	}
 	turn := turnOf(r)
 	if turn != nil {
 		// A turn-bound write (spec 22.5): idempotent inside the turn.

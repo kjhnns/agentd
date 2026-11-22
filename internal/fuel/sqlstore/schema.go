@@ -133,6 +133,18 @@ ALTER TABLE export_outbox ADD COLUMN empty_read_at TEXT;
 -- fresh settle window on upgrade rather than treating them as safe to repeat.
 UPDATE export_outbox SET state='uncertain',uncertain_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
 WHERE done_at IS NULL AND attempts>0 AND row_id IN (SELECT id FROM local_values);
+`, `
+CREATE TABLE spreads(id TEXT PRIMARY KEY NOT NULL, created_at TEXT NOT NULL, entry_id TEXT, body JSON NOT NULL CHECK(json_valid(body)));
+CREATE TRIGGER journal_spread AFTER INSERT ON journal
+WHEN json_type(new.payload,'$.spread')='object'
+BEGIN
+ INSERT INTO spreads(id,created_at,entry_id,body)
+ VALUES(json_extract(new.payload,'$.spread.spread_id'),json_extract(new.payload,'$.spread.created_at'),json_extract(new.payload,'$.spread.entry_id'),json_extract(new.payload,'$.spread'))
+ ON CONFLICT(id) DO NOTHING;
+END;
+INSERT INTO spreads(id,created_at,entry_id,body)
+ SELECT json_extract(payload,'$.spread.spread_id'),json_extract(payload,'$.spread.created_at'),json_extract(payload,'$.spread.entry_id'),json_extract(payload,'$.spread')
+ FROM journal WHERE json_type(payload,'$.spread')='object' ON CONFLICT(id) DO NOTHING;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -38,6 +38,7 @@ const (
 
 // Item is one logged food (the original row).
 type Item struct {
+	SpreadItem
 	ID            string    `json:"id"`
 	EntryID       string    `json:"entry_id"`
 	Date          string    `json:"date"`
@@ -80,6 +81,8 @@ func (it Item) KindOr() string {
 
 // Entry is one log request's result.
 type Entry struct {
+	SpreadID   string    `json:"spread_id,omitempty"`
+	SpreadTap  bool      `json:"spread_tap,omitempty"`
 	ID         string    `json:"id"`
 	ClientID   string    `json:"client_id"`
 	Date       string    `json:"date"`
@@ -185,6 +188,7 @@ type IdentRec struct {
 // request creates (entry, items, ops, fraction choice) so it is durable as a
 // whole or not at all; "attempt" and "state" lines move one op.
 type journalRec struct {
+	Spread   *Spread         `json:"spread,omitempty"`
 	T        string          `json:"t"` // txn | attempt | state
 	At       time.Time       `json:"at"`
 	Entry    *Entry          `json:"entry,omitempty"`
@@ -209,6 +213,7 @@ type Journal struct {
 	shadow       func(int64, []byte)
 	mu           sync.Mutex
 	f            *os.File
+	spreads      map[string]Spread
 	entries      map[string]*Entry
 	items        map[string]*Item
 	ops          map[string]*Op
@@ -294,7 +299,7 @@ func loadLines(path string, strict bool, fn func([]byte) error) error {
 
 func newJournalState() *Journal {
 	return &Journal{
-		entries: map[string]*Entry{}, items: map[string]*Item{}, ops: map[string]*Op{},
+		spreads: map[string]Spread{}, entries: map[string]*Entry{}, items: map[string]*Item{}, ops: map[string]*Op{},
 		itemOps: map[string][]string{}, fractions: map[string]FractionChoice{}, doneByDay: map[string]int{},
 		idents: map[string]Identity{}, pairUndo: map[string]string{},
 	}
@@ -332,6 +337,9 @@ func OpenJournal(path string) (*Journal, error) {
 func (j *Journal) apply(r journalRec) {
 	switch r.T {
 	case "txn":
+		if r.Spread != nil {
+			j.spreads[r.Spread.ID] = *r.Spread
+		}
 		if r.Entry != nil {
 			e := *r.Entry
 			j.entries[e.ID] = &e

@@ -18,6 +18,7 @@ import (
 
 // RecentItem is one row of GET /fuel/recent (spec section 15).
 type RecentItem struct {
+	SpreadItem
 	Key      string   `json:"key"`
 	Item     string   `json:"item"`
 	Kind     string   `json:"kind"` // food | drink | supplement
@@ -235,6 +236,7 @@ func (s *Service) recentScan() ([]RecentItem, []mealOcc) {
 		}
 	})
 	type occ struct {
+		spread  SpreadItem
 		name    string
 		kind    string
 		volume  *float64
@@ -306,7 +308,7 @@ func (s *Service) recentScan() ([]RecentItem, []mealOcc) {
 			}
 			meals[mi].keys = append(meals[mi].keys, k)
 			meals[mi].names = append(meals[mi].names, strings.TrimSpace(name))
-			byKey[k] = append(byKey[k], occ{name: strings.TrimSpace(name), kind: kind, volume: volume, portion: portion,
+			byKey[k] = append(byKey[k], occ{spread: spreadItemFromGroup(g), name: strings.TrimSpace(name), kind: kind, volume: volume, portion: portion,
 				macros: eff, at: at.UTC(), source: src, photos: photos, levers: ls.amount, brew: ls.brew})
 		}
 	}
@@ -314,7 +316,7 @@ func (s *Service) recentScan() ([]RecentItem, []mealOcc) {
 	for k, os := range byKey {
 		sort.SliceStable(os, func(a, b int) bool { return os[a].at.After(os[b].at) })
 		last := os[0]
-		it := RecentItem{Key: k, Item: last.name, Kind: last.kind, PortionG: last.portion, VolumeML: last.volume, Macros: last.macros,
+		it := RecentItem{SpreadItem: last.spread, Key: k, Item: last.name, Kind: last.kind, PortionG: last.portion, VolumeML: last.volume, Macros: last.macros,
 			CaffeineMG: last.macros.CaffeineMG.ptr(), AlcoholG: last.macros.AlcoholG.ptr(),
 			LastEatenAt: last.at, Times: len(os), Source: last.source, levers: last.levers, brew: last.brew}
 		for _, o := range os {
@@ -688,7 +690,7 @@ func (s *Service) handleRelog(w http.ResponseWriter, r *http.Request) {
 	entry := Entry{ID: newID("en_"), ClientID: body.ClientID, Date: date, EatenAt: eatenAt, CreatedAt: now,
 		Intent: "log", PhotoIDs: []string{}, ReqHash: hash, UserText: "again: " + src.Item}
 	m := src.Macros.Scale(scale) // required macros are known (checked above)
-	it := Item{ID: newID("it_"), EntryID: entry.ID, Date: date, Name: src.Item, Basis: "repeat", Orig: m, EatenAt: eatenAt, Kind: src.Kind,
+	it := Item{SpreadItem: src.SpreadItem.scaled(scale), ID: newID("it_"), EntryID: entry.ID, Date: date, Name: src.Item, Basis: "repeat", Orig: m, EatenAt: eatenAt, Kind: src.Kind,
 		levers: src.levers.scale(scale), brew: src.brew}
 	if src.VolumeML != nil {
 		m.VolumeML = known(toTenth(*src.VolumeML * scale)) // the current volume, scaled
@@ -777,7 +779,7 @@ func (s *Service) turnRelog(ctx context.Context, w http.ResponseWriter, t *chatT
 		return
 	}
 	m := src.Macros.Scale(scale)
-	it := Item{ID: newID("it_"), EntryID: entry.ID, Date: date, Name: src.Item, Basis: "repeat", Orig: m, EatenAt: eatenAt, Kind: src.Kind,
+	it := Item{SpreadItem: src.SpreadItem.scaled(scale), ID: newID("it_"), EntryID: entry.ID, Date: date, Name: src.Item, Basis: "repeat", Orig: m, EatenAt: eatenAt, Kind: src.Kind,
 		levers: src.levers.scale(scale), brew: src.brew}
 	if src.VolumeML != nil {
 		m.VolumeML = known(toTenth(*src.VolumeML * scale))

@@ -242,6 +242,8 @@ func (s *Service) initLocal() error {
 		if err != nil {
 			return err
 		}
+		// The journal projection also inserts a spread in this transaction;
+		// the turn reference and template cannot become durable separately.
 		return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "journal", Data: b}}, values, l.export)
 	}
 	s.journal.publishLocal = func(r journalRec) {

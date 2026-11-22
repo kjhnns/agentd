@@ -16,6 +16,7 @@ import (
 
 // ModelItem is one food as the model returns it (spec section 8).
 type ModelItem struct {
+	spread        SpreadItem
 	Item          string   `json:"item"`
 	StapleKey     *string  `json:"staple_key"`
 	PortionG      *float64 `json:"portion_g"`

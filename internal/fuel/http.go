@@ -182,6 +182,10 @@ func (s *Service) gate(next http.Handler) http.Handler {
 // token gate, and the API bearer is neither required nor accepted.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /fuel/spreads", s.turnBound(s.handleSpreadCreate))
+	mux.HandleFunc("GET /fuel/spreads", s.handleSpreads)
+	mux.HandleFunc("GET /fuel/spread/{id}", s.handleSpread)
+	mux.HandleFunc("POST /fuel/spread/{id}/tap", s.handleSpreadTap)
 	mux.HandleFunc("POST /fuel/log", s.handleLog)
 	mux.HandleFunc("POST /fuel/undo", s.turnBound(func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "undo") }))
 	mux.HandleFunc("POST /fuel/fraction", func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "fraction") })
@@ -362,15 +366,16 @@ type logInput struct {
 	LocalTime string
 	Audio     []byte
 	Images    [][]byte
-	// Intent is the optional intent_hint (spec 22.13): "log" | "ask" | "".
+	// Intent is the structured input hint: log, ask, later, or unmarked.
 	Intent string
 	// Via is "telegram" for a message of the Fuel bot (spec 24); never from the wire.
 	Via string
 }
 
 const (
-	intentLog = "log"
-	intentAsk = "ask"
+	intentLog   = "log"
+	intentAsk   = "ask"
+	intentLater = "later"
 )
 
 func (in logInput) hash() string {
@@ -401,6 +406,7 @@ func maxBytesErr(err error) bool {
 // readLogInput reads the multipart (or text-only JSON) body within the caps.
 func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput, *apiError) {
 	var in logInput
+	var saveIntent string
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(s.o.ReadDeadline))
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
@@ -438,7 +444,7 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 				return b, nil
 			}
 			switch name {
-			case "client_id", "text", "local_time", "intent_hint":
+			case "client_id", "text", "local_time", "intent_hint", "intent":
 				b, e := readCap(16 << 10)
 				if e != nil {
 					if name == "text" {
@@ -455,6 +461,8 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 					in.LocalTime = strings.TrimSpace(string(b))
 				case "intent_hint":
 					in.Intent = strings.TrimSpace(string(b))
+				case "intent":
+					saveIntent = strings.TrimSpace(string(b))
 				}
 			case "audio":
 				if in.Audio != nil {
@@ -481,10 +489,11 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 		}
 	case ct == "application/json":
 		var body struct {
-			ClientID  string `json:"client_id"`
-			Text      string `json:"text"`
-			LocalTime string `json:"local_time"`
-			Intent    string `json:"intent_hint"`
+			ClientID   string `json:"client_id"`
+			Text       string `json:"text"`
+			LocalTime  string `json:"local_time"`
+			Intent     string `json:"intent_hint"`
+			SaveIntent string `json:"intent"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		if err := decodeStrict(r.Body, &body); err != nil {
@@ -495,16 +504,23 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 		}
 		in.ClientID, in.Text, in.LocalTime = strings.TrimSpace(body.ClientID), body.Text, strings.TrimSpace(body.LocalTime)
 		in.Intent = strings.TrimSpace(body.Intent)
+		saveIntent = strings.TrimSpace(body.SaveIntent)
 	default:
 		return in, errf(http.StatusUnsupportedMediaType, "unsupported_media", false, "use multipart/form-data or application/json")
 	}
 	_ = rc.SetReadDeadline(time.Time{})
+	if saveIntent != "" {
+		if saveIntent != intentLater || (in.Intent != "" && in.Intent != saveIntent) {
+			return in, errf(400, "bad_input", false, "intent must be later and agree with intent_hint")
+		}
+		in.Intent = saveIntent
+	}
 	in.Text = strings.TrimSpace(in.Text)
 	if !clientIDRe.MatchString(in.ClientID) {
 		return in, errf(http.StatusBadRequest, "bad_input", false, "client_id (a uuid) is required")
 	}
-	if in.Intent != "" && in.Intent != intentLog && in.Intent != intentAsk {
-		return in, errf(http.StatusBadRequest, "bad_input", false, "intent_hint must be log or ask")
+	if in.Intent != "" && in.Intent != intentLog && in.Intent != intentAsk && in.Intent != intentLater {
+		return in, errf(http.StatusBadRequest, "bad_input", false, "intent_hint must be log, ask or later")
 	}
 	if utf8.RuneCountInString(in.Text) > maxTextChars {
 		return in, errf(http.StatusRequestEntityTooLarge, "too_large", false, "text over %d characters", maxTextChars)
@@ -568,6 +584,10 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 	in, e := s.readLogInput(w, r)
 	if e != nil {
 		writeErr(w, e)
+		return
+	}
+	if in.Intent == intentLater && !s.chatAgentOn() {
+		writeErr(w, errf(409, "later_unavailable", false, "save for later requires the chat agent"))
 		return
 	}
 	in.Via = viaOf(r.Context())
@@ -675,6 +695,11 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		// The agent backend (spec 22): no classifier, the agent answers the turn.
 		s.chatAccept(ctx, w, in, foodText, transcript, imgs, hash, date, eatenAt, now, t0,
 			map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": 0}, release, claim.release)
+		return
+	}
+
+	if in.Intent == intentLater {
+		writeErr(w, errf(409, "later_unavailable", false, "save for later requires the chat agent"))
 		return
 	}
 
@@ -1129,7 +1154,12 @@ func (s *Service) leadText(e Entry, states []ItemState) string {
 
 // entryBlocks are the reply blocks of an entry in its CURRENT state, for
 // POST /fuel/log, GET /fuel/entry and the feed.
-func (s *Service) entryBlocks(e Entry, states []ItemState, snap Snapshot) []Block {
+func (s *Service) entryBlocks(e Entry, states []ItemState, snap Snapshot) (blocksOut []Block) {
+	defer func() {
+		if sp, ok := s.journal.Spread(e.SpreadID); ok {
+			blocksOut = append(blocksOut, Block{Type: "spread", Spread: &sp})
+		}
+	}()
 	if e.Chat == chatAgent {
 		return s.chatBlocks(e, states, snap)
 	}
@@ -1194,6 +1224,10 @@ const noFoodText = "I could not see any food in that photo. Add a word about wha
 func (s *Service) buildLogResponse(e Entry) (LogResponse, string) {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
+	return s.buildLogResponseLocked(e)
+}
+
+func (s *Service) buildLogResponseLocked(e Entry) (LogResponse, string) {
 	if cur, ok := s.journal.Entry(e.ID); ok {
 		e = cur
 	}
@@ -1330,7 +1364,7 @@ var mokaRE = regexp.MustCompile(`(?i)\b(moka|bialetti|stovetop)\b`)
 func (s *Service) buildItems(out *ModelOutput, e Entry) []Item {
 	var items []Item
 	for _, mi := range out.Items {
-		it := Item{ID: newID("it_"), EntryID: e.ID, Date: e.Date, Name: strings.TrimSpace(mi.Item),
+		it := Item{SpreadItem: mi.spread, ID: newID("it_"), EntryID: e.ID, Date: e.Date, Name: strings.TrimSpace(mi.Item),
 			PortionG: mi.PortionG, Basis: mi.PortionBasis, NeedsFraction: mi.NeedsFraction, EatenAt: e.EatenAt, Kind: mi.Kind}
 		// net_carbs_g is derived from the UNROUNDED carbs and fibre, then every
 		// field is rounded once.

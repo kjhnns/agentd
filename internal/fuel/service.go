@@ -778,6 +778,7 @@ func originalRowData(it Item, opID string, photoRef string) map[string]any {
 	if it.Check != "" {
 		d["note"] = "check: " + it.Check
 	}
+	it.SpreadItem.putInto(d)
 	it.Orig.putInto(d)
 	// Lever keys are written only when known, never as null (spec 18.6).
 	it.levers.putInto(d)
@@ -1324,6 +1325,7 @@ func (s *Service) newCorrectionOp(it Item, m Macros, reason string, fraction *fl
 
 // ItemState is the wire shape of one item (spec section 10).
 type ItemState struct {
+	SpreadItem
 	ItemID       string   `json:"item_id"`
 	ValueID      *string  `json:"value_id"`
 	Item         string   `json:"item"`
@@ -1453,6 +1455,7 @@ func (s *Service) viewItem(it Item) itemView {
 			}
 		}
 	}
+	st.SpreadItem = spreadItemForRows(it.SpreadItem, itemGroup(rows, it.ID))
 	st.Effective = eff
 	st.Recalibration = s.itemRecal(it)
 	if !v.pending && !v.failed && v.origDone && !st.Undone {
@@ -1798,6 +1801,7 @@ func (s *Service) freshen(ctx context.Context, date string) bool {
 
 // Block is one reply element: text, or a widget carrying snapshot data.
 type Block struct {
+	Spread   *Spread    `json:"spread,omitempty"`
 	Type     string     `json:"type"`
 	Text     string     `json:"text,omitempty"`
 	Widget   string     `json:"widget,omitempty"`

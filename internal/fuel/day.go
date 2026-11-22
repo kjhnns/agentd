@@ -10,6 +10,7 @@ import (
 
 // DayItem is one ACTIVE item of a day, from any writer (spec section 15.4).
 type DayItem struct {
+	SpreadItem
 	RowKey     string    `json:"row_key"` // item_id (Fuel) or "v:<value_id>"
 	Item       string    `json:"item"`
 	Kind       string    `json:"kind"`
@@ -89,7 +90,7 @@ func (s *Service) dayItems(date string) []DayItem {
 		case "agentd":
 			src = "agentd"
 		}
-		it := DayItem{RowKey: rowKeyOf(g), Item: strings.TrimSpace(name), Kind: kind, PortionG: portion, VolumeML: volume,
+		it := DayItem{SpreadItem: spreadItemFromGroup(g), RowKey: rowKeyOf(g), Item: strings.TrimSpace(name), Kind: kind, PortionG: portion, VolumeML: volume,
 			Macros: eff, CaffeineMG: eff.CaffeineMG.ptr(), AlcoholG: eff.AlcoholG.ptr(), EatenAt: at.UTC(), Source: src,
 			Actions: []string{"delete", "repeat", "fix"}, RecentKey: recentKey(kind, name, portion, volume)}
 		if p, ok := d["portion_g"].(float64); ok && p > 0 {

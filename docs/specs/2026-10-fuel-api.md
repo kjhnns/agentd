@@ -1390,3 +1390,210 @@ Keep `store_mode = "local"` and set `export_variables = false`: food and record 
 Rollback: prefer restoring/repairing the local service from its complete backup set, replaying any available later local transactions. To resume H2 export, stop writers, take a fresh snapshot, explicitly re-enable Variables writes/export, enqueue all fueld changes since export was disabled, reconcile aliases and foreign history, and verify parity before allowing foreign writers again. Do not overwrite new local history with the read-only final export. A return to legacy authority requires the H2 drain and legacy-state reconstruction as well.
 
 24.6 Macro charts (2026-11-08). `telegram_gauges = true|false` defaults to true. After a completed log or correction, the text reply is followed by a native `sendPhoto` multipart PNG replying to the original Telegram message, with a one-line plain-text summary and protein total. `/gauges` sends today's chart without a log or model turn; the flag disables both automatic and command charts. Render or upload failures are logged once and never fail or retry the food log. `GET /fuel/gauges.png` serves today's PNG through the same auth gate as snapshot (app bearer, scoped agent read, or enabled web session), independently of the Telegram flag. The shared renderer uses snapshot budgets in Protein, Sat fat, Fibre, Energy, Carbs order when present, a white 1080 px canvas at 2x, embedded Go fonts, a light gray track, gray prior intake, near-black positive meal delta with a 1.5 pt gap, a thin target marker, and muted red excess for cap/budget or over status (never for a floor). Negative corrections reduce totals without a positive delta segment; missing targets and unknown amounts are labeled. Backdated logs show today's totals without highlighting the earlier meal.
+
+## 26. Save for later and dish buttons (2026-11-22, Joe)
+
+Contract: `spread-contract-v2.md` (2026-11-22). A photo can be explicitly saved
+for later: the agent identifies its dishes and saves buttons, without logging
+food. Every new ordinary photo log also saves dish buttons before logging the
+items eaten. No automatic intent detection, second unit, mutable template, or
+backfill of old photos in v1; web and watch UI are outside v1.
+
+### 26.1 Objects and item fields
+
+`Unit` is `{"label":"piece","plural":"pieces","g":25,"ml":null}`.
+Exactly one of `g` / `ml` is a positive number. `label` is 1..16 characters.
+One unit per dish, estimated from the photo: piece for countable food; tbsp for
+soup, sauces, dips, dressing, yogurt and curry; serving spoon for rice, pasta,
+salad, potatoes and vegetables; slice for bread, cake, pizza, cheese and ham;
+glass/cup in ml for drinks; handful/piece for nuts, olives and berries.
+
+`Dish`:
+
+```json
+{
+  "dish_id": "d1",
+  "name": "Croquette",
+  "kind": "food",
+  "photo_index": 0,
+  "x": 0.4,
+  "y": 0.6,
+  "unit": {"label":"piece","plural":"pieces","g":25,"ml":null},
+  "per_unit": {
+    "kcal":50,"protein_g":2,"carbs_g":6,"fat_g":2,"sat_fat_g":0.5,
+    "net_carbs_g":null,"fiber_g":null,"caffeine_mg":null,"alcohol_g":null
+  },
+  "levers": null
+}
+```
+
+Dish ids are unique `d1`..`d20`; name is 1..60 characters; kind is
+`food|drink|supplement`. `photo_index` is 0..3 and must identify one of the
+spread's photos. x/y are null or 0..1, measured from the top left. Required
+per-unit macros are numbers; the four optional fields are numbers or null.
+Levers use the existing v7 keys, per unit, or null. Existing item nutrient,
+intake, lever and amount bounds apply. A unit amount is at most 5000 g/ml;
+plural is a nonempty string of at most 32 characters.
+
+`Spread`:
+
+```json
+{
+  "spread_id":"sp_0123456789abcdef",
+  "created_at":"2026-11-22T12:00:00Z",
+  "title":"Lunch",
+  "photo_ids":["stored-photo-id"],
+  "entry_id":"en_example",
+  "dishes":[]
+}
+```
+
+The example's dishes array stands for 1..20 Dish objects. title is 1..60
+characters, photo_ids contains 1..4 stored ids, and entry_id is a string or
+null. The server assigns `sp_` plus 16 hexadecimal characters.
+
+Every item response (`POST /fuel/log`, `/fuel/items`, relog/tap, entry, feed,
+day and recent) may carry `spread_id`, `dish_id`, `unit`, `unit_count`; absent
+fields mean no dish association. unit_count is the current effective count,
+not a counter incremented separately from the food log. Original food rows
+retain the association and unit; fixes, revisions, moves and relogs preserve
+it. A relog scales the count with the portion.
+
+### 26.2 Agent routes and intent
+
+`POST /fuel/spreads` requires the agent token AND an open `X-Fuel-Turn`:
+
+```json
+{"client_id":"request-id","title":"Lunch","dishes":["Dish objects"],"photo_ids":["optional ids"]}
+```
+
+The actual dishes array contains objects, with dish_id optional (assigned
+`d1`..`dn`). Omitted photo_ids uses the stored photos of this turn. Explicit
+ids must be distinct stored photos of this turn in this authenticated instance;
+paths, URLs and another turn's photos are refused. An invalid request never
+deletes existing photos. Reply: `{"spread":Spread}`. There is at most one
+spread per turn; another creation returns 409 `turn_spread_exists`. A repeat
+of the same client_id/body replays; changed body returns 409
+`idempotency_conflict`. Turn-close and uncertain-write rules remain those of
+22.5. App tokens cannot create spreads, and ask turns cannot write them.
+
+The turn's reply and feed include `{"type":"spread","spread":Spread}`. The
+whole object is embedded, so the card can render from the feed alone; the
+entry's spread reference survives a failed agent answer and restart.
+
+`POST /fuel/items` accepts `spread_id`, `dish_id`, `unit_count` on an item.
+The dish must belong to a spread made in THIS turn; unit_count must be
+positive. The server copies the unit. portion_g (g unit) or volume_ml (ml unit)
+must equal unit amount times unit_count within 1 percent, otherwise 400.
+A caller-supplied unit or staple override on an associated item is refused.
+The existing item write path, turn limits and duplicate checks apply.
+
+`POST /fuel/log` accepts structured `"intent":"later"` (JSON or multipart),
+not a text marker. The older intent_hint field also accepts later; conflicting
+fields are refused. The agent header contains exactly:
+
+```text
+INTENT: later -> save dish buttons only, log nothing
+```
+
+A later turn can save a spread but cannot log, relog, fix, undo or move food:
+409 `later_logs_nothing`. If the chat agent is unavailable by configuration,
+later is refused with 409 `later_unavailable`, before a model is called.
+The agent identifies each distinct visible dish, calls `fuel-op spread` once,
+logs nothing, and answers in one or two lines, e.g. "Saved 6 dishes. Tap what
+you eat." For an ordinary photo log it saves the spread first, then logs eaten
+countable/spoonable items with their dish association.
+
+CLI: `fuel-op spread --turn C '<json>'`; the output includes the saved spread
+and assigned ids. `fuel-op items` passes the three new input keys unchanged.
+
+### 26.3 App reads and deterministic taps
+
+App token routes (the agent token gets no additional app read/tap scope):
+
+- `GET /fuel/spreads?days=7` returns
+  `{"spreads":[{"spread":Spread,"counts":{"d1":3}}]}`, newest first.
+  days defaults to 7, range 1..30. Counts are for today, or `?date=YYYY-MM-DD`.
+- `GET /fuel/spread/{id}?date=YYYY-MM-DD` returns
+  `{"spread":Spread,"counts":{"d1":3}}`; unknown id is 404. Omitted date is
+  today. Explicit dates use the day endpoint's today/previous-34-days bounds.
+- `POST /fuel/spread/{id}/tap` takes
+  `{"client_id":"request-id","dish_id":"d1","delta":1,"local_time":"2026-11-22T13:00:00+01:00"}`.
+  delta is exactly 1 or -1. local_time is optional RFC3339, at most 48 hours
+  past or 5 minutes future, default server time. The tap's day is that instant
+  in `targets.tz`, independently of the spread's creation date and offset.
+
+A +1 tap writes ONE new item of exactly one unit via the normal item/row
+builder: name, kind, per-unit macros/intake/levers from the dish, portion_g or
+volume_ml from the unit, portion_basis `spread`, source `fuel`, spread_id,
+dish_id, unit and unit_count 1. photo_ref contains the spread's photos. Every
+tap has its own entry; feed user text is `+1 <unit> <dish>` followed by the
+reply. No model call and no recalibration job. Every added item can be undone
+independently; repeated additions do not hit the fix ceiling.
+
+A -1 tap selects the newest active item of that spread/dish on the tap's day
+(newest creation, with stable id tie break). Count <=1, including a remaining
+fraction, is undone. Count >1 is an absolute fix reducing the current portion
+by one unit: the `(count-1)/count` share of its current amount, using the latest
+revised nutrient base. There is no replacement item. No active item that day
+returns 409 `nothing_to_remove`, with no food write. A chat revision governs
+only that item; future additions still use the immutable template.
+
+Counts come from effective food rows after corrections, revisions, moves and
+undos: `round(effective portion / unit amount, 1)`, summed by spread/dish/day.
+Fractional counts such as 2.5 stay fractional. Clients group the day's food by
+spread_id+dish_id; the server retains individual items. Counts include zero
+for every dish with nothing active that day.
+
+Tap replies use the relog/log response shape, including snapshot and items,
+plus `"counts":{dish_id:number}` for the tap's day. +1 has intent `log`; -1
+uses `undo` or `correct` with the existing correction fields. Idempotency uses
+the existing seven-day client_id store and journal identity. Same key/body
+replays the selected entry's current state and original date, including after
+restart, midnight, a fix or undo. Another body or route with that key is 409.
+
+### 26.4 Persistence and concurrency
+
+Spreads use the running mode's authority. Local mode has a new SQLite migration
+for `spreads(id PRIMARY KEY, created_at, entry_id, body JSON)`. The spread and
+turn entry commit in one existing journal transaction; a transactional journal
+projection maintains the spreads table. SQLite replay restores them without
+any separate spreads.jsonl dependency. Other modes replay the same spread
+journal envelope. Existing rollback export preserves that envelope.
+
+A tap reserves its client_id before selecting or creating food, then serializes
+by spread/dish/day and coordinates with the selected item's existing mutation
+lock. After locking, it rechecks authoritative rows. The selected item/food
+operation and entry request identity commit together through the existing
+local transaction or durable journal path. A retry cannot select another item.
+Normal 30-day photo retention applies; the default saved-photo list is seven
+days. This release adds no historical photo backfill.
+
+### 26.5 Tests
+
+- **T26.1** Validate Unit, Dish, Spread: one positive unit, labels/names, required
+  and bounded nutrients/intake/levers, ids/duplicates, pins, photo indices and
+  photo/dish limits. Assign missing ids.
+- **T26.2** Save a spread and reopen local SQLite and journal mode; embedded
+  reply/feed card and dish associations survive. SQL projection and event commit
+  atomically; migration replay retains spreads.
+- **T26.3** Same tap client_id twice writes once; changed body is 409. Replay
+  after restart and midnight keeps the original selection/date. Concurrent
+  duplicate and independent taps do not lose or duplicate writes.
+- **T26.4** +1 three times then -1 gives count 2 and undoes the newest item.
+  -1 on an original unit_count 2 fixes to 1; another decrement undoes it.
+  -1 on an empty day is 409 nothing_to_remove, with no operation written.
+- **T26.5** Tap local_time selects the consumption date in targets.tz (including
+  offset/day boundaries). A move transfers the count; a chat fix changes only
+  the effective count, and all item reads agree, including recent/relog.
+- **T26.6** intent later parses as structured input, emits the exact agent header
+  and refuses food writes. Ask remains read-only. App token is refused on spread
+  creation; agent token is refused on tap; closed/foreign turns cannot create.
+- **T26.7** Explicit spread photos must belong to the accepted turn; rejecting
+  foreign references never deletes reused photos. Association to another turn,
+  a forged unit, or a portion outside the 1 percent tolerance is refused.
+- **T26.8** Taps make no model calls or recalibration jobs, including after
+  restart. Per-unit drink intake/levers and units survive additions, fixes,
+  moves and relogs; future taps are unaffected by an item's revision.
+- **T26.9** fuel-op spread sends the object and turn capability and displays the
+  saved ids; fuel-op items passes spread_id/dish_id/unit_count unchanged.

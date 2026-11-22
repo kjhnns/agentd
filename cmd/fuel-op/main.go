@@ -44,6 +44,7 @@ Reads (no capability):
   fuel-op help
 
 Writes (need --turn <capability of the current FUEL TURN>):
+  fuel-op spread --turn C '<JSON object: title, dishes, optional photo_ids>'
   fuel-op items --turn C [--day today|yesterday|YYYY-MM-DD] [--time HH:MM] [--new] '<JSON list of items>'
   fuel-op fix   --turn C <item id> (--portion G | --volume ML | --share X | --add-g G | --add-ml ML | --add-count N | --revised '<JSON object>')
   fuel-op undo  --turn C <item id>
@@ -64,6 +65,7 @@ const schema = `An item (for items, preview and --revised):
             levers: {psyllium_g, beta_glucan_g, nuts_g, pulses_g, plant_protein_g, brew_method}
               (all six keys; a number, or null = not known, 0 = none;
                brew_method: filtered | unfiltered | espresso | instant | unknown, null for no coffee)
+  items only: spread_id, dish_id, unit_count (dish of this turn; unit is copied by the server)
   --revised takes: item, portion_g, kcal, protein_g, carbs_g, net_carbs_g, fat_g, sat_fat_g, fiber_g, food_class, levers
 Bounds: macros 0 to 300 g, kcal 0 to 3000, portion_g and volume_ml up to 5000. At most 12 items in a call.
 `
@@ -532,6 +534,18 @@ func (c *client) write(path, turn string, body map[string]any) int {
 		fmt.Fprintf(c.out, "refused (%d %s): %s\n", code, ec, msg)
 		return 1
 	}
+	if path == "/fuel/spreads" {
+		var v struct {
+			Spread json.RawMessage `json:"spread"`
+		}
+		if json.Unmarshal(b, &v) != nil || len(v.Spread) == 0 || string(v.Spread) == "null" {
+			fmt.Fprintln(c.out, "unknown: unreadable spread answer. Write nothing more in this turn.")
+			return 1
+		}
+		fmt.Fprintln(c.out, "written")
+		fmt.Fprintln(c.out, string(v.Spread))
+		return 0
+	}
 	var v struct {
 		Result string           `json:"result"`
 		Items  []map[string]any `json:"items"`
@@ -571,6 +585,19 @@ func (c *client) write(path, turn string, body map[string]any) int {
 	fmt.Fprintf(c.out, "budgets of %s after this:\n", v.Date)
 	c.budgets(v.Snap)
 	return 0
+}
+
+func (c *client) spread(a args) int {
+	if len(a.pos) != 1 {
+		fmt.Fprintln(c.out, "usage: fuel-op spread --turn C '<JSON object>'. Nothing was written.")
+		return 1
+	}
+	var body map[string]any
+	if json.Unmarshal([]byte(a.pos[0]), &body) != nil || body == nil {
+		fmt.Fprintln(c.out, "error: spread needs a JSON object. Nothing was written.")
+		return 1
+	}
+	return c.write("/fuel/spreads", a.flags["turn"], body)
 }
 
 func (c *client) items(a args) int {
@@ -680,7 +707,7 @@ func run(argv []string, out io.Writer) int {
 		fmt.Fprint(out, schema)
 		return 0
 	}
-	cmds := []string{"day", "snapshot", "week", "recent", "feed", "preview", "items", "fix", "undo", "move", "relog"}
+	cmds := []string{"day", "snapshot", "week", "recent", "feed", "preview", "spread", "items", "fix", "undo", "move", "relog"}
 	sort.Strings(cmds)
 	if i := sort.SearchStrings(cmds, argv[0]); i >= len(cmds) || cmds[i] != argv[0] {
 		fmt.Fprintf(out, "error: unknown command %q. Run fuel-op help.\n", argv[0])
@@ -715,6 +742,8 @@ func run(argv []string, out io.Writer) int {
 		return c.feed(a)
 	case "preview":
 		return c.preview(a)
+	case "spread":
+		return c.spread(a)
 	case "items":
 		return c.items(a)
 	case "fix":

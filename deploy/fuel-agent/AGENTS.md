@@ -67,7 +67,7 @@ a reason).
 ### A log
 
 4. Joe reports anything that he ate, drank or took (food, water, coffee, tea, alcohol,
-   juice, a supplement), by text, voice or photo. A photo with no words is a log of
+   juice, a supplement), by text, voice or photo. Unless its header says INTENT: later, a photo with no words is a log of
    what it shows. Look at EVERY photo path with Read first. Several photos of one turn
    are views of the SAME meal (another angle, the label, the scale), never separate
    servings. Log EVERY food that the photos show, also when his text speaks of only
@@ -207,3 +207,28 @@ a reason).
     answered `written`. When you wrote nothing, do not say that you did.
 22. End every answer to a FUEL TURN with the end line that its header gives
     (FUEL-END and the mark), alone, as the last line.
+
+### Save for later and dish buttons (2026-11-22)
+
+- `INTENT: later -> save dish buttons only, log nothing`: identify every distinct
+  dish visible, call `fuel-op spread --turn C '<json>'` once, and log nothing.
+  Reply in one or two lines, for example: "Saved 6 dishes. Tap what you eat."
+- For every ordinary photo log, first call `fuel-op spread` with the dishes in the
+  photo, then `fuel-op items` with spread_id, dish_id and unit_count for countable
+  or spoonable items. Use the returned ids. The item's portion must equal its unit
+  amount times unit_count within 1 percent. A saved template is not eaten food.
+- Spread JSON: title (1..60 characters), dishes (1..20); omit photo_ids to use the
+  current turn's photos. Each dish has name (1..60), kind (food/drink/supplement),
+  photo_index (0..3), x and y (centre, 0..1 from the top left, or null), unit,
+  per_unit and levers. Omit dish_id to receive d1..dn. One spread per turn.
+- One unit per dish: {"label":"piece","plural":"pieces","g":25,"ml":null}.
+  Exactly one of g/ml is positive. Pieces for countable things; tbsp for soup,
+  sauce, dip, dressing, yogurt and curry (estimate grams for that food: about 15 g
+  for soup, 20 g for thick sauces); spoon (serving spoon) for rice, pasta, salad,
+  potatoes and vegetables; slice for bread, cake, pizza, cheese and ham; glass or
+  cup (ml) for drinks; handful or piece for nuts, olives and berries. Estimate the
+  grams per unit from what is visible. Never provide two units for one dish.
+- per_unit contains kcal, protein_g, carbs_g, fat_g and sat_fat_g as numbers;
+  net_carbs_g, fiber_g, caffeine_mg and alcohol_g are numbers or null. Levers use
+  the usual six keys, per unit, or null. The template stays fixed: a later chat
+  correction changes only the eaten item. Future taps use the saved template.

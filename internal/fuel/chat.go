@@ -159,7 +159,7 @@ func (s *Service) chatInterrupt(id string) {
 const chatHeader = `FUEL TURN
 Follow the instructions of your workspace (Fuel chat agent). This message is built by fueld, the Fuel server.
 Capability of this turn, for every write: %s
-  (fuel-op <items|fix|undo|move|relog> --turn %s ...; reads need no capability)
+  (fuel-op <spread|items|fix|undo|move|relog> --turn %s ...; reads need no capability)
 End your answer with this line, alone, as the last line: FUEL-END %s
 Received: %s. Log date of this turn: %s. Now: %s.`
 
@@ -233,6 +233,9 @@ func (s *Service) chatMessage(e Entry, capability, mark string, paths []string, 
 	} else {
 		fmt.Fprintf(&b, chatHeader, capability, capability, mark,
 			e.EatenAt.In(loc).Format("Mon 2006-01-02 15:04"), e.Date, now.In(loc).Format("Mon 2006-01-02 15:04 MST"))
+		if e.IntentHint == intentLater {
+			b.WriteString("\nINTENT: later -> save dish buttons only, log nothing")
+		}
 		if e.IntentHint == intentLog {
 			b.WriteString("\nJoe marked this message as a LOG: he ate or drank what the message and the photos show.")
 		}
@@ -588,7 +591,7 @@ func (s *Service) chatStart(e Entry, photos [][]byte, lat map[string]int, t0 tim
 
 // chatWrote reports whether the turn of an entry wrote anything.
 func chatWrote(e Entry) bool {
-	return len(e.ItemIDs)+len(e.FixOps)+len(e.MovedIDs) > 0
+	return e.SpreadID != "" || len(e.ItemIDs)+len(e.FixOps)+len(e.MovedIDs) > 0
 }
 
 // chatFinish makes a chat entry final: ONE journal line with the answer (or
