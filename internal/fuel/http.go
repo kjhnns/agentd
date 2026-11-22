@@ -186,6 +186,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /fuel/spreads", s.handleSpreads)
 	mux.HandleFunc("GET /fuel/spread/{id}", s.handleSpread)
 	mux.HandleFunc("POST /fuel/spread/{id}/tap", s.handleSpreadTap)
+	mux.HandleFunc("POST /fuel/spread/{id}/apply", s.handleSpreadApply)
 	mux.HandleFunc("POST /fuel/log", s.handleLog)
 	mux.HandleFunc("POST /fuel/undo", s.turnBound(func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "undo") }))
 	mux.HandleFunc("POST /fuel/fraction", func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "fraction") })

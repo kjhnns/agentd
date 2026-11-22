@@ -1597,3 +1597,80 @@ days. This release adds no historical photo backfill.
   moves and relogs; future taps are unaffected by an item's revision.
 - **T26.9** fuel-op spread sends the object and turn capability and displays the
   saved ids; fuel-op items passes spread_id/dish_id/unit_count unchanged.
+
+### 26.6 Batched Apply (v3 addendum, 2026-11-22)
+
+`POST /fuel/spread/{id}/apply` is an app-token route with no model call or
+recalibration job. It accepts:
+
+```json
+{
+  "client_id": "apply-request-id",
+  "changes": [
+    {"dish_id": "d1", "delta": 3},
+    {"dish_id": "d2", "delta": -1}
+  ],
+  "local_time": "2026-11-22T19:00:00+01:00"
+}
+```
+
+There must be 1..20 changes, each naming a distinct dish of this spread.
+Each delta is an integer from -50 to 50, excluding zero. Invalid changes
+return 400 `bad_input`; an unknown spread returns 404. The optional
+local_time has the same validation and `targets.tz` day selection as tap.
+
+Each +N creates ONE item with unit_count N through the normal item write
+path: portion or volume, macros, intake and lever amounts are N times the
+dish template. Template amounts remain unchanged. Each -N consumes the
+current effective units of that dish on that day, newest item first with
+the tap creation-time/id ordering. Whole items are undone; the final partial
+item receives an absolute fix reducing its current portion by the remaining
+units, using its latest revised nutrient base. Existing tap fix/undo and
+rounding rules apply. If any removal exceeds the day's available units,
+the entire request returns 409 `nothing_to_remove`, with no item, correction,
+entry or feed write, including additions earlier in the changes array.
+
+Apply reserves the existing client_id claim, acquires all affected
+spread/dish/day locks in stable order, and acquires candidate item locks in
+the same order as chat fixes and moves. It refreshes and rechecks the rows
+under those locks, then validates and plans ALL changes before the first
+write. One journal transaction persists the entry, new items, operations and
+request identity; operation delivery uses the existing local/journal write
+and retry path. This guarantees all-or-nothing validation, not an atomic
+transaction across remote food-row deliveries. Recovery of failed additions
+never compensates earlier items merely referenced by this Apply.
+
+The request creates ONE entry, ONE feed user turn (for example,
+`Saved photo: Croquette +3 pieces, Soup -1 tbsp`) and ONE reply, even when
+several old items are removed. The response has the tap shape: snapshot,
+items affected by this entry and counts for its consumption day. Add-only
+requests use intent `log`; requests with removals use `correct`. Mixed
+replies include both additions and corrections in their operation status
+and macro delta. No per-change entries or feed turns are created.
+
+Idempotency uses the existing seven-day store and durable journal identity.
+A repeat returns the same entry's current state and original date, including
+after restart or midnight, without repeating any write or feed turn. A
+changed body, spread or route with the same client_id returns 409
+`idempotency_conflict`. The existing `/tap` route remains available for builds
+55 and 56, including its -1 behavior for fractional items smaller than one
+unit.
+
+Clients keep dish-card minus/plus edits as local drafts until Apply or Cancel.
+Apply sends one durable outbox request with one stable client_id for the whole
+batch; leaving the card retains the draft in memory. Inline +1 controls still
+use immediate taps. Optimistic counts include applied but unanswered deltas;
+after an attempt, a GET must not replace that optimistic state until the
+request is resolved.
+
+Acceptance coverage in `internal/fuel/spread_test.go`:
+
+- **T26.10** +3 creates one item with unit_count 3 and scaled amounts, one entry,
+  one feed user turn and one reply; repeats before/after restart write once.
+  Changed body or route returns 409.
+- **T26.11** -4 across oldest-to-newest counts 2+1+1+1 undoes the three newest
+  items and fixes the oldest to one unit, with correct nutrient deltas.
+- **T26.12** An excessive -N after a planned addition returns 409 and writes
+  nothing. Mixed positive/negative changes work in either request order.
+- **T26.13** Reject empty/oversized changes, duplicate or unknown dishes,
+  zero/out-of-range/non-integer deltas and agent-token Apply calls.

@@ -1182,6 +1182,13 @@ func (s *Service) compensate(ctx context.Context, readDays map[string]bool) {
 			ids = append(append([]string{}, e.ItemIDs...), e.MovedIDs...)
 		}
 		for _, itemID := range ids {
+			if e.SpreadTap {
+				// A mixed apply also references earlier items it corrected.
+				// Failure of a new original must never cancel those items.
+				if it, ok := s.journal.Item(itemID); ok && it.EntryID != e.ID {
+					continue
+				}
+			}
 			if (e.Intent == "move" || e.Chat != "") && !s.journal.OriginalFailed(itemID) {
 				continue // only the items whose new row failed (a late row)
 			}

@@ -68,7 +68,7 @@ func spreadAgent(h *harness, t *chatTurn, path string, body any) *httptest.Respo
 	h.h.ServeHTTP(w, r)
 	return w
 }
-func seedSpread(t *testing.T, h *harness, intent string) (Spread, *chatTurn) {
+func seedSpread(t *testing.T, h *harness, intent string, dishes ...Dish) (Spread, *chatTurn) {
 	t.Helper()
 	photo, err := h.svc.photos.save([]byte("test photo"))
 	if err != nil {
@@ -80,7 +80,10 @@ func seedSpread(t *testing.T, h *harness, intent string) (Spread, *chatTurn) {
 		t.Fatal(err)
 	}
 	turn := h.svc.turnOpen(e, now)
-	body := map[string]any{"client_id": "spread-create-001", "title": "Lunch", "dishes": testSpread().Dishes}
+	if len(dishes) == 0 {
+		dishes = testSpread().Dishes
+	}
+	body := map[string]any{"client_id": "spread-create-001", "title": "Lunch", "dishes": dishes}
 	w := spreadAgent(h, turn, "/fuel/spreads", body)
 	localCheck(t, w)
 	var v struct {
@@ -510,5 +513,260 @@ func TestSpreadDrinkRelogAndTemplate(t *testing.T) {
 	relog := decode[LogResponse](t, w)
 	if relog.Items[0].UnitCount == nil || *relog.Items[0].UnitCount != 5 || relog.Items[0].SpreadID != sp.ID || relog.Items[0].Effective.CaffeineMG.float() != 475 {
 		t.Fatalf("relog lost intake/unit %+v", relog.Items)
+	}
+}
+
+func applySpread(t *testing.T, h *harness, sp Spread, id string, changes ...spreadChange) tapResult {
+	t.Helper()
+	w := h.post("/fuel/spread/"+sp.ID+"/apply", map[string]any{"client_id": id, "changes": changes})
+	localCheck(t, w)
+	return decode[tapResult](t, w)
+}
+
+func checkApplyFeed(t *testing.T, h *harness, entryID, text string) {
+	t.Helper()
+	w := h.get("/fuel/feed")
+	localCheck(t, w)
+	feed := decode[struct {
+		Items []feedOut `json:"items"`
+	}](t, w)
+	users, replies := 0, 0
+	for _, f := range feed.Items {
+		if f.EntryID == nil || *f.EntryID != entryID {
+			continue
+		}
+		switch f.Role {
+		case "user":
+			users++
+			if f.Text == nil || *f.Text != text {
+				t.Fatalf("apply user text: %+v", f.Text)
+			}
+		case "fuel":
+			replies++
+		}
+	}
+	if users != 1 || replies != 1 {
+		t.Fatalf("apply feed: %d user turns, %d replies", users, replies)
+	}
+}
+
+func TestSpreadApplyAdditionAndReplay(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprint(local), func(t *testing.T) {
+			h := spreadHarness(t, local)
+			d := testSpread().Dishes[0]
+			d.PerUnit.Fiber = spreadNumber(1)
+			d.Levers = &Levers{Pulses: spreadNumber(5)}
+			sp, turn := seedSpread(t, h, "", d)
+			h.svc.turnClose(turn)
+			before := len(h.svc.journal.Entries())
+			r := applySpread(t, h, sp, "apply-plus-three", spreadChange{"d1", 3})
+			if r.Counts["d1"] != 3 || len(r.Items) != 1 || r.Items[0].UnitCount == nil || *r.Items[0].UnitCount != 3 {
+				t.Fatalf("+3: %+v", r)
+			}
+			it := r.Items[0]
+			if it.PortionG == nil || *it.PortionG != 75 || it.PortionBasis != "spread" || it.Effective.Kcal.float() != 150 || it.Effective.Protein.float() != 6 || it.Effective.NetCarbs.float() != 15 || it.Levers.Pulses == nil || *it.Levers.Pulses != 15 {
+				t.Fatalf("scaled item: %+v", it)
+			}
+			if len(h.svc.journal.Ops()) != 1 || len(h.svc.journal.Entries()) != before+1 {
+				t.Fatal("+3 must make one item and one entry")
+			}
+			for i := 0; i < 2; i++ {
+				if i == 1 {
+					h.restart()
+					h.svc.Stop()
+				}
+				repeat := applySpread(t, h, sp, "apply-plus-three", spreadChange{"d1", 3})
+				if repeat.EntryID != r.EntryID || repeat.Items[0].ItemID != it.ItemID || repeat.Counts["d1"] != 3 || len(h.svc.journal.Ops()) != 1 || len(h.svc.journal.Entries()) != before+1 {
+					t.Fatalf("apply repeated: %+v", repeat)
+				}
+				checkApplyFeed(t, h, r.EntryID, "Saved photo: Croquette +3 pieces")
+			}
+			w := h.post("/fuel/spread/"+sp.ID+"/apply", map[string]any{"client_id": "apply-plus-three", "changes": []spreadChange{{"d1", 2}}})
+			if w.Code != 409 || !strings.Contains(w.Body.String(), "idempotency_conflict") {
+				t.Fatalf("changed body: %d %s", w.Code, w.Body)
+			}
+			if w := h.post("/fuel/spread/"+sp.ID+"/tap", map[string]any{"client_id": "apply-plus-three", "dish_id": "d1", "delta": 1}); w.Code != 409 {
+				t.Fatalf("changed route: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestSpreadApplyRemoveAcrossItems(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprint(local), func(t *testing.T) {
+			h := spreadHarness(t, local)
+			sp, turn := seedSpread(t, h, "")
+			h.svc.turnClose(turn)
+			old := applySpread(t, h, sp, "apply-oldest-two", spreadChange{"d1", 2})
+			ids := []string{old.Items[0].ItemID}
+			for i := 0; i < 3; i++ {
+				h.clk.Add(time.Second)
+				r := tapSpread(t, h, sp, fmt.Sprintf("apply-newer-%03d", i), 1, "")
+				ids = append(ids, r.Items[0].ItemID)
+			}
+			before := len(h.svc.journal.Entries())
+			r := applySpread(t, h, sp, "apply-minus-four", spreadChange{"d1", -4})
+			if r.Counts["d1"] != 1 || len(r.Items) != 4 || len(h.svc.journal.Entries()) != before+1 {
+				t.Fatalf("-4: %+v", r)
+			}
+			e, _ := h.svc.journal.Entry(r.EntryID)
+			if len(e.FixOps) != 4 {
+				t.Fatalf("expected three undos and one fix: %+v", e)
+			}
+			for i, state := range r.Items {
+				if state.ItemID != ids[3-i] {
+					t.Fatalf("not newest first: %+v", r.Items)
+				}
+				op, _ := h.svc.journal.Op(e.FixOps[i])
+				if i < 3 {
+					if !state.Undone || op.Reason != "undo" || op.Macros.Kcal.float() != -50 {
+						t.Fatalf("whole item: %+v, %+v", state, op)
+					}
+				} else if state.Undone || state.UnitCount == nil || *state.UnitCount != 1 || state.Effective.Kcal.float() != 50 || op.Reason != "fix" || op.Data["portion_g_after"] != float64(25) || op.Macros.Kcal.float() != -50 {
+					t.Fatalf("partial item: %+v, %+v", state, op)
+				}
+			}
+			repeat := applySpread(t, h, sp, "apply-minus-four", spreadChange{"d1", -4})
+			if repeat.EntryID != r.EntryID || repeat.Counts["d1"] != 1 || len(h.svc.journal.Ops()) != 8 {
+				t.Fatalf("decrement replay: %+v", repeat)
+			}
+			checkApplyFeed(t, h, r.EntryID, "Saved photo: Croquette -4 pieces")
+		})
+	}
+}
+
+func TestSpreadApplyMixedAndRejectBeforeWrites(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprint(local), func(t *testing.T) {
+			h := spreadHarness(t, local)
+			dishes := testSpread().Dishes
+			soup := dishes[0]
+			soup.Name = "Soup"
+			soup.Unit = Unit{Label: "tbsp", Plural: "tbsp", G: spreadNumber(15)}
+			sp, turn := seedSpread(t, h, "", append(dishes, soup)...)
+			h.svc.turnClose(turn)
+			applySpread(t, h, sp, "apply-soup-three", spreadChange{"d2", 3})
+			ops, entries := len(h.svc.journal.Ops()), len(h.svc.journal.Entries())
+			feed, _ := h.svc.feed.Page(0, 100)
+			// The addition is planned first; the later invalid removal must
+			// reject the entire request without persisting even its entry/feed.
+			w := h.post("/fuel/spread/"+sp.ID+"/apply", map[string]any{"client_id": "apply-too-large", "changes": []spreadChange{{"d1", 3}, {"d2", -4}}})
+			if w.Code != 409 || !strings.Contains(w.Body.String(), "nothing_to_remove") {
+				t.Fatalf("over-removal: %d %s", w.Code, w.Body)
+			}
+			afterFeed, _ := h.svc.feed.Page(0, 100)
+			if len(h.svc.journal.Ops()) != ops || len(h.svc.journal.Entries()) != entries || len(afterFeed) != len(feed) {
+				t.Fatal("rejected batch wrote operations, entry or feed")
+			}
+			counts := h.svc.spreadCounts(sp, h.svc.today())
+			if counts["d1"] != 0 || counts["d2"] != 3 {
+				t.Fatal(counts)
+			}
+			r := applySpread(t, h, sp, "apply-mixed-batch", spreadChange{"d1", 3}, spreadChange{"d2", -1})
+			if r.Counts["d1"] != 3 || r.Counts["d2"] != 2 || len(r.Items) != 2 || len(h.svc.journal.Entries()) != entries+1 || len(h.svc.journal.Ops()) != ops+2 {
+				t.Fatalf("mixed batch: %+v", r)
+			}
+			if *r.Items[0].UnitCount != 3 || *r.Items[1].UnitCount != 2 || r.Items[1].Effective.Kcal.float() != 100 {
+				t.Fatalf("mixed items: %+v", r.Items)
+			}
+			checkApplyFeed(t, h, r.EntryID, "Saved photo: Croquette +3 pieces, Soup -1 tbsp")
+			// The reverse order must preserve both changes too.
+			h.clk.Add(time.Second)
+			r = applySpread(t, h, sp, "apply-mixed-reverse", spreadChange{"d2", -1}, spreadChange{"d1", 2})
+			if r.Counts["d1"] != 5 || r.Counts["d2"] != 1 || len(r.Items) != 2 {
+				t.Fatalf("reversed mixed batch: %+v", r)
+			}
+		})
+	}
+}
+
+func TestSpreadApplyValidation(t *testing.T) {
+	h := spreadHarness(t, true)
+	sp, turn := seedSpread(t, h, "")
+	h.svc.turnClose(turn)
+	for _, changes := range []any{
+		nil, []spreadChange{}, []spreadChange{{"d1", 0}}, []spreadChange{{"d1", 51}}, []spreadChange{{"d1", -51}},
+		[]spreadChange{{"d1", 1}, {"d1", -1}}, []spreadChange{{"d1", 1}, {"d20", 1}},
+		[]map[string]any{{"dish_id": "d1", "delta": 1.5}}, make([]spreadChange, 21),
+	} {
+		w := h.post("/fuel/spread/"+sp.ID+"/apply", map[string]any{"client_id": "apply-bad-input", "changes": changes})
+		if w.Code != 400 {
+			t.Fatalf("invalid changes %v: %d %s", changes, w.Code, w.Body)
+		}
+	}
+	if w := spreadAgent(h, nil, "/fuel/spread/"+sp.ID+"/apply", map[string]any{}); w.Code != 403 {
+		t.Fatalf("agent scope: %d %s", w.Code, w.Body)
+	}
+	if len(h.svc.journal.Ops()) != 0 || len(h.svc.journal.Entries()) != 1 {
+		t.Fatal("invalid apply wrote")
+	}
+}
+
+func TestSpreadApplyConcurrentWithTap(t *testing.T) {
+	h := spreadHarness(t, true)
+	d := testSpread().Dishes[0]
+	sp, turn := seedSpread(t, h, "", d, d)
+	h.svc.turnClose(turn)
+	for i := 0; i < 3; i++ {
+		applySpread(t, h, sp, fmt.Sprintf("apply-concurrent-seed-%d", i), spreadChange{"d1", 1}, spreadChange{"d2", 1})
+	}
+	var wg sync.WaitGroup
+	answers := make(chan *httptest.ResponseRecorder, 6)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i/2 == 2 {
+				answers <- h.post("/fuel/spread/"+sp.ID+"/tap", map[string]any{"client_id": "apply-concurrent-tap", "dish_id": "d1", "delta": -1})
+				return
+			}
+			changes := []spreadChange{{"d1", -1}, {"d2", -1}}
+			if i/2 == 1 {
+				changes[0], changes[1] = changes[1], changes[0]
+			}
+			answers <- h.post("/fuel/spread/"+sp.ID+"/apply", map[string]any{"client_id": fmt.Sprintf("apply-concurrent-%d", i/2), "changes": changes})
+		}(i)
+	}
+	wg.Wait()
+	close(answers)
+	for w := range answers {
+		localCheck(t, w)
+	}
+	counts := h.svc.spreadCounts(sp, h.svc.today())
+	if counts["d1"] != 0 || counts["d2"] != 1 || len(h.svc.journal.Ops()) != 11 || len(h.svc.journal.Entries()) != 7 {
+		t.Fatalf("concurrent changes: counts=%v ops=%d entries=%d", counts, len(h.svc.journal.Ops()), len(h.svc.journal.Entries()))
+	}
+}
+
+func TestSpreadApplyFailedAdditionPreservesEarlierItems(t *testing.T) {
+	h := spreadHarness(t, false)
+	d := testSpread().Dishes[0]
+	soup := d
+	soup.Name = "Soup"
+	sp, turn := seedSpread(t, h, "", d, soup)
+	h.svc.turnClose(turn)
+	old := applySpread(t, h, sp, "apply-recovery-seed", spreadChange{"d2", 3})
+	h.clk.Add(time.Second)
+	h.vars.onPost = func(_ int, data map[string]any) (bool, int) {
+		if data["item"] == "Croquette" {
+			return false, 400
+		}
+		return true, 201
+	}
+	w := h.post("/fuel/spread/"+sp.ID+"/apply", map[string]any{"client_id": "apply-recovery-failed", "changes": []spreadChange{{"d1", 3}, {"d2", -1}}})
+	if w.Code != 502 {
+		t.Fatalf("failed addition: %d %s", w.Code, w.Body)
+	}
+	h.svc.compensate(context.Background(), map[string]bool{})
+	counts := h.svc.spreadCounts(sp, h.svc.today())
+	if counts["d1"] != 0 || counts["d2"] != 2 {
+		t.Fatalf("recovery changed earlier items: %v", counts)
+	}
+	for _, op := range h.svc.journal.ItemOps(old.Items[0].ItemID) {
+		if op.Reason == "compensation" {
+			t.Fatal("failed new item compensated an earlier item")
+		}
 	}
 }

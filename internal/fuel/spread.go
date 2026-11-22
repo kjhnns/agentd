@@ -373,9 +373,11 @@ func (s *Service) handleSpreads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"spreads": out})
 }
 
-// A tap owns its client claim before selection, then the dish/day lock and
-// (for a decrement) the selected item lock. Selection and writes share the
-// normal food journal transaction, including the request's durable identity.
+type spreadChange struct {
+	DishID string `json:"dish_id"`
+	Delta  int    `json:"delta"`
+}
+
 func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ClientID  string `json:"client_id"`
@@ -390,10 +392,39 @@ func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errf(400, "bad_input", false, "client_id and delta 1 or -1 required"))
 		return
 	}
+	s.applySpread(w, r, body.ClientID, body.LocalTime, hashOf("spread-tap", r.PathValue("id"), body), []spreadChange{{body.DishID, body.Delta}}, false)
+}
+
+func (s *Service) handleSpreadApply(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ClientID  string         `json:"client_id"`
+		Changes   []spreadChange `json:"changes"`
+		LocalTime string         `json:"local_time"`
+	}
+	if !s.readJSONBody(w, r, &body) {
+		return
+	}
+	if !clientIDRe.MatchString(body.ClientID) || len(body.Changes) < 1 || len(body.Changes) > 20 {
+		writeErr(w, errf(400, "bad_input", false, "client_id and 1 to 20 changes required"))
+		return
+	}
+	seen := map[string]bool{}
+	for _, c := range body.Changes {
+		if seen[c.DishID] || c.Delta == 0 || c.Delta < -50 || c.Delta > 50 {
+			writeErr(w, errf(400, "bad_input", false, "changes need unique dishes and non-zero integer deltas from -50 to 50"))
+			return
+		}
+		seen[c.DishID] = true
+	}
+	s.applySpread(w, r, body.ClientID, body.LocalTime, hashOf("spread-apply", r.PathValue("id"), body), body.Changes, true)
+}
+
+// Both routes claim the request before selection, lock dishes then items in
+// stable key order, and plan every operation before the single journal commit.
+func (s *Service) applySpread(w http.ResponseWriter, r *http.Request, clientID, localTime, hash string, changes []spreadChange, batch bool) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.o.Budget)
 	defer cancel()
-	hash := hashOf("spread-tap", r.PathValue("id"), body)
-	claim, ae := s.claim(ctx, body.ClientID, "log", hash)
+	claim, ae := s.claim(ctx, clientID, "log", hash)
 	if ae != nil {
 		writeErr(w, ae)
 		return
@@ -401,7 +432,7 @@ func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 	if claim.replay != nil {
 		e, ok := s.journal.Entry(claim.replay.EntryID)
 		if !ok {
-			writeErr(w, errf(500, "internal", false, "tap entry missing"))
+			writeErr(w, errf(500, "internal", false, "spread entry missing"))
 			return
 		}
 		s.answerTap(ctx, w, e)
@@ -413,21 +444,31 @@ func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, errf(404, "not_found", false, "unknown spread"))
 		return
 	}
-	var dish *Dish
-	for i := range sp.Dishes {
-		if sp.Dishes[i].ID == body.DishID {
-			dish = &sp.Dishes[i]
-		}
+	dishes := map[string]Dish{}
+	for _, d := range sp.Dishes {
+		dishes[d.ID] = d
 	}
-	if dish == nil {
-		writeErr(w, errf(400, "bad_input", false, "unknown dish"))
-		return
+	var dishIDs, descriptions []string
+	negative := map[string]bool{}
+	for _, c := range changes {
+		d, ok := dishes[c.DishID]
+		if !ok {
+			writeErr(w, errf(400, "bad_input", false, "unknown dish"))
+			return
+		}
+		dishIDs = append(dishIDs, d.ID)
+		negative[d.ID] = c.Delta < 0
+		unit := d.Unit.Plural
+		if c.Delta == 1 || c.Delta == -1 {
+			unit = d.Unit.Label
+		}
+		descriptions = append(descriptions, fmt.Sprintf("%s %+d %s", d.Name, c.Delta, unit))
 	}
 	now := s.o.Now()
 	at := now
-	if body.LocalTime != "" {
+	if localTime != "" {
 		var err error
-		at, err = time.Parse(time.RFC3339, body.LocalTime)
+		at, err = time.Parse(time.RFC3339, localTime)
 		if err != nil || now.Sub(at) > 48*time.Hour || at.Sub(now) > 5*time.Minute {
 			writeErr(w, errf(400, "bad_input", false, "local_time must be RFC3339, within 48 hours past and 5 minutes future"))
 			return
@@ -439,125 +480,217 @@ func (s *Service) handleSpreadTap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	date := at.In(targets.loc).Format("2006-01-02")
-	lock := s.itemLock("spread:" + sp.ID + ":" + dish.ID + ":" + date)
-	if !lock.LockCtx(ctx) {
-		writeErr(w, errf(503, "busy", true, "tap busy"))
-		return
+	sort.Strings(dishIDs)
+	for _, id := range dishIDs {
+		lock := s.itemLock("spread:" + sp.ID + ":" + id + ":" + date)
+		if !lock.LockCtx(ctx) {
+			writeErr(w, errf(503, "busy", true, "spread busy"))
+			return
+		}
+		defer lock.Unlock()
 	}
-	defer lock.Unlock()
 	if !s.freshen(ctx, date) {
 		writeErr(w, errf(502, "upstream_failed", true, "could not read food rows"))
 		return
 	}
-	e := Entry{ID: newID("en_"), ClientID: body.ClientID, ReqHash: hash, Date: date, EatenAt: at, CreatedAt: now, Intent: "log", PhotoIDs: sp.PhotoIDs, SpreadTap: true, SpreadID: sp.ID, UserText: fmt.Sprintf("%+d %s %s", body.Delta, dish.Unit.Label, dish.Name)}
+	candidates, unlock, ae := s.lockSpreadItems(ctx, sp.ID, date, negative)
+	if ae != nil {
+		writeErr(w, ae)
+		return
+	}
+	defer unlock()
+	sort.Slice(candidates, func(i, j int) bool { return s.newerSpreadItem(candidates[i].RowKey, candidates[j].RowKey) })
+	rows, _, _ := s.cache.Rows(date)
+	e := Entry{ID: newID("en_"), ClientID: clientID, ReqHash: hash, Date: date, EatenAt: at, CreatedAt: now, Intent: "log", PhotoIDs: sp.PhotoIDs, SpreadTap: true, SpreadID: sp.ID, UserText: "Saved photo: " + strings.Join(descriptions, ", ")}
+	if !batch {
+		c := changes[0]
+		e.UserText = fmt.Sprintf("%+d %s %s", c.Delta, dishes[c.DishID].Unit.Label, dishes[c.DishID].Name)
+	}
 	var its []Item
 	var ops []Op
-	if body.Delta == 1 {
-		mi := dish.modelItem()
-		n := 1.0
-		mi.spread = SpreadItem{SpreadID: sp.ID, DishID: dish.ID, Unit: &dish.Unit, UnitCount: &n}
-		its = s.buildItems(&ModelOutput{Items: []ModelItem{mi}}, e)
-		its[0].Basis = "spread"
-		it := its[0]
-		e.ItemIDs = []string{it.ID}
-		id := newID("op_")
-		ops = []Op{{ID: id, Kind: "original", EntryID: e.ID, ItemID: it.ID, RowItemID: it.ID, Date: date, Data: originalRowData(it, id, strings.Join(sp.PhotoIDs, ",")), Macros: it.Orig, CreatedAt: now, State: OpPending, Attempts: 1, LastTry: now}}
-	} else {
-		// Re-select after acquiring the item lock if a concurrent chat undo or
-		// move removed it. No stale selection can change another day's item.
-		for {
-			s.stateMu.RLock()
-			candidates := s.dayItems(date)
-			s.stateMu.RUnlock()
-			var chosen *DayItem
-			for i := range candidates {
-				d := &candidates[i]
-				// dayItems contains active rows, including fractions whose display
-				// count rounds to zero.
-				if d.SpreadID == sp.ID && d.DishID == dish.ID {
-					if chosen == nil || s.newerSpreadItem(d.RowKey, chosen.RowKey) {
-						chosen = d
-					}
-				}
+	for ci, c := range changes {
+		dish := dishes[c.DishID]
+		if c.Delta > 0 {
+			it, op := s.spreadAddition(sp, dish, c.Delta, e)
+			its = append(its, it)
+			ops = append(ops, op)
+			e.ItemIDs = append(e.ItemIDs, it.ID)
+			e.FixLines = append(e.FixLines, FixLine{OpID: op.ID, ItemID: it.ID, Text: descriptions[ci]})
+			continue
+		}
+		remaining := float64(-c.Delta)
+		for _, d := range candidates {
+			if d.DishID != c.DishID || remaining <= 0 {
+				continue
 			}
-			if chosen == nil {
-				writeErr(w, errf(409, "nothing_to_remove", false, "no active item of this dish on this day"))
-				return
-			}
-			il := s.itemLock(chosen.RowKey)
-			if !il.LockCtx(ctx) {
-				writeErr(w, errf(503, "busy", true, "item busy"))
-				return
-			}
-			if err := s.cache.RefreshDay(ctx, date); err != nil {
-				il.Unlock()
-				writeErr(w, errf(502, "upstream_failed", true, "could not read food rows"))
-				return
-			}
-			it, exists := s.journal.Item(chosen.RowKey)
-			rows, _, _ := s.cache.Rows(date)
-			g := itemGroup(rows, chosen.RowKey)
+			it, exists := s.journal.Item(d.RowKey)
+			g := itemGroup(rows, d.RowKey)
 			if !exists || g == nil || g.c.undone {
-				il.Unlock()
 				continue
 			}
 			v := s.viewItem(it)
 			if v.pending || v.failed || !v.origDone {
-				il.Unlock()
 				writeErr(w, errf(409, "pending", true, "item is not ready"))
 				return
 			}
-			m := spreadItemForRows(it.SpreadItem, g)
-			count := *m.UnitCount
-			var op *Op
-			if count <= 1 {
-				o := s.newCorrectionOp(it, requiredKnown(g.c.cancel()), "undo", nil)
-				leverCancel(reduceLevers(g)).putInto(o.Data)
-				op = &o
-				e.Intent = "undo"
-			} else {
-				base, _, _ := groupBase(g)
-				p, vol := amountsAfter(g, g.c.effective(), base)
-				tgt := FixTarget{}
-				// Reduce the current amount by one unit, using the current revised
-				// nutrient base. absoluteCorrection takes an absolute target.
-				if dish.Unit.G != nil {
-					n := *p - *dish.Unit.G
-					tgt.PortionG = &n
-				} else {
-					n := *vol - *dish.Unit.ML
-					tgt.VolumeML = &n
-				}
-				op, ae = s.absoluteCorrection(it, rows, tgt, "fix", nil)
-				e.Intent = "correct"
-				if ae != nil {
-					il.Unlock()
-					writeErr(w, ae)
-					return
-				}
+			count := *spreadItemForRows(it.SpreadItem, g).UnitCount
+			op, ae := s.spreadRemoval(it, dish, rows, remaining)
+			if ae != nil {
+				writeErr(w, ae)
+				return
 			}
-			defer il.Unlock()
-			e.ItemIDs = []string{it.ID}
+			e.ItemIDs = append(e.ItemIDs, it.ID)
 			if op != nil {
 				op.Attempts, op.LastTry = 1, now
-				ops = []Op{*op}
-				e.FixOps = []string{op.ID}
-				e.FixLines = []FixLine{{OpID: op.ID, ItemID: it.ID, Text: e.UserText}}
+				ops = append(ops, *op)
+				text := describeFix(it, op)
+				if op.Reason == "undo" {
+					text = "Removed " + it.Name + "."
+				}
+				if !batch {
+					text = e.UserText
+				}
+				e.FixLines = append(e.FixLines, FixLine{OpID: op.ID, ItemID: it.ID, Text: text})
 			}
-			break
+			if !batch {
+				// Legacy -1 also removes a fractional item smaller than one unit.
+				remaining = 0
+				e.Intent = "correct"
+				if count <= 1 {
+					e.Intent = "undo"
+				}
+			} else {
+				remaining = round1(remaining - count)
+				e.Intent = "correct"
+			}
 		}
+		if remaining > 0 {
+			writeErr(w, errf(409, "nothing_to_remove", false, "not enough active units of this dish on this day"))
+			return
+		}
+	}
+	if isChatFix(e) {
+		// Mixed batches include originals here so status and the reply's
+		// macro delta account for every operation of this entry.
+		for _, op := range ops {
+			e.FixOps = append(e.FixOps, op.ID)
+		}
+	} else {
+		e.FixLines = nil
 	}
 	s.stateMu.Lock()
 	err = s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &e, Items: its, Ops: ops})
 	s.stateMu.Unlock()
 	if err != nil {
-		writeErr(w, errf(500, "internal", true, "could not persist tap"))
+		writeErr(w, errf(500, "internal", true, "could not persist spread changes"))
 		return
 	}
-	_ = s.idem.Put(idemRec{ClientID: body.ClientID, Hash: hash, Kind: "log", At: now, EntryID: e.ID, ItemIDs: e.ItemIDs})
+	_ = s.idem.Put(idemRec{ClientID: clientID, Hash: hash, Kind: "log", At: now, EntryID: e.ID, ItemIDs: e.ItemIDs})
 	s.runOps(ctx, ops)
 	s.answerTap(ctx, w, e)
 }
+
+// Keep locks in the same order as chat fixes/moves. Re-select after refreshing
+// under those locks; a concurrent move may have introduced a new candidate.
+func (s *Service) lockSpreadItems(ctx context.Context, spreadID, date string, negative map[string]bool) ([]DayItem, func(), *apiError) {
+	selectItems := func() []DayItem {
+		s.stateMu.RLock()
+		defer s.stateMu.RUnlock()
+		var out []DayItem
+		for _, d := range s.dayItems(date) {
+			if d.SpreadID == spreadID && negative[d.DishID] {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	for {
+		items := selectItems()
+		sort.Slice(items, func(i, j int) bool { return items[i].RowKey < items[j].RowKey })
+		var locks []*itemMutex
+		unlock := func() {
+			for _, l := range locks {
+				l.Unlock()
+			}
+		}
+		locked := map[string]bool{}
+		for _, d := range items {
+			l := s.itemLock(d.RowKey)
+			if !l.LockCtx(ctx) {
+				unlock()
+				return nil, nil, errf(503, "busy", true, "item busy")
+			}
+			locks = append(locks, l)
+			locked[d.RowKey] = true
+		}
+		if len(items) > 0 {
+			if err := s.cache.RefreshDay(ctx, date); err != nil {
+				unlock()
+				return nil, nil, errf(502, "upstream_failed", true, "could not read food rows")
+			}
+		}
+		current := selectItems()
+		retry := false
+		for _, d := range current {
+			retry = retry || !locked[d.RowKey]
+		}
+		if !retry {
+			return current, unlock, nil
+		}
+		unlock()
+		if ctx.Err() != nil {
+			return nil, nil, errf(503, "busy", true, "item busy")
+		}
+	}
+}
+
+func (s *Service) spreadAddition(sp Spread, dish Dish, count int, e Entry) (Item, Op) {
+	mi := dish.modelItem()
+	n := float64(count)
+	for _, p := range []**float64{&mi.PortionG, &mi.VolumeML, &mi.Kcal, &mi.ProteinG, &mi.CarbsG, &mi.FatG, &mi.SatFatG, &mi.NetCarbsG, &mi.FiberG, &mi.CaffeineMG, &mi.AlcoholG} {
+		if *p != nil {
+			v := **p * n
+			*p = &v
+		}
+	}
+	if mi.Levers != nil {
+		lev := *mi.Levers
+		for _, p := range lev.ptrs() {
+			if *p != nil {
+				v := **p * n
+				*p = &v
+			}
+		}
+		mi.Levers = &lev
+	}
+	mi.spread = SpreadItem{SpreadID: sp.ID, DishID: dish.ID, Unit: &dish.Unit, UnitCount: &n}
+	it := s.buildItems(&ModelOutput{Items: []ModelItem{mi}}, e)[0]
+	it.Basis = "spread"
+	id := newID("op_")
+	return it, Op{ID: id, Kind: "original", EntryID: e.ID, ItemID: it.ID, RowItemID: it.ID, Date: e.Date, Data: originalRowData(it, id, strings.Join(sp.PhotoIDs, ",")), Macros: it.Orig, CreatedAt: e.CreatedAt, State: OpPending, Attempts: 1, LastTry: e.CreatedAt}
+}
+
+func (s *Service) spreadRemoval(it Item, dish Dish, rows []Value, count float64) (*Op, *apiError) {
+	g := itemGroup(rows, it.ID)
+	if *spreadItemForRows(it.SpreadItem, g).UnitCount <= count {
+		op := s.newCorrectionOp(it, requiredKnown(g.c.cancel()), "undo", nil)
+		leverCancel(reduceLevers(g)).putInto(op.Data)
+		return &op, nil
+	}
+	base, _, _ := groupBase(g)
+	p, vol := amountsAfter(g, g.c.effective(), base)
+	tgt := FixTarget{}
+	// Absolute amount against the latest revised base, just like tap -1.
+	if dish.Unit.G != nil {
+		n := *p - count**dish.Unit.G
+		tgt.PortionG = &n
+	} else {
+		n := *vol - count**dish.Unit.ML
+		tgt.VolumeML = &n
+	}
+	return s.absoluteCorrection(it, rows, tgt, "fix", nil)
+}
+
 func (s *Service) newerSpreadItem(a, b string) bool {
 	createdAt := func(id string) time.Time {
 		for _, op := range s.journal.ItemOps(id) {
