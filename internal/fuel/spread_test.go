@@ -770,3 +770,145 @@ func TestSpreadApplyFailedAdditionPreservesEarlierItems(t *testing.T) {
 		}
 	}
 }
+
+func TestSpreadApplyMixedLastMeal(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("local=%v/reverse=%v", local, reverse), func(t *testing.T) {
+				h := spreadHarness(t, local)
+				d := testSpread().Dishes[0]
+				soup := d
+				soup.Name = "Soup"
+				sp, turn := seedSpread(t, h, "", d, soup)
+				h.svc.turnClose(turn)
+				old := applySpread(t, h, sp, "apply-last-seed", spreadChange{"d2", 3})
+				h.clk.Add(time.Second)
+				changes := []spreadChange{{"d1", 3}, {"d2", -1}}
+				if reverse {
+					changes[0], changes[1] = changes[1], changes[0]
+				}
+				r := applySpread(t, h, sp, "apply-last-mixed", changes...)
+				e, ok := h.svc.newestLogEntry()
+				if !ok || e.ID != r.EntryID || r.Intent != "log" || len(e.FixOps) != 2 {
+					t.Fatalf("mixed batch is not the latest meal with corrections: %+v", e)
+				}
+				items := h.svc.todaysActiveItems()
+				if len(items) != 2 || items[0].Name != "Croquette" || items[1].ID != old.Items[0].ItemID {
+					t.Fatalf("recent items include correction targets as new items: %+v", items)
+				}
+				for _, ref := range []string{"last", "Croquette", items[0].ID} {
+					it, ok := h.svc.resolveRef(ref, unitShare)
+					if !ok || it.ID != items[0].ID {
+						t.Fatalf("%q resolved to %+v", ref, it)
+					}
+				}
+				h.model.fn = func(in ModelInput) string {
+					if len(in.LastItems) != 2 {
+						t.Errorf("model items: %+v", in.LastItems)
+					}
+					for _, it := range in.LastItems {
+						if it.NewestEntry != (it.ItemID == items[0].ID) {
+							t.Errorf("incorrect newest meal flag: %+v", it)
+						}
+					}
+					return corr(corrForm("last", `"share":0.5`))
+				}
+				fixed := h.tell("apply-last-half", "only half of the last meal")
+				if len(fixed.Items) != 1 || fixed.Items[0].ItemID != items[0].ID {
+					t.Fatalf("corrected the wrong meal: %+v", fixed)
+				}
+				counts := h.svc.spreadCounts(sp, h.svc.today())
+				if counts["d1"] != 1.5 || counts["d2"] != 2 {
+					t.Fatalf("last meal correction counts: %v", counts)
+				}
+			})
+		}
+	}
+}
+
+func TestSpreadApplyMixedRecoveryReply(t *testing.T) {
+	h := spreadHarness(t, false)
+	d := testSpread().Dishes[0]
+	b, c := d, d
+	b.Name, c.Name = "Bread", "Soup"
+	sp, turn := seedSpread(t, h, "", d, b, c)
+	h.svc.turnClose(turn)
+	applySpread(t, h, sp, "apply-reply-seed", spreadChange{"d3", 3})
+	h.clk.Add(time.Second)
+	h.vars.onPost = func(_ int, data map[string]any) (bool, int) {
+		if data["item"] == "Bread" {
+			return false, 400
+		}
+		return true, 201
+	}
+	body := map[string]any{"client_id": "apply-reply-failed", "changes": []spreadChange{{"d1", 1}, {"d2", 1}, {"d3", -1}}}
+	path := "/fuel/spread/" + sp.ID + "/apply"
+	if w := h.post(path, body); w.Code != 502 {
+		t.Fatalf("failed batch: %d %s", w.Code, w.Body)
+	}
+	rec, ok := h.svc.idem.Get("apply-reply-failed")
+	if !ok {
+		t.Fatal("missing batch")
+	}
+	// Persist a reply before compensation, as recovery can do on startup.
+	h.svc.materializeFeed(context.Background(), 0)
+	h.svc.reconcileOnce(context.Background())
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			h.restart()
+			h.svc.Stop()
+		}
+		w := h.get("/fuel/entry/" + rec.EntryID)
+		localCheck(t, w)
+		r := decode[LogResponse](t, w)
+		text := texts(r)
+		if r.Status != StatusFailed || !strings.Contains(text, "Croquette is not logged.") || !strings.Contains(text, "Bread is not logged.") || !strings.Contains(text, "Corrected Soup") || strings.Contains(text, "+1") {
+			t.Fatalf("recovered summary: %s", w.Body)
+		}
+		found := false
+		for _, block := range r.Blocks {
+			if block.Widget == "macros_today" {
+				found = true
+				added := block.Data.(map[string]any)["added"].(map[string]any)
+				if added["kcal"] != float64(-50) || added["protein_g"] != float64(-2) {
+					t.Fatalf("compensated addition still counted: %v", added)
+				}
+			}
+		}
+		if !found || len(r.Items) != 3 || !r.Items[0].Undone || r.Items[0].Effective.Kcal.float() != 0 {
+			t.Fatalf("recovered state: %+v", r)
+		}
+		feed := decode[struct {
+			Items []feedOut `json:"items"`
+		}](t, h.get("/fuel/feed"))
+		found = false
+		for _, f := range feed.Items {
+			if f.Role != "fuel" || f.EntryID == nil || *f.EntryID != rec.EntryID || len(f.Blocks) == 0 {
+				continue
+			}
+			found = true
+			if texts(LogResponse{Blocks: f.Blocks}) != text {
+				t.Fatalf("stale feed summary: %+v", f.Blocks)
+			}
+			for _, block := range f.Blocks {
+				if block.Widget == "macros_today" {
+					added := block.Data.(map[string]any)["added"].(map[string]any)
+					if added["kcal"] != float64(-50) {
+						t.Fatalf("stale feed additions: %v", added)
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatal("missing recovered feed reply")
+		}
+		counts := h.svc.spreadCounts(sp, h.svc.today())
+		if counts["d1"] != 0 || counts["d2"] != 0 || counts["d3"] != 2 {
+			t.Fatalf("recovered counts: %v", counts)
+		}
+		n := len(h.svc.journal.Ops())
+		if w := h.post(path, body); w.Code != 502 || len(h.svc.journal.Ops()) != n {
+			t.Fatalf("failed replay: %d %s", w.Code, w.Body)
+		}
+	}
+}

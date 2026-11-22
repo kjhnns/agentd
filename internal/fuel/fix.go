@@ -306,7 +306,7 @@ func (s *Service) todaysActiveItems() []Item {
 			break
 		}
 		for i := len(e.ItemIDs) - 1; i >= 0; i-- {
-			if it, ok := s.journal.Item(e.ItemIDs[i]); ok && s.itemActive(it) {
+			if it, ok := s.journal.Item(e.ItemIDs[i]); ok && it.EntryID == e.ID && s.itemActive(it) {
 				out = append(out, s.shown(it))
 			}
 		}
@@ -350,7 +350,7 @@ func (s *Service) resolveRef(ref, unit string) (Item, bool) {
 		}
 		for i := len(e.ItemIDs) - 1; i >= 0; i-- {
 			it, ok := s.journal.Item(e.ItemIDs[i])
-			if ok && s.itemActive(it) && (unit != unitToday || it.Date == s.today()) {
+			if ok && it.EntryID == e.ID && s.itemActive(it) && (unit != unitToday || it.Date == s.today()) {
 				cands = append(cands, s.shown(it))
 			}
 		}
@@ -404,7 +404,7 @@ func (s *Service) resolveLast(unit string) (Item, bool) {
 			return Item{}, false
 		}
 		for i := len(e.ItemIDs) - 1; i >= 0; i-- {
-			if it, ok := s.journal.Item(e.ItemIDs[i]); ok && s.itemActive(it) {
+			if it, ok := s.journal.Item(e.ItemIDs[i]); ok && it.EntryID == e.ID && s.itemActive(it) {
 				return it, true
 			}
 		}
@@ -623,6 +623,20 @@ func (s *Service) correctSummary(e Entry) string {
 			if op, ok := s.journal.Op(l.OpID); ok {
 				it, _ := s.journal.Item(op.ItemID)
 				switch {
+				case op.Kind == "original":
+					v := s.viewItem(it)
+					switch {
+					case v.pending:
+						text = "Still saving " + it.Name + "."
+					case v.state.Undone || op.State == OpFailed || v.state.UnitCount == nil || *v.state.UnitCount == 0:
+						text = it.Name + " is not logged."
+					default:
+						unit := v.state.Unit.Plural
+						if *v.state.UnitCount == 1 {
+							unit = v.state.Unit.Label
+						}
+						text = fmt.Sprintf("%s +%s %s", v.state.Item, fmtNum(*v.state.UnitCount), unit)
+					}
 				case op.State == OpFailed && op.Reason == "undo":
 					text = "Could not remove " + it.Name + "; it is still logged."
 				case op.State == OpFailed:

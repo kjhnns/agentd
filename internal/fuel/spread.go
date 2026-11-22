@@ -578,6 +578,11 @@ func (s *Service) applySpread(w http.ResponseWriter, r *http.Request, clientID, 
 	} else {
 		e.FixLines = nil
 	}
+	if len(its) > 0 {
+		// New items make this a meal even when the batch also corrects
+		// earlier items. Keep those corrections in FixOps/FixLines.
+		e.Intent = "log"
+	}
 	s.stateMu.Lock()
 	err = s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &e, Items: its, Ops: ops})
 	s.stateMu.Unlock()

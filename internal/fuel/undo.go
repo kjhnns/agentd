@@ -10,10 +10,10 @@ import (
 	"time"
 )
 
-// isChatFix reports a chat entry that only changes earlier items: a
-// correction ("correct") or a removal ("undo"). Both render from FixLines.
+// isChatFix reports entries rendered from FixLines, including mixed spread
+// batches whose intent is log because they also own new items.
 func isChatFix(e Entry) bool {
-	return e.Intent == "correct" || e.Intent == "undo" || e.Intent == "move"
+	return e.Intent == "correct" || e.Intent == "undo" || e.Intent == "move" || (e.SpreadTap && len(e.FixOps) > 0)
 }
 
 // amountMatches: an item matches a stated amount when its current or its

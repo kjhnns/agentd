@@ -1117,7 +1117,15 @@ func correctBlocks(s *Service, e Entry, snap Snapshot) []Block {
 	for _, id := range e.FixOps {
 		// Only the deltas of the displayed day; others are named in the text.
 		if op, ok := s.journal.Op(id); ok && op.State != OpFailed && op.Date == snap.Date {
-			ms = append(ms, op.Macros)
+			if op.Kind == "original" {
+				// An addition may have been corrected or compensated since
+				// this batch ran; show its current contribution.
+				if it, ok := s.journal.Item(op.ItemID); ok {
+					ms = append(ms, s.viewItem(it).state.Effective)
+				}
+			} else {
+				ms = append(ms, op.Macros)
+			}
 		}
 	}
 	// The summary is its own block (re-rendered from the ops' current state
@@ -2283,6 +2291,15 @@ func (s *Service) handleFeed(w http.ResponseWriter, r *http.Request) {
 				blocks := append([]Block(nil), fo.Blocks...)
 				blocks[0].Text = s.correctSummary(e)
 				fo.Blocks = blocks
+				if e.SpreadTap {
+					resp, _ := s.buildLogResponseLocked(e)
+					if resp.renderErr != nil {
+						s.stateMu.RUnlock()
+						writeErr(w, errf(503, "targets_invalid", false, "targets invalid"))
+						return
+					}
+					fo.Blocks = resp.Blocks
+				}
 			}
 		}
 		if it.ShowItems && it.EntryID != nil {
