@@ -291,6 +291,9 @@ func (s *Service) localRecordValue(op recOp) sqlstore.LocalValue {
 }
 
 func (l *localStore) importOnce(ctx context.Context, date string, now time.Time) error {
+	if l.remote == nil {
+		return nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	list, err := l.remote.ListVariables(ctx)
@@ -361,6 +364,9 @@ func (l *localStore) importOnce(ctx context.Context, date string, now time.Time)
 	return l.db.SetLocalMeta(ctx, "local_variables", string(b))
 }
 func (l *localStore) exportOnce(ctx context.Context, now time.Time) error {
+	if l.remote == nil {
+		return nil
+	}
 	if !l.export {
 		return nil
 	}
@@ -496,6 +502,9 @@ func (s *Service) localSync(ctx context.Context, date string) {
 	s.calibDirty.Store(true)
 }
 func (s *Service) localLoop(ctx context.Context) {
+	if s.o.DisableRemote {
+		return
+	}
 	day := time.NewTicker(2 * time.Minute)
 	full := time.NewTicker(20 * time.Minute)
 	window := time.NewTicker(10 * time.Minute)

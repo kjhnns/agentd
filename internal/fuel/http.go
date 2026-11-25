@@ -117,6 +117,33 @@ func (s *Service) gate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if s.o.AccountID != "" {
+			p, ok := PrincipalFromContext(r.Context())
+			if !ok || p.AccountID != s.o.AccountID {
+				writeErr(w, errf(401, "unauthorized", false, "missing or wrong token"))
+				return
+			}
+			if !principalAllows(p, r) {
+				writeErr(w, errf(403, "forbidden", false, "insufficient scope"))
+				return
+			}
+			if r.Header.Get(turnHeader) != "" {
+				writeErr(w, errf(400, "bad_input", false, "X-Fuel-Turn is for the agent token only"))
+				return
+			}
+			if r.URL.Path != "/fuel/admin/store-status" {
+				if !s.Ready() {
+					writeErr(w, errf(503, "busy", true, "starting up"))
+					return
+				}
+				if _, err := s.loadTargets(); err != nil {
+					writeErr(w, errf(503, "targets_invalid", false, "the targets file is invalid; fix it on the server"))
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == "/fuel/admin/store-status" {
 			if !s.authed(r) {
 				writeErr(w, errf(http.StatusUnauthorized, "unauthorized", false, "missing or wrong token"))

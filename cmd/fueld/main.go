@@ -26,11 +26,30 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		if err := adminCLI(os.Args[2:], os.Stdout); err != nil {
+			log.Fatalf("fueld admin: %v", err)
+		}
+		return
+	}
+
 	cfgPath := flag.String("config", fuel.DefaultConfigPath(), "path to the fueld config (mode 0600)")
 	flag.Parse()
 	cfg, err := fuel.LoadDaemonConfig(*cfgPath)
 	if err != nil {
 		log.Fatalf("fueld: config: %v", err)
+	}
+	if len(flag.Args()) > 0 && flag.Args()[0] == "admin" {
+		if err := runAdmin(context.Background(), cfg, flag.Args()[1:], os.Stdout); err != nil {
+			log.Fatalf("fueld admin: %v", err)
+		}
+		return
+	}
+	if cfg.AccountsEnabled {
+		if err := runAccountDaemon(cfg); err != nil {
+			log.Fatalf("fueld: %v", err)
+		}
+		return
 	}
 	svc, err := build(cfg)
 	if err != nil {
@@ -144,7 +163,7 @@ func newBot(cfg fuel.DaemonConfig, svc *fuel.Service) (*fuel.TelegramBot, error)
 	}), nil
 }
 
-func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
+func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service, error) {
 	if err := cfg.ValidateCodex(context.Background()); err != nil {
 		return nil, err
 	}
@@ -219,7 +238,7 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 	if key := cfg.ResolvedWhisperKey(); key != "" {
 		asr = media.NewWhisper(key, cfg.WhisperModel, "")
 	}
-	return fuel.New(fuel.Options{
+	opts := fuel.Options{
 		Recal:           recal,
 		Question:        question,
 		Chat:            chatOpts,
@@ -243,7 +262,11 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 		StravaDir:       cfg.StravaDir,
 		TestMode:        cfg.TestMode,
 		Web:             fuel.WebOptions{Enabled: cfg.WebEnabled, PublicOrigin: cfg.PublicOrigin, InsecureTestCookie: cfg.WebInsecureTestCookie},
-	})
+	}
+	for _, option := range options {
+		option(&opts)
+	}
+	return fuel.New(opts)
 }
 
 // Handler serves only /fuel/* (everything else 404) and recovers a panic

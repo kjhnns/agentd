@@ -25,6 +25,13 @@ import (
 // Options configures a Service. Durations left zero take the spec defaults;
 // tests shorten them.
 type Options struct {
+	// DisableRemote uses local storage without remote imports or exports.
+	DisableRemote bool
+	// AccountID requires the authenticated principal to name this account.
+	AccountID string
+	// ModelSlots bounds model and transcription calls across Services.
+	ModelSlots chan struct{}
+
 	Token   string
 	Vars    Variables
 	FoodVar string
@@ -157,9 +164,9 @@ func (o Options) Validate() error {
 		return errors.New("fuel: store_mode must be off, shadow or local")
 	}
 	switch {
-	case o.Token == "":
+	case o.Token == "" && o.AccountID == "":
 		return errors.New("fuel: token resolves to empty")
-	case o.Vars == nil:
+	case o.Vars == nil && !o.DisableRemote:
 		return errors.New("fuel: no Variables client")
 	case o.Model == nil:
 		return errors.New("fuel: no model")
@@ -234,6 +241,8 @@ func (o *Options) defaults() {
 // New validates the options and opens the stores (journal replay, idem
 // compaction, feed, photos). It does no network I/O.
 func New(o Options) (*Service, error) {
+	prepareAccountOptions(&o)
+
 	if err := o.Validate(); err != nil {
 		return nil, err
 	}
