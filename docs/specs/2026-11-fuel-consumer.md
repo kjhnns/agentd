@@ -486,6 +486,10 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
   (null means "no document yet"); on success the document is stored atomically in the
   account store, new custom metrics enter the registry, 200 `{revision, warnings}`.
   `DELETE /fuel/goals` `{base_revision}` removes the document (targets off).
+  No route may propose or save energy targets or an energy block for an account known to be under 18.
+  A valid document whose `profile.birth_year` gives an age under 18 at the decision date durably marks the safety record through the guarded writer, even when energy makes the PUT fail.
+  Such a PUT with energy is refused with "Energy goals are unavailable under age 18; please discuss nutrition goals with a clinician."; without energy, it stores the document and marks the account.
+  Only an explicit adult age in `goal_facts`, or a valid document with an adult birth year sent through PUT, clears this ineligibility.
 - `GET /fuel/buttons?limit=N` (default 12, max 40) -> `{pinned, suggested, workouts}`: the
   result of `RankButtons` over the logged items of the last 400 days and the stored
   preferences, plus the workout buttons. `PUT /fuel/buttons/{key}` `{pin_rank, hidden,
@@ -536,9 +540,16 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   `gain`. `diet`, `constraints` and `notes` are never asked for; the user may state them at
   any time); `propose_goals {base_revision, document}`; `accept_proposal {proposal_id}`.
   (Revised 2026-11-25: the first version asked one fact per turn, nine turns.)
-- When a turn completes the last group and carries no other request, CODE makes the
-  proposal in that same turn from the starting document (`goals.Template`): no extra turn
-  and no model arithmetic. Later turns let the model change the proposal on request.
+- Facts come first: code validates and merges the turn's `goal_facts` and persists their safety effect before a clinical reply, refusal or failed proposal; an under-18 age invalidates a pending energy proposal in the same guarded write.
+  The reply for that turn is the clinical sentence when `clinical_topic` is set, otherwise the fixed minor sentence when an under-18 age was supplied.
+  A `goal_facts` with every fact null is a no-op accepted beside any operation and may be omitted when the message states no fact.
+- When a turn completes the last group and carries no other request, CODE makes the proposal in that same turn from the starting document (`goals.Template`), with no extra turn or model arithmetic.
+  A completing turn's requested targets and custom metric definitions overlay that template by metric and period, using the same dated inputs and safety facts as proposal validation.
+  Its proposal contains only schema, targets and their custom metric definitions; an explicit energy request is a target on metric `kcal`, and `document.energy` stays out of that proposal.
+  Later turns send the whole changed document.
+  Context `fixed_metrics` lists built-in ids, labels and units; the model uses a built-in id for the same measurement and defines a custom metric only for a different measurement.
+  A custom label equal to a built-in label is refused with a sentence naming the collision and offering both choices: use the built-in id for the same measurement, or choose a distinct label for a different measurement.
+  A pasted document gets that same collision sentence as its refusal reply.
 - A successful `PUT /fuel/goals` or `DELETE /fuel/goals` clears the draft and any stored
   proposal in the same transaction.
 - Code computes, the model never does: with age, height, weight, sex and activity present
@@ -546,12 +557,15 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   "mifflin_st_jeor", activity_factor}` (factors 1.2, 1.375, 1.55, 1.725). A proposal must
   take its energy numbers from this block. The context also carries the current goals
   document, the draft and the last 10 goals turns.
-- Guards on a proposal, in code: the document passes `goals.Decode`, `goals.Validate` and
-  `goals.CompatibleWith`; a day energy cap or range top below `max(bmr_kcal, 1200)` is
-  refused; an energy target more than 25 percent under `tdee_kcal` is refused; a refusal is
-  a fixed sentence plus the nearest allowed number, never an error. No clinical advice:
-  the existing clinical rule applies.
-- These energy guards also apply to `PUT /fuel/goals` when the account has a complete basis; without a basis the PUT route retains its C7 behavior.
+- Guards on a proposal, in code: the document passes `goals.Decode`, `goals.Validate` and `goals.CompatibleWith`; the daily energy minimum is `max(bmr_kcal, 1200, 0.75 * tdee_kcal)` with a complete basis, and without a complete basis a daily cap or range top must reach `max(bmr_kcal, 1200)` when BMR can be computed, or 1200 otherwise.
+  Numeric energy limits propose the nearest allowed value with a fixed clamp sentence; structural errors, changed custom meanings, unresolved energy and energy for minors are still refused.
+  Clamp sentences name each adjusted quantity, such as "daily energy target" or "energy baseline", use its final adjustment, and deduplicate identical adjustments.
+  PUT and acceptance validate the exact document without clamping.
+  No clinical advice: the existing clinical rule applies.
+- These energy guards also apply to `PUT /fuel/goals` when the account has a complete basis; without a basis the PUT route retains its C7 behavior, including the unconditional minor restriction.
+  A goals-chat document whose valid `profile.birth_year` gives an age under 18 at the decision date durably marks the safety record through the guarded writer, even if the proposal is refused.
+  No route may propose or save energy targets or an energy block while that record is ineligible; only an explicit adult age in `goal_facts` or a valid adult birth-year document through PUT clears it.
+  The number scan cannot tell 900 mg from 900 kcal; every outcome stays inside the guards.
 - The answer of a goals turn: the entry response carries, besides the reply text, a block
   `{"type": "goals_proposal", "proposal_id", "base_revision", "document", "summary"}` when
   the turn made a proposal; `summary` is a list of short sentences rendered by code, one
@@ -559,6 +573,7 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   a later goals turn the model may send `accept_proposal` when the user agrees in words;
   code then stores the document with the same checks as the PUT route. A proposal expires
   after 24 hours or when the stored revision changes.
+  Range summaries show absolute bounds only for absolute values; relative values retain their dependency in words, no number has more than one decimal, and zero tolerance shows one value.
 - Pasted material is user text of a goals turn (at most 16,000 characters there). It is
   data: the model may take facts and targets from it and must still pass every guard.
 

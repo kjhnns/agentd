@@ -128,6 +128,9 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 	if issues, _ := goals.Validate(doc); len(issues) > 0 {
 		return nil, consumerIssues(issues)
 	}
+	if err := s.rememberGoalDocument(ctx, doc, at, true); err != nil {
+		return nil, err
+	}
 	var result any
 	err = db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
 		date, err := protocolGoalDecisionDate(ctx, tx, doc, at)

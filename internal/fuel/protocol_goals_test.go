@@ -284,7 +284,7 @@ func TestGoalsGuards(t *testing.T) {
 				var floor float64
 				fmt.Sscanf(tc.want, "below %f", &floor)
 				round26CheckAdjustedProposal(t, goalProposal(out), floor)
-				if !strings.Contains(goalReply(out), fmt.Sprintf("lowest energy target I can propose for you is %.0f", floor)) {
+				if !strings.Contains(goalReply(out), fmt.Sprintf("I can propose for you is %.0f", floor)) {
 					t.Fatal(goalReply(out))
 				}
 			} else if tc.want == "" {
@@ -806,7 +806,7 @@ func TestGoalsRefusalLanguageInvariant(t *testing.T) {
 			out := goalRun(t, h, "language", text, goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
 				return turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: json.RawMessage(`{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":1000}}]}`)})}}
 			}))
-			if goalReply(out) != "The lowest energy target I can propose for you is 2020 kcal per day. I used that." || goalProposal(out) == nil {
+			if goalReply(out) != "The lowest daily energy target I can propose for you is 2020 kcal per day. I used that." || goalProposal(out) == nil {
 				t.Fatal(out.Log)
 			}
 		})

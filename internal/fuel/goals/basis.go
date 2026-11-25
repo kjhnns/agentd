@@ -249,11 +249,8 @@ func Summary(d Doc) []string {
 			if t.Tolerance != nil {
 				tol = *t.Tolerance
 			}
-			value, _, reason := ResolveTarget(d, t, Input{})
-			if value == nil {
-				line = fmt.Sprintf("%s: range unavailable (%s)", m.Label, strings.ReplaceAll(reason, "_", " "))
-			} else {
-				low, high := *value*(1-tol), *value*(1+tol)
+			if t.Value.Abs != nil {
+				low, high := *t.Value.Abs*(1-tol), *t.Value.Abs*(1+tol)
 				if t.Metric == "kcal" {
 					low, high = math.Round(low/10)*10, math.Round(high/10)*10
 				}
@@ -263,6 +260,30 @@ func Summary(d Doc) []string {
 				if summaryNumber(low) == summaryNumber(high) {
 					line = fmt.Sprintf("%s: %s per %s", m.Label, strings.TrimSpace(summaryNumber(low)+" "+unit), period(t))
 				}
+			} else {
+				coefficient, suffix := 0.0, ""
+				switch {
+				case t.Value.PerKg != nil:
+					coefficient, suffix = *t.Value.PerKg, unit+" per kg of reference weight"
+				case t.Value.Per1000Kcal != nil:
+					coefficient, suffix = *t.Value.Per1000Kcal, unit+" per 1000 kcal"
+				case t.Value.EnergyFrac != nil:
+					coefficient, suffix = *t.Value.EnergyFrac*100, "% of energy"
+				case t.Value.OfEnergy != nil:
+					coefficient, suffix = *t.Value.OfEnergy*100, "% of your energy budget"
+				}
+				bounds := summaryNumber(coefficient*(1-tol)) + " to " + summaryNumber(coefficient*(1+tol)) + " " + strings.TrimSpace(suffix)
+				if tol == 0 {
+					bounds = summaryNumber(coefficient) + " " + strings.TrimSpace(suffix)
+				}
+				bounds = strings.ReplaceAll(bounds, " %", "%")
+				if t.Value.OfEnergy != nil && *t.Value.OfEnergy == 1 && tol > 0 {
+					bounds = "within " + summaryNumber(tol*100) + "% of your energy budget"
+				}
+				if period(t) == "week" {
+					bounds = "seven times " + bounds
+				}
+				line = fmt.Sprintf("%s: %s per %s", m.Label, bounds, period(t))
 			}
 		}
 		if t.When != nil {

@@ -118,12 +118,35 @@ func protocolEnsureGoalSafetyStore(ctx context.Context, db *sqlstore.Store) erro
 
 func protocolWriteGoalSafety(ctx context.Context, db interface {
 	SetLocalMeta(context.Context, string, string) error
+	LocalMeta(context.Context, string) (string, error)
 }, safety protocolGoalSafety) error {
 	raw, err := json.Marshal(safety)
 	if err != nil {
 		return err
 	}
-	return db.SetLocalMeta(ctx, goalSafetyKey, string(raw))
+	if err := db.SetLocalMeta(ctx, goalSafetyKey, string(raw)); err != nil {
+		return err
+	}
+	if safety.Ineligible {
+		raw, err := db.LocalMeta(ctx, goalProposalKey)
+		if err != nil {
+			return err
+		}
+		if raw != "" {
+			var proposal ProtocolGoalsProposal
+			if err := json.Unmarshal([]byte(raw), &proposal); err != nil {
+				return err
+			}
+			doc, err := goals.Decode(proposal.Document)
+			if err != nil {
+				return err
+			}
+			if goalHasEnergy(doc) {
+				return db.SetLocalMeta(ctx, goalProposalKey, "")
+			}
+		}
+	}
+	return nil
 }
 
 func completeSafetyFacts(f goals.Facts) bool {
@@ -176,6 +199,43 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 			safety.Facts = protocolMergeGoalFacts(safety.Facts, basis)
 			return protocolWriteGoalSafety(ctx, tx, safety)
 		})
+	})
+}
+
+// Callers hold the account write guard. Retain age even when the document is refused.
+func (s *Service) rememberGoalDocument(ctx context.Context, doc goals.Doc, at time.Time, put bool) error {
+	if doc.Profile == nil || doc.Profile.BirthYear == nil {
+		return nil
+	}
+	return s.local.db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
+		date, err := protocolGoalDecisionDate(ctx, tx, doc, at)
+		if err != nil {
+			return err
+		}
+		day, err := time.Parse("2006-01-02", date)
+		if err != nil {
+			return err
+		}
+		year := *doc.Profile.BirthYear
+		if year < 1900 || year > day.Year() {
+			return nil
+		}
+		age := day.Year() - year
+		if age >= 18 && !put {
+			return nil
+		}
+		safety, err := protocolReadGoalSafety(ctx, tx)
+		if err != nil {
+			return err
+		}
+		safety.Ineligible = age < 18
+		safety.AgeStatedAt = at
+		safety.Facts.AgeYears = &age
+		if safety.StatedDates == nil {
+			safety.StatedDates = map[string]string{}
+		}
+		safety.StatedDates["age_years"] = date
+		return protocolWriteGoalSafety(ctx, tx, safety)
 	})
 }
 
