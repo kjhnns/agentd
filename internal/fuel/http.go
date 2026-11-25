@@ -2538,15 +2538,10 @@ func writeProtocolLog(w http.ResponseWriter, out ProtocolTurnResponse) {
 }
 
 func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in logInput, imgs []*processedImage, transcript *string, eatenAt, now time.Time, loc *time.Location) {
-	if doc, _, err := s.consumerGoals(ctx); err != nil {
+	loc, err := s.accountLocation(ctx)
+	if err != nil {
 		protocolHTTPError(w, err)
 		return
-	} else if doc != nil && doc.TZ != "" {
-		loc, err = time.LoadLocation(doc.TZ)
-		if err != nil {
-			protocolHTTPError(w, err)
-			return
-		}
 	}
 	mode := in.Intent
 	if mode == "" {
@@ -2564,22 +2559,12 @@ func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in
 		message.Transcript = *transcript
 	}
 	var photos []ProtocolCurrentPhoto
-	cleanupCtx := ctx
 	defer func() {
-		if len(photos) == 0 {
-			return
-		}
-		id, _, err := s.protocolIngressIdentity(context.WithoutCancel(cleanupCtx), in.ClientID)
-		if err == nil && id == "" {
-			_ = s.withAccountWrites(cleanupCtx, func(context.Context) error {
-				for _, photo := range photos {
-					s.photos.remove([]string{photo.ID})
-				}
-				return nil
-			})
+		if err := s.rollbackProtocolPhotos(ctx, photos); err != nil {
+			log.Printf("fuel: protocol photo rollback: %v", err)
 		}
 	}()
-	err := s.withAccountWrites(ctx, func(context.Context) error {
+	err = s.withAccountWrites(ctx, func(context.Context) error {
 		for _, img := range imgs {
 			id, err := s.photos.save(img.Stored)
 			if err != nil {
@@ -2612,15 +2597,54 @@ func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in
 		Transport: s.o.ProtocolTransport, Effort: s.o.ProtocolEffort,
 		Request: ProtocolExecuteRequest{ClientID: in.ClientID, EffectiveAtExplicit: in.LocalTime != "", Metadata: audit,
 			Context: ProtocolContextRequest{Turn: ProtocolTurn{
-				StateRevision: "admission", ReceivedAt: now, EffectiveAt: eatenAt, TZ: loc.String(), Date: eatenAt.In(loc).Format("2006-01-02"),
+				StateRevision: "admission", ReceivedAt: now, EffectiveAt: eatenAt, TZ: loc.String(), Date: accountDate(eatenAt, loc),
 				Mode: mode, Via: via, Provider: s.o.ProtocolProvider, Model: s.o.ProtocolModel,
 			}, Message: message, CurrentPhotos: photos}},
 	}
 	ctx = context.WithValue(ctx, protocolAdmissionKey{}, &protocolAdmissionPhase{identity: admissionIdentity{in.ClientID, in.hash()}, photo: len(imgs) > 0})
 	out, err := RunProtocolTurn(ctx, s, req)
+	if out.TurnID != "" && !out.Replay {
+		s.logProtocolFailure(ctx, out.TurnID)
+	}
 	if err != nil {
 		protocolHTTPError(w, err)
 		return
 	}
 	writeProtocolLog(w, out)
+}
+
+// logProtocolFailure reads only the durable diagnostic, never model content.
+func (s *Service) logProtocolFailure(ctx context.Context, id string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	turn, err := s.local.db.GetTurn(ctx, id)
+	if err != nil || turn.State != sqlstore.TurnFailed {
+		return
+	}
+	var failure ProtocolFailure
+	if json.Unmarshal(turn.Failure, &failure) != nil {
+		return
+	}
+	path, code := "", ""
+	if len(failure.Issues) > 0 {
+		path, code = protocolIssueLogPath(failure.Issues[0].Path), failure.Issues[0].Code
+	}
+	log.Printf("fuel: protocol turn failed turn_id=%q failure_code=%q issue_path=%q issue_code=%q", id, failure.Code, path, code)
+}
+
+// protocolIssueLogPath hides model-chosen ids, custom keys and unknown fields.
+func protocolIssueLogPath(path string) string {
+	allowed := " $ operations context context_id schema clinical_topic reply op_id kind payload source target selector_id version date preview duplicate span items item food metrics custom document goals value portion_g kcal protein_g carbs_g net_carbs_g fat_g sat_fat_g fiber_g sugar_g water_ml caffeine_mg alcohol_g source_item_id source_version source_key source_id source_type selector item_id reason changes evidence amount unit quantity name label basis no_candidate storage transport "
+	parts := strings.Split(path, ".")
+	for i, part := range parts {
+		base := strings.SplitN(part, "[", 2)[0]
+		if (i > 0 && parts[i-1] == "operations") || !strings.Contains(allowed, " "+base+" ") {
+			parts[i] = "*"
+			continue
+		}
+		if base != part {
+			parts[i] = base + "[*]"
+		}
+	}
+	return strings.Join(parts, ".")
 }

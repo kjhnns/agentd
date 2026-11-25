@@ -21,6 +21,7 @@ import (
 // The remote client is private to import/export background work.
 type localStore struct {
 	db       *sqlstore.Store
+	calendar *sqlstore.Store
 	remote   Variables
 	food     string
 	defaults []VarInfo
@@ -292,6 +293,13 @@ func (s *Service) initLocal() error {
 		return s.commitStore(context.Background(), func(ctx context.Context) error {
 			return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "records", Data: b}}, []sqlstore.LocalValue{v}, l.export)
 		})
+	}
+	if s.o.Consumer {
+		l.calendar, err = sqlstore.OpenReadOnly(s.o.StorePath)
+		if err != nil {
+			db.Close()
+			return err
+		}
 	}
 	return nil
 }
@@ -819,26 +827,33 @@ func (s *Service) recoverProtocolStartup(ctx context.Context) error {
 		return err
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, "SELECT id FROM turns ORDER BY accepted_at,id")
+	rows, err := db.QueryContext(ctx, "SELECT id,state FROM turns ORDER BY accepted_at,id")
 	if err != nil {
 		return err
 	}
 	var ids []string
+	interrupted := map[string]bool{}
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var state sqlstore.TurnState
+		if err := rows.Scan(&id, &state); err != nil {
 			rows.Close()
 			return err
 		}
 		ids = append(ids, id)
+		interrupted[id] = state == sqlstore.TurnAccepted
 	}
 	err = errors.Join(rows.Err(), rows.Close())
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
-		if _, err := e.Recover(ctx, id); err != nil {
+		result, err := e.Recover(ctx, id)
+		if err != nil {
 			return err
+		}
+		if interrupted[id] && result.State == sqlstore.TurnFailed {
+			s.logProtocolFailure(ctx, id)
 		}
 		if _, err := PollProtocolTurn(ctx, s, id); err != nil {
 			return err

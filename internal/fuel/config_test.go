@@ -92,3 +92,27 @@ func TestTurnProtocolOptionsGate(t *testing.T) {
 		})
 	}
 }
+
+func TestConsumerEnabledConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw                 string
+		consumer, protocol, valid bool
+	}{
+		{"defaults", "", false, false, true},
+		{"both off", "consumer_enabled = false\nturn_protocol_enabled = false", false, false, true},
+		{"consumer only", "consumer_enabled = true\nstore_mode = \"local\"", true, false, true},
+		{"both on", "consumer_enabled = true\nturn_protocol_enabled = true\nstore_mode = \"local\"", true, true, true},
+		{"nonlocal consumer", "consumer_enabled = true", true, false, true},
+		{"invalid boolean", "consumer_enabled = \"true\"", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseDaemonConfig([]byte(tc.raw))
+			if (err == nil) != tc.valid {
+				t.Fatal(err)
+			}
+			if err == nil && (cfg.ConsumerEnabled != tc.consumer || cfg.TurnProtocolEnabled != tc.protocol) {
+				t.Fatalf("%+v", cfg)
+			}
+		})
+	}
+}

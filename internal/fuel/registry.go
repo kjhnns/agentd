@@ -267,6 +267,7 @@ func (r *Registry) Close() {
 
 func prepareAccountOptions(o *Options) {
 	if o.AccountID != "" {
+		o.TargetsFile = accountTargetsFile
 		o.DisableRemote = true
 		o.Recal = RecalOptions{}
 		o.Question = QuestionOptions{}

@@ -479,6 +479,9 @@ func (s *Service) materializeFeed(ctx context.Context, minAge time.Duration) {
 func (s *Service) loadTargets() (*Targets, error) {
 	s.targetsMu.Lock()
 	defer s.targetsMu.Unlock()
+	if s.o.AccountID != "" {
+		return accountTargets(), nil
+	}
 	var mod time.Time
 	exists := false
 	if s.o.TargetsFile != "" {
@@ -529,6 +532,9 @@ func (s *Service) Close() {
 		s.shadow.close()
 	}
 	if s.local != nil {
+		if s.local.calendar != nil {
+			_ = s.local.calendar.Close()
+		}
 		_ = s.local.db.Close()
 	}
 	_ = s.journal.Close()
@@ -592,7 +598,7 @@ func (s *Service) Resolve(ctx context.Context) error {
 		}
 	}
 	s.mu.Unlock()
-	if s.o.TurnProtocolEnabled {
+	if s.o.Consumer && s.local != nil {
 		return s.recoverProtocolStartup(ctx)
 	}
 	return nil
@@ -726,6 +732,21 @@ func (op Op) LastTryOr() time.Time {
 
 func (s *Service) today() string {
 	t, _ := s.loadTargets()
+	if s.o.Consumer && t != nil {
+		calendar := s
+		if s.local != nil && s.local.calendar != nil {
+			// Consumer writes can ask for today while holding the writer connection.
+			// Reuse the targets view and read committed goals on a separate connection.
+			options := s.o
+			options.TargetsFile = ""
+			frozen := *t
+			frozen.isDefaults = true
+			calendar = &Service{o: options, local: &localStore{db: s.local.calendar}, targets: &frozen, targetsSeen: true}
+		}
+		if date, err := calendar.accountToday(context.Background()); err == nil {
+			return date
+		}
+	}
 	loc := time.UTC
 	if t != nil {
 		loc = t.loc
@@ -1678,6 +1699,15 @@ func (s *Service) snapInputFor(date string) (snapInput, error) {
 	t, err := s.loadTargets()
 	if err != nil {
 		return snapInput{}, err
+	}
+	if s.o.Consumer {
+		loc, err := s.accountLocation(context.Background())
+		if err != nil {
+			return snapInput{}, err
+		}
+		copy := *t
+		copy.loc = loc
+		t = &copy
 	}
 	var acts []Activity
 	var stravaAt time.Time

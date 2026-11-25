@@ -239,9 +239,23 @@ func parseHHMM(s string) (int, error) {
 	return int(m[1][0]-'0')*600 + int(m[1][1]-'0')*60 + int(m[2][0]-'0')*10 + int(m[2][1]-'0'), nil
 }
 
+// accountTargetsFile selects a target-free fallback without filesystem access.
+const accountTargetsFile = "\x00fuel-account-targets"
+
+func accountTargets() *Targets {
+	return &Targets{
+		Protein: Target{Kind: "floor"}, SatFat: Target{Kind: "cap"},
+		Fiber: Target{Kind: "floor"}, Kcal: Target{Kind: "pace"},
+		NetCarbs: Target{Kind: "pace"}, TZ: "UTC", loc: time.UTC, endMin: 24 * 60,
+	}
+}
+
 // LoadTargets reads the targets file. Missing: the built-in defaults (the
 // caller logs once). Invalid: an error, and the routes answer 503.
 func LoadTargets(path string) (*Targets, bool, error) {
+	if path == accountTargetsFile {
+		return accountTargets(), false, nil
+	}
 	b, err := os.ReadFile(expandHome(path))
 	if errors.Is(err, os.ErrNotExist) {
 		t, perr := ParseTargets([]byte(DefaultTargetsJSON))
