@@ -5,6 +5,7 @@ package turnproto
 // Decode bounds the original provider bytes before inspecting the envelope.
 // Validate checks the complete list and seals a copied pre-call context.
 // Simulate returns detached receipts, previews and touched-day contributions.
+// WriteIntents returns an ordered snapshot of the simulated writes.
 // DecodeReply checks optional wording without changing those operations.
 // Commit authorization, version rechecks and durable plan consumption stay outside
 // this package. The caller must perform them atomically under its lifecycle gate.
@@ -24,7 +25,8 @@ package turnproto
 // Imported mutations require explicit supported forms and capabilities.
 // Snapshot aliases must describe exactly the same canonical item.
 //
-// Stored estimates and scaled metrics round to tenths, half away from zero.
+// Fixed estimates and scaled fixed metrics round to tenths, half away from zero.
+// Custom values never round during normalization, scaling or summation.
 // Exact scale-one relogs preserve the source's numeric precision and nulls.
 // A deterministic fix must leave a base share in (0, 4], including delta forms.
 // New estimates retain soft plausibility check flags.

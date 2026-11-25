@@ -63,7 +63,7 @@ func scaleFood(in Food, f float64) Food {
 	}
 	for k, v := range out.Custom {
 		if v != nil {
-			out.Custom[k] = ptr(round(*v * f))
+			out.Custom[k] = ptr(*v * f)
 		}
 	}
 	for _, p := range leverPointers(out.Levers) {
@@ -284,8 +284,8 @@ func totals(items []Item, c Context) Totals {
 			}
 		}
 	}
-	for id, v := range t.Values {
-		t.Values[id] = round(v)
+	for _, id := range fixedMetricIDs() {
+		t.Values[id] = round(t.Values[id])
 	}
 	return t
 }

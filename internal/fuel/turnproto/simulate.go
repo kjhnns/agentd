@@ -38,6 +38,7 @@ type Result struct {
 	ConsumedPlans []string
 	Days          map[string]DayChange // Only contributions of touched and new items.
 	Checks        []Issue
+	intents       []WriteIntent
 }
 
 // Simulate returns values, never persistence IDs. Daily changes are contributions
@@ -56,6 +57,7 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 	newNames := map[string]bool{}
 	written := map[string]string{}
 	bound := map[string]bool{}
+	rawSpreads := map[string]SaveDishes{}
 	fail := func(op string, e error) (Result, []Issue) { return Result{}, []Issue{pathError(op, e)} }
 	get := func(ref ItemRef) (Item, error) {
 		it, err := selected(ref, c, true)
@@ -140,9 +142,13 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 				if f.StapleKey != nil || f.Kind != dish.Kind {
 					return fail(o.OpID, issue("dish", "dish", "bound item has a staple key or different kind"))
 				}
-				amount, unit := rawFood.PortionG, dish.Unit.G
+				unitForCheck := dish.Unit
+				if normalize {
+					unitForCheck = rawSpreads[p.Dish.SaveOpID].Dishes[p.Dish.DishIndex].Unit
+				}
+				amount, unit := rawFood.PortionG, unitForCheck.G
 				if unit == nil {
-					amount, unit = rawFood.VolumeML, dish.Unit.ML
+					amount, unit = rawFood.VolumeML, unitForCheck.ML
 				}
 				want := val(unit) * p.Dish.UnitCount
 				if normalize && (amount == nil || want <= 0 || math.Abs(*amount-want) > want*.01+1e-9) {
@@ -158,6 +164,9 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 				return fail(o.OpID, err)
 			}
 		case SaveDishes:
+			if normalize {
+				rawSpreads[o.OpID] = clone(p)
+			}
 			for i, d := range p.Dishes {
 				portion, volume := d.Unit.G, d.Unit.ML
 				f := Food{Item: d.Name, Kind: d.Kind, PortionG: portion, VolumeML: volume, PortionBasis: "photo_estimate", FoodClass: "other", Nutrients: d.PerUnit, Custom: d.Custom, Levers: d.Levers, Assumption: "portion_estimate"}
@@ -167,9 +176,14 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 						return fail(o.OpID, err)
 					}
 					f = nf
+					p.Dishes[i].Unit.G = f.PortionG
+					p.Dishes[i].Unit.ML = f.VolumeML
 					p.Dishes[i].PerUnit = f.Nutrients
 					p.Dishes[i].Custom = f.Custom
 					p.Dishes[i].Levers = f.Levers
+				}
+				if val(f.PortionG)+val(f.VolumeML) <= 0 {
+					return fail(o.OpID, issue("dishes", "rounding", "dish unit rounds to zero"))
 				}
 				if why := hardPlausibility(f); why != "" {
 					return fail(o.OpID, issue("dishes", "implausible", why))
@@ -210,7 +224,7 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					return fail(o.OpID, issue("change", "dish", "bound revision cannot set a staple key"))
 				}
 				// An explicit later measurement may replace the previous reading.
-				if it.Food.ScaleG != nil {
+				if normalize && it.Food.ScaleG != nil {
 					reading, fresh := c.NewMeasurements[it.ID]
 					fresh = fresh && f.ScaleG != nil && *f.ScaleG == reading
 					if !fresh && (f.ScaleG == nil || *f.ScaleG != *it.Food.ScaleG) {
@@ -411,6 +425,7 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 			r.Days[day] = DayChange{totals(nil, c), totals(after[day], c)}
 		}
 	}
+	r.intents = buildWriteIntents(n, r)
 	return r, nil
 }
 func itemPtr(it Item) *Item { out := clone(it); return &out }
