@@ -70,6 +70,8 @@ type WeekPeriod struct {
 	IncompleteDays    int          `json:"incomplete_days"`
 	ConsumedIsPartial bool         `json:"consumed_is_partial"`
 	Budgets           []WeekBudget `json:"budgets"`
+
+	ItemMetrics map[string]itemMetricTotal `json:"item_metrics,omitempty"`
 }
 
 // Last7Period is the last seven dates of R.
@@ -79,6 +81,8 @@ type Last7Period struct {
 	Days           []WeekDay      `json:"days"`
 	IncompleteDays int            `json:"incomplete_days"`
 	Budgets        []PeriodBudget `json:"budgets"`
+
+	ItemMetrics map[string]itemMetricTotal `json:"item_metrics,omitempty"`
 }
 
 // WeekAmount is a context amount (no judgement).
@@ -688,5 +692,21 @@ func (s *Service) handleWeek(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, in.weekView())
+	v := in.weekView()
+	if s.o.Consumer {
+		period := func(from, to string) map[string]itemMetricTotal {
+			var rows []Value
+			for d := from; d <= to && d <= today; d = dateAdd(d, 1) {
+				rs, _ := in.rowsFor(d)
+				rows = append(rows, rs...)
+			}
+			if !hasItemMetrics(rows) {
+				return nil
+			}
+			return itemMetricTotals(rows)
+		}
+		v.Week.ItemMetrics = period(v.Week.From, v.Week.To)
+		v.Last7.ItemMetrics = period(v.Last7.From, v.Last7.To)
+	}
+	writeJSON(w, http.StatusOK, v)
 }

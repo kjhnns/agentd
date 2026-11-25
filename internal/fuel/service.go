@@ -854,6 +854,7 @@ func originalRowData(it Item, opID string, photoRef string) map[string]any {
 	}
 	it.SpreadItem.putInto(d)
 	it.Orig.putInto(d)
+	it.ItemMetrics.putInto(d)
 	// Lever keys are written only when known, never as null (spec 18.6).
 	it.levers.putInto(d)
 	if it.brew != "" {
@@ -1394,18 +1395,26 @@ func doneContribution(ops []Op) (Macros, bool) {
 func (s *Service) newCorrectionOp(it Item, m Macros, reason string, fraction *float64) Op {
 	opID := newID("op_")
 	rowItem := newID("it_")
-	return Op{
+	op := Op{
 		ID: opID, Kind: "correction", EntryID: it.EntryID, ItemID: it.ID, RowItemID: rowItem,
 		Reason: reason, Fraction: fraction, Date: it.Date, Macros: m,
 		Data:      correctionRowData(it, m, opID, rowItem, reason),
 		CreatedAt: s.o.Now(), State: OpPending,
 	}
+	if s.o.Consumer && (reason == "undo" || reason == "compensation") {
+		rows, _, _ := s.cache.Rows(it.Date)
+		if g := itemGroup(rows, it.ID); g != nil {
+			itemMetricsForGroup(g).scale(-1).putInto(op.Data)
+		}
+	}
+	return op
 }
 
 // ---- item state ----
 
 // ItemState is the wire shape of one item (spec section 10).
 type ItemState struct {
+	ItemMetrics
 	SpreadItem
 	ItemID       string   `json:"item_id"`
 	ValueID      *string  `json:"value_id"`
@@ -1512,6 +1521,9 @@ func (s *Service) viewItem(it Item) itemView {
 	rows, _, _ := s.cache.Rows(it.Date)
 	if g := itemGroup(rows, it.ID); g != nil && g.c.rows > 0 {
 		eff = g.c.effective()
+		if s.o.Consumer {
+			st.ItemMetrics = itemMetricsForGroup(g)
+		}
 		// An applied second opinion is the item's new BASE (spec 16).
 		if _, _, ok := recalBase(g); ok {
 			bm, bp, _ := groupBase(g)
