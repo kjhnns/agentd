@@ -46,6 +46,10 @@ func (s *Store) CommitLocal(ctx context.Context, events []LocalEvent, values []L
 }
 
 func commitLocal(ctx context.Context, tx *sql.Tx, events []LocalEvent, values []LocalValue, export bool) error {
+	return commitLocalChecked(ctx, tx, events, values, export, false)
+}
+
+func commitLocalChecked(ctx context.Context, tx *sql.Tx, events []LocalEvent, values []LocalValue, export, strict bool) error {
 	var err error
 	for _, e := range events {
 		if !json.Valid(e.Data) {
@@ -60,11 +64,11 @@ func commitLocal(ctx context.Context, tx *sql.Tx, events []LocalEvent, values []
 			if err != nil {
 				return err
 			}
-			if err := mirrorLegacy(ctx, tx, e.Stream, fmt.Sprintf("local:%d", seq), e.Data); err != nil {
+			if err := mirrorLocalChecked(ctx, tx, e.Stream, fmt.Sprintf("local:%d", seq), e.Data, strict); err != nil {
 				return err
 			}
 			if e.Stream == "journal" {
-				if err := projectLocalOps(ctx, tx, e.Data); err != nil {
+				if err := projectLocalOpsChecked(ctx, tx, e.Data, strict); err != nil {
 					return err
 				}
 			}
@@ -82,7 +86,12 @@ func commitLocal(ctx context.Context, tx *sql.Tx, events []LocalEvent, values []
 		if e != nil {
 			return e
 		}
-		if n == 0 {
+		if strict {
+			if err := checkLocalValue(ctx, tx, v); err != nil {
+				return err
+			}
+		}
+		if n == 0 && !strict {
 			var raw, variable, date string
 			if err := tx.QueryRowContext(ctx, `SELECT raw,variable,record_date FROM local_values WHERE id=?`, v.ID).Scan(&raw, &variable, &date); err != nil {
 				return err
@@ -97,6 +106,11 @@ func commitLocal(ctx context.Context, tx *sql.Tx, events []LocalEvent, values []
 			_, e = tx.ExecContext(ctx, `INSERT INTO food_rows(id,source,variables_value_id,op_id,record_date,created_at,data) VALUES(?,'fueld',?,?,?,?,?) ON CONFLICT DO NOTHING`, v.ID, nullable(v.RemoteID), nullable(v.OpID), v.Date, stamp(v.At), []byte(v.Raw))
 			if e != nil {
 				return e
+			}
+		}
+		if strict && v.Food && v.Own {
+			if err := checkFoodProjection(ctx, tx, v); err != nil {
+				return err
 			}
 		}
 		if export && v.Own && v.RemoteID == "" {
@@ -544,6 +558,10 @@ func (s *Store) LocalStatus(ctx context.Context, now time.Time) (LocalStatus, er
 
 // Keep H1 inspection tables current in the same transaction as the H2 replay.
 func projectLocalOps(ctx context.Context, tx *sql.Tx, raw json.RawMessage) error {
+	return projectLocalOpsChecked(ctx, tx, raw, false)
+}
+
+func projectLocalOpsChecked(ctx context.Context, tx *sql.Tx, raw json.RawMessage, strict bool) error {
 	var r struct {
 		T        string            `json:"t"`
 		Ops      []json.RawMessage `json:"ops"`
@@ -557,7 +575,7 @@ func projectLocalOps(ctx context.Context, tx *sql.Tx, raw json.RawMessage) error
 		return err
 	}
 	for _, op := range r.Ops {
-		if err := mirrorLegacy(ctx, tx, "operation", "", op); err != nil {
+		if err := mirrorLocalChecked(ctx, tx, "operation", "", op, strict); err != nil {
 			return err
 		}
 	}
@@ -567,6 +585,9 @@ func projectLocalOps(ctx context.Context, tx *sql.Tx, raw json.RawMessage) error
 	var b []byte
 	err := tx.QueryRowContext(ctx, `SELECT payload FROM operations WHERE op_id=?`, r.OpID).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
+		if strict {
+			return &ProjectionConflictError{"operations", r.OpID}
+		}
 		return nil
 	}
 	if err != nil {
@@ -576,7 +597,8 @@ func projectLocalOps(ctx context.Context, tx *sql.Tx, raw json.RawMessage) error
 	if err = json.Unmarshal(b, &op); err != nil {
 		return err
 	}
-	if op["state"] == "done" || op["state"] == "failed" {
+	terminal := op["state"] == "done" || op["state"] == "failed"
+	if terminal && !strict {
 		return nil
 	}
 	op["last_try"] = r.At
@@ -590,11 +612,14 @@ func projectLocalOps(ctx context.Context, tx *sql.Tx, raw json.RawMessage) error
 		op["value_id"] = r.ValueID
 		op["done_at"] = r.At
 	}
-	b, err = json.Marshal(op)
+	next, err := json.Marshal(op)
 	if err != nil {
 		return err
 	}
-	return mirrorLegacy(ctx, tx, "operation", "", b)
+	if terminal && !projectionJSONEqual(b, next) {
+		return &ProjectionConflictError{"operations", r.OpID}
+	}
+	return mirrorLocalChecked(ctx, tx, "operation", "", next, strict)
 }
 
 // A remote echo may have been imported before its local operation was adopted.
