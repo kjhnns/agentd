@@ -494,7 +494,7 @@ func TestProtocolExecutorGuardAndStateChange(t *testing.T) {
 			guards := 0
 			e.Guard = func(ctx context.Context, fn func() error) error {
 				guards++
-				if tc == "admission" || tc == "commit" && guards > 1 {
+				if tc == "admission" || tc == "commit" && guards > 2 {
 					return errors.New("lease rejected")
 				}
 				return fn()
@@ -805,7 +805,7 @@ func TestProtocolLegacyStorageBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, operation := range []string{"add", "relog", "undo", "plan", "share", "portion_g", "volume_ml", "save_dishes", "move", "revised", "recalibrate"} {
-				want := tc.ok || !protocolOneOf(operation, "save_dishes", "move", "revised", "recalibrate")
+				want := tc.ok || operation != "save_dishes"
 				if (protocolRejectUnstoredMetrics(tc.food, operation) == nil) != want {
 					t.Fatalf("storage boundary for %s", operation)
 				}

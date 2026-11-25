@@ -102,7 +102,7 @@ func TestSnapshotGoalsDocuments(t *testing.T) {
 		{name: "week relative", fields: `"targets":[{"metric":"protein_g","kind":"floor","value":{"per_kg":2},"period":"week"}]`, metric: "protein_g", period: "week", kind: "floor", status: "under", weight: true, target: fptr(1120), consumed: fptr(64.2), pace: fptr(539.3)},
 		{name: "custom missing", fields: `"metrics":[{"id":"x_nuts","label":"Nuts","unit":"g","describe":"Tree nuts"}],"targets":[{"metric":"x_nuts","kind":"cap","value":{"abs":30}}]`, metric: "x_nuts", kind: "cap", status: "ok_incomplete", target: fptr(30), consumed: fptr(0), unknown: 2},
 		{name: "sugar missing", fields: `"targets":[{"metric":"sugar_g","kind":"cap","value":{"abs":30}}]`, metric: "sugar_g", kind: "cap", status: "ok_incomplete", target: fptr(30), consumed: fptr(0), unknown: 2},
-		{name: "week unknown counts", fields: `"targets":[{"metric":"sugar_g","kind":"cap","value":{"abs":210},"period":"week"}]`, metric: "sugar_g", period: "week", kind: "cap", status: "ok_incomplete", target: fptr(210), consumed: fptr(0), pace: fptr(101.1), unknown: 4},
+		{name: "week unknown counts", fields: `"targets":[{"metric":"sugar_g","kind":"cap","value":{"abs":210},"period":"week"}]`, metric: "sugar_g", period: "week", kind: "cap", status: "ok_incomplete", target: fptr(210), consumed: fptr(0), pace: fptr(101.1), unknown: 2},
 		{name: "no energy", fields: `"targets":[{"metric":"kcal","kind":"range","value":{"of_energy":1}}]`, metric: "kcal", kind: "range", status: "on_pace", reason: "no_energy", consumed: fptr(353.5)},
 		{name: "no weight", fields: `"targets":[{"metric":"protein_g","kind":"floor","value":{"per_kg":2}}]`, metric: "protein_g", kind: "floor", status: "on_pace", reason: "no_weight", consumed: fptr(32.1)},
 		{name: "week no weight", fields: `"targets":[{"metric":"protein_g","kind":"floor","value":{"per_kg":2},"period":"week"}]`, metric: "protein_g", period: "week", kind: "floor", reason: "no_weight", consumed: fptr(64.2)},
@@ -223,10 +223,10 @@ func TestSnapshotGoalsItemValues(t *testing.T) {
 			{"known", []Value{row("a", data(10.25, nil))}, 10.25, 0},
 			{"correction", []Value{row("a", data(10, nil)), row("bb", data(-2, map[string]any{"corrects": "a"}))}, 8, 0},
 			{"unknown correction", []Value{row("a", data(10, nil)), row("bb", map[string]any{"corrects": "a"})}, 0, 1},
-			{"unknown original", []Value{row("a", nil), row("bb", data(10, map[string]any{"corrects": "a"}))}, 0, 1},
-			{"undo", []Value{row("a", nil), row("bb", map[string]any{"corrects": "a", "reason": "undo"})}, 0, 0},
+			{"unknown original", []Value{row("a", map[string]any{"item": "old food"}), row("bb", data(10, map[string]any{"corrects": "a"}))}, 0, 1},
+			{"undo", []Value{row("a", map[string]any{"item": "old food"}), row("bb", map[string]any{"corrects": "a", "reason": "undo"})}, 0, 0},
 			{"compensation", []Value{row("a", data(10, nil)), row("bb", map[string]any{"corrects": "a", "reason": "compensation"})}, 0, 0},
-			{"revision base", []Value{row("a", nil), row("bb", map[string]any{"corrects": "a", "reason": "revise", "recalibrated": map[string]any{"to": data(15, nil)}}), row("ccc", data(-3, map[string]any{"corrects": "a"}))}, 12, 0},
+			{"revision base", []Value{row("a", map[string]any{"item": "old food"}), row("bb", map[string]any{"corrects": "a", "reason": "revise", "recalibrated": map[string]any{"to": data(15, nil)}}), row("ccc", data(-3, map[string]any{"corrects": "a"}))}, 12, 0},
 			{"deduplicated", []Value{row("a", data(10, map[string]any{"op_id": "same"})), row("bb", data(10, map[string]any{"op_id": "same"}))}, 10, 0},
 		} {
 			t.Run(metric+"/"+tc.name, func(t *testing.T) {
@@ -289,7 +289,7 @@ func TestSnapshotGoalsOrderScoresAndTrends(t *testing.T) {
 			if err := json.Unmarshal(raw, &v); err != nil {
 				t.Fatal(err)
 			}
-			if len(v.Week.Budgets) != 1 || v.Week.Budgets[0].Key != "sugar_g" || v.Week.Budgets[0].UnknownItems != 6 || v.Week.Budgets[0].Status != "ok_incomplete" || len(v.Last7.Budgets) != 1 {
+			if len(v.Week.Budgets) != 1 || v.Week.Budgets[0].Key != "sugar_g" || v.Week.Budgets[0].UnknownItems != 2 || v.Week.Budgets[0].Status != "ok_incomplete" || len(v.Last7.Budgets) != 1 {
 				t.Fatalf("week %+v", v.Week.Budgets)
 			}
 			for _, cell := range v.Week.Budgets[0].Days {

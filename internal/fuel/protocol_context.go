@@ -299,7 +299,8 @@ func protocolHash(v any) string {
 	return hex.EncodeToString(h[:])
 }
 
-// BuildProtocolContext performs reads and deterministic selection only.
+// BuildProtocolContext captures data and selects context deterministically.
+// Service readers need the lifecycle guard before the caller takes stateMu.
 func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolContextRequest) (ProtocolContextResult, error) {
 	var out ProtocolContextResult
 	if err := ctx.Err(); err != nil {
@@ -319,7 +320,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		return out, errors.New("protocol: unsupported profile")
 	}
 	req.Turn.Profile = "minimum"
-	date := req.Turn.EffectiveAt.In(loc).Format("2006-01-02")
+	date := accountDate(req.Turn.EffectiveAt, loc)
 	if req.Turn.Date != "" && req.Turn.Date != date {
 		return out, errors.New("protocol: date differs from effective timestamp")
 	}
@@ -431,7 +432,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		}
 	}
 	c.Days = protocolCollection([]ProtocolDay{})
-	today := req.Turn.ReceivedAt.In(loc).Format("2006-01-02")
+	today := accountDate(req.Turn.ReceivedAt, loc)
 	allItems := []ProtocolItem{}
 	allComplete := true
 	out.ItemKeys = map[string]string{}
@@ -931,7 +932,6 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 			key = "water_ml"
 		}
 		day.Totals[key] = float64(totals.Sum[k]) / 10
-		day.Unknown[key] = totals.Unknown[k]
 	}
 	metricIDs := itemMetricIDs(rows)
 	if s.o.Consumer && s.local != nil {
@@ -945,9 +945,11 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 			}
 		}
 	}
-	for id, total := range itemMetricTotals(rows, metricIDs...) {
-		day.Totals[id], day.Unknown[id] = total.Consumed, total.UnknownItems
+	metrics := itemMetricTotals(rows, metricIDs...)
+	for id, total := range metrics {
+		day.Totals[id] = total.Consumed
 	}
+	day.Unknown = accountUnknown(totals, metrics)
 	return day, nil
 }
 
@@ -1004,7 +1006,7 @@ func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCol
 		}
 		loc = targets.loc
 	}
-	today := r.Service.o.Now().In(loc).Format("2006-01-02")
+	today := accountDate(r.Service.o.Now(), loc)
 	for i := 0; i < recentDays; i++ {
 		d, err := r.ProtocolDay(ctx, dateAdd(today, -i))
 		if err != nil {
@@ -1208,6 +1210,9 @@ func (r *ProtocolServiceReader) ProtocolHistory(ctx context.Context, at time.Tim
 // protocolSnapshot replays all SQL projections from one online database copy.
 func (r *ProtocolServiceReader) protocolSnapshot(ctx context.Context, requested ProtocolReaders) (ProtocolReaders, func(), error) {
 	s := r.Service
+	if err := s.accountWriterGuard(); err != nil {
+		return ProtocolReaders{}, nil, err
+	}
 	// Read jobs before copying entries so a completing job cannot fall between reads.
 	pending, err := r.protocolPendingTelegram(ctx)
 	if err != nil {
@@ -1310,7 +1315,7 @@ func (r *ProtocolServiceReader) protocolSnapshot(ctx context.Context, requested 
 		if err != nil {
 			return fail(err)
 		}
-		if err = view.cache.refreshLocalLocked(ctx, now.In(view.targets.loc).Format("2006-01-02")); err != nil {
+		if err = view.cache.refreshLocalLocked(ctx, accountDate(now, view.targets.loc)); err != nil {
 			return fail(err)
 		}
 	}

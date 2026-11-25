@@ -3,11 +3,13 @@ package fuel
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 )
@@ -16,6 +18,52 @@ type ProtocolCurrentPhoto struct {
 	ID    string
 	Bytes []byte
 }
+
+// rollbackProtocolPhotos owns only the new uploads passed by this request.
+// Keep the account pinned until it returns. Teardown survives credential expiry.
+func (s *Service) rollbackProtocolPhotos(ctx context.Context, photos []ProtocolCurrentPhoto) error {
+	if len(photos) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	// Admission publishes photo references with its durable user event.
+	s.feed.mu.Lock()
+	defer s.feed.mu.Unlock()
+	events, err := s.local.db.LocalEvents(ctx, "feed")
+	if err != nil {
+		return err
+	}
+	retained := map[string]bool{}
+	for _, raw := range events {
+		var event FeedItem
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return err
+		}
+		for _, id := range event.PhotoIDs {
+			retained[id] = true
+		}
+	}
+	p := s.photos
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, photo := range photos {
+		m, ok := p.meta[photo.ID]
+		if !ok || retained[photo.ID] {
+			continue
+		}
+		// This tombstone rolls back an owned upload, not an account mutation.
+		if err := appendJSONLine(p.idx, photoMeta{ID: photo.ID}); err != nil {
+			return err
+		}
+		delete(p.meta, photo.ID)
+		if err := os.Remove(filepath.Join(p.dir, filepath.Base(m.File))); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 type ProtocolPhoto struct {
 	ID               string   `json:"id"`
 	AttachmentIndex  *int     `json:"attachment_index"`

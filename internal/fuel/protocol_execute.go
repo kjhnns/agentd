@@ -256,13 +256,18 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	if reader, ok := readers.Goals.(*ProtocolServiceReader); ok {
 		readers.Goals = protocolLockedGoals{reader}
 	}
-	s.stateMu.Lock()
-	lastWrite, err := s.local.db.LocalMeta(ctx, "last_write")
+	var lastWrite string
 	var built ProtocolContextResult
-	if err == nil {
-		built, err = BuildProtocolContext(ctx, readers, req.Context)
-	}
-	s.stateMu.Unlock()
+	err = e.guarded(ctx, func() error {
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		var err error
+		lastWrite, err = s.local.db.LocalMeta(ctx, "last_write")
+		if err == nil {
+			built, err = BuildProtocolContext(ctx, readers, req.Context)
+		}
+		return err
+	})
 	if err != nil {
 		return e.fail(ctx, turn, "context", nil, err)
 	}
@@ -454,7 +459,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 	if err != nil {
 		return turnproto.Context{}, err
 	}
-	v := turnproto.Context{ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: c.Turn.ReceivedAt.In(loc).Format("2006-01-02"), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Selectors: map[string]turnproto.Selector{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}, MoreTargets: map[string]bool{}}
+	v := turnproto.Context{ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: accountDate(c.Turn.ReceivedAt, loc), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Selectors: map[string]turnproto.Selector{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}, MoreTargets: map[string]bool{}}
 	for _, m := range c.Goals.Metrics {
 		v.Metrics[m.ID] = turnproto.Metric{Unit: m.Unit, Describe: m.Describe, Active: m.Active}
 	}
@@ -623,12 +628,11 @@ func protocolGroupShare(g *group, base Macros) float64 {
 func protocolFloat(v float64) *float64 { return &v }
 
 // protocolRejectUnstoredMetrics limits writers without metric integration.
-// Saved dish templates lack per-unit metric storage. Moves lack metric copying.
-// Full revisions and recalibrations lack metric revision metadata in their writers.
+// Saved dish templates lack per-unit metric storage.
 // Protocol proportional fixes add metric deltas to the supported row reducer.
 // Adds, relogs, undo and frozen plans retain metrics, including custom precision.
 func protocolRejectUnstoredMetrics(f turnproto.Food, operation ...string) error {
-	if len(operation) == 0 || !protocolOneOf(operation[0], "save_dishes", "move", "revised", "recalibrate") {
+	if len(operation) == 0 || operation[0] != "save_dishes" {
 		return nil
 	}
 	known := f.SugarG != nil
@@ -1006,7 +1010,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					if err := protocolCopyJSON(m.After.Food, &revised); err != nil {
 						return fail(err)
 					}
-					op, _ = s.reviseOp(it, g, revised)
+					op = s.reviseItemMetrics(it, g, itemMetricRevised{ModelRevised: revised, ItemMetrics: protocolFoodMetrics(m.After.Food)})
 				} else {
 					tgt := protocolMutationTarget(m)
 					var ae *apiError
@@ -1079,6 +1083,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					}
 					ls := reduceLevers(g)
 					moved := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), EntryID: entry.ID, Date: m.After.When.Date, Name: it.Name, PortionG: portion, Basis: basis, Kind: it.Kind, Orig: requiredKnown(eff), EatenAt: protocolMoveAt(m.After.When, c.Turn), levers: ls.amount, brew: ls.brew}
+					moved.ItemMetrics = itemMetricsForGroup(g)
 					opID := newID("op_")
 					photo, _ := g.orig.Data["photo_ref"].(string)
 					data := originalRowData(moved, opID, photo)
@@ -1378,6 +1383,7 @@ func RunProtocolTurn(ctx context.Context, s *Service, req ProtocolTurnRequest) (
 }
 
 func protocolTurnExecutor(s *Service) (*ProtocolExecutor, error) {
+	// The ingress flag gates new dispatch, not a stored turn's pinned backend.
 	if s == nil || !s.o.Consumer || s.local == nil {
 		return nil, ErrProtocolTurnDisabled
 	}
