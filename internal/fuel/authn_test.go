@@ -676,7 +676,7 @@ func TestC6SQLWriterCallSites(t *testing.T) {
 	allowed := map[string]string{
 		"Backup":           "export protocolSnapshot",
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight",
-		"CommitLocal":      "initLocal",
+		"CommitLocal":      "initLocal projectProtocolFailure", // projectProtocolFailure commits inside the executor guard
 		"SetLocalMeta":     "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals",
 		"RegisterMetric":   "consumerPutGoals", "UpsertButton": "consumerPutButton",
 		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",

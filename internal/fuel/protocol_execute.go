@@ -251,7 +251,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 		if db, ok := e.Store.(*sqlstore.Store); ok {
 			planDB = db
 		}
-		readers = (&ProtocolServiceReader{Service: s, Plans: ProtocolPlanStore{Store: planDB}}).Readers()
+		readers = (&ProtocolServiceReader{Service: s, Plans: ProtocolPlanStore{Store: planDB}, PendingTelegram: s.o.PendingTelegram}).Readers()
 	}
 	if reader, ok := readers.Goals.(*ProtocolServiceReader); ok {
 		readers.Goals = protocolLockedGoals{reader}
