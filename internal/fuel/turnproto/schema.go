@@ -6,9 +6,43 @@ import (
 	"sort"
 )
 
-// Schema returns a fresh provider schema. encoding/json sorts all map keys.
-// Required arrays and metric enums are sorted independently of caller order.
+// providerUnsupported lists the schema keywords that the model provider
+// refuses in a strict response schema. The live eval of 2026-11-25 found
+// uniqueItems ("'uniqueItems' is not permitted"). Code checks these rules.
+var providerUnsupported = []string{"uniqueItems"}
+
+// Schema returns a fresh schema for the provider request. It is the full
+// schema without the keywords of providerUnsupported. Decode validates an
+// answer against the full schema, so every removed rule still holds.
 func Schema(profile Profile, customIDs []string) (map[string]any, error) {
+	s, err := fullSchema(profile, customIDs)
+	if err != nil {
+		return nil, err
+	}
+	stripKeywords(s, providerUnsupported)
+	return s, nil
+}
+
+// stripKeywords removes the given keys from every object of a schema tree.
+func stripKeywords(v any, keys []string) {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, k := range keys {
+			delete(x, k)
+		}
+		for _, child := range x {
+			stripKeywords(child, keys)
+		}
+	case []any:
+		for _, child := range x {
+			stripKeywords(child, keys)
+		}
+	}
+}
+
+// fullSchema returns the complete schema. encoding/json sorts all map keys.
+// Required arrays and metric enums are sorted independently of caller order.
+func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	if profile != Minimum && profile != Full {
 		return nil, fmt.Errorf("unknown profile %q", profile)
 	}

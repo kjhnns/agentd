@@ -99,3 +99,29 @@ func TestEveryOperationSchema(t *testing.T) {
 		})
 	}
 }
+
+// The provider refuses uniqueItems in a strict schema (live eval 2026-11-25).
+// The provider schema must not carry it; the decoder must still enforce it.
+func TestProviderSchemaHasNoUnsupportedKeywords(t *testing.T) {
+	s, err := Schema(Minimum, []string{"x_nuts_g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range providerUnsupported {
+		if bytes.Contains(raw, []byte(`"`+k+`"`)) {
+			t.Fatalf("provider schema carries %q", k)
+		}
+	}
+	full, err := fullSchema(Minimum, []string{"x_nuts_g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawFull, _ := json.Marshal(full)
+	if !bytes.Contains(rawFull, []byte(`"uniqueItems"`)) {
+		t.Fatal("the full schema lost uniqueItems: the decoder would stop checking set members")
+	}
+}

@@ -52,7 +52,7 @@ func DecodeReply(raw json.RawMessage, n *Normalized, ctx ReplyContext) (Reply, [
 		report("reply", "reply_container")
 		return out, reports
 	}
-	schema, _ := Schema(n.context.Profile, activeIDs(n.context))
+	schema, _ := fullSchema(n.context.Profile, activeIDs(n.context))
 	defs := schema["$defs"].(fields)
 	if ws, ok := m["widgets"].([]any); ok && len(ws) <= 4 {
 		for i, v := range ws {

@@ -18,7 +18,7 @@ import (
 // Reply is retained as bounded raw JSON for DecodeReply, including malformed parts.
 func Decode(raw []byte, profile Profile, customIDs []string) (Answer, error) {
 	var zero Answer
-	s, err := Schema(profile, customIDs)
+	s, err := fullSchema(profile, customIDs)
 	if err != nil {
 		return zero, err
 	}

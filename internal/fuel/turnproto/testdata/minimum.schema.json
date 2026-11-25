@@ -73,8 +73,7 @@
           },
           "maxItems": 7,
           "minItems": 0,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "purpose": {
           "enum": [
@@ -638,8 +637,7 @@
           },
           "maxItems": 44,
           "minItems": 0,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "choice": {
           "enum": [
@@ -683,8 +681,7 @@
           },
           "maxItems": 8,
           "minItems": 0,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "user_span": {
           "maxLength": 200,
@@ -1111,8 +1108,7 @@
           },
           "maxItems": 11,
           "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         }
       },
       "required": [
@@ -1584,8 +1580,7 @@
           },
           "maxItems": 4,
           "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+          "type": "array"
         },
         "title": {
           "maxLength": 60,
