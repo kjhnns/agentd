@@ -18,6 +18,20 @@ import (
 // section 15). Flat TOML: `key = "string"` or `test_mode = true|false`,
 // comments with #. Unknown keys are refused.
 type DaemonConfig struct {
+	AccountsEnabled    bool
+	AccountsRoot       string
+	AppleAudience      string
+	AppleTeamID        string
+	AppleKeyID         string
+	ApplePrivateKey    string
+	Signup             string
+	InviteCodesFile    string
+	QuotaTurnsDay      int
+	QuotaPhotoTurnsDay int
+	ModelSlots         int
+	ServicesMaxOpen    int
+	ServiceIdle        string
+
 	Listen       string
 	Token        string // literal or "env:VAR"
 	VariablesURL string
@@ -99,6 +113,9 @@ func DefaultConfigPath() string { return expandHome("~/.config/fueld/config.toml
 // DefaultDaemonConfig returns the built-in values.
 func DefaultDaemonConfig() DaemonConfig {
 	return DaemonConfig{
+		Signup: "closed", QuotaTurnsDay: 60, QuotaPhotoTurnsDay: 30,
+		ModelSlots: 4, ServicesMaxOpen: 50, ServiceIdle: "30m",
+
 		Listen:          "100.120.65.8:8796",
 		VariablesURL:    "https://app.logvariables.com/api/ext",
 		FoodLogVar:      "Food log",
@@ -181,7 +198,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		}
 		key := strings.TrimSpace(line[:eq])
 		raw := stripTOMLComment(strings.TrimSpace(line[eq+1:]))
-		if b := map[string]*bool{"codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
+		if b := map[string]*bool{"accounts_enabled": &c.AccountsEnabled, "codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
 			"web_enabled": &c.WebEnabled, "web_insecure_test_cookie": &c.WebInsecureTestCookie,
 			"telegram_enabled": &c.TelegramEnabled, "telegram_gauges": &c.TelegramGauges}[key]; b != nil {
 			v, err := strconv.ParseBool(raw)
@@ -191,11 +208,24 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			*b = v
 			continue
 		}
+		if dst := map[string]*int{"quota_turns_day": &c.QuotaTurnsDay, "quota_photo_turns_day": &c.QuotaPhotoTurnsDay, "model_slots": &c.ModelSlots, "services_max_open": &c.ServicesMaxOpen}[key]; dst != nil {
+			v, err := strconv.Atoi(raw)
+			if err != nil {
+				return c, fmt.Errorf("line %d: %s expects an integer", n, key)
+			}
+			*dst = v
+			continue
+		}
 		if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 			return c, fmt.Errorf("line %d: %s expects a quoted string", n, key)
 		}
 		v := raw[1 : len(raw)-1]
 		dst := map[string]*string{
+			"accounts_root": &c.AccountsRoot, "apple_audience": &c.AppleAudience,
+			"apple_team_id": &c.AppleTeamID, "apple_key_id": &c.AppleKeyID,
+			"apple_private_key": &c.ApplePrivateKey, "signup": &c.Signup,
+			"invite_codes_file": &c.InviteCodesFile, "service_idle": &c.ServiceIdle,
+
 			"listen": &c.Listen, "token": &c.Token, "variables_url": &c.VariablesURL,
 			"variables_key": &c.VariablesKey, "food_log_var": &c.FoodLogVar, "body_var": &c.BodyVar,
 			"bp_var": &c.BPVar, "symptom_var": &c.SymptomVar,
@@ -225,6 +255,9 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		*dst = v
 	}
 	if err := sc.Err(); err != nil {
+		return c, err
+	}
+	if err := c.ValidateAccounts(); err != nil {
 		return c, err
 	}
 	if c.StoreMode != "off" && c.StoreMode != "shadow" && c.StoreMode != "local" {
@@ -367,4 +400,30 @@ func ResolveSecret(v string) string {
 		return os.Getenv(strings.TrimPrefix(v, "env:"))
 	}
 	return v
+}
+
+// ValidateAccounts checks only the enabled consumer configuration.
+func (c DaemonConfig) ValidateAccounts() error {
+	if !c.AccountsEnabled {
+		return nil
+	}
+	if !filepath.IsAbs(c.AccountsRoot) {
+		return errors.New("accounts_root must be absolute")
+	}
+	if c.AppleAudience == "" || c.AppleTeamID == "" || c.AppleKeyID == "" || ResolveSecret(c.ApplePrivateKey) == "" {
+		return errors.New("accounts_enabled needs apple_audience, apple_team_id, apple_key_id and apple_private_key")
+	}
+	if c.Signup != "open" && c.Signup != "invite" && c.Signup != "closed" {
+		return errors.New("signup must be open, invite or closed")
+	}
+	if c.Signup == "invite" && !filepath.IsAbs(c.InviteCodesFile) {
+		return errors.New("invite signup needs an absolute invite_codes_file")
+	}
+	if c.QuotaTurnsDay < 0 || c.QuotaPhotoTurnsDay < 0 || c.ModelSlots <= 0 || c.ServicesMaxOpen <= 0 {
+		return errors.New("quotas must be nonnegative; model_slots and services_max_open must be positive")
+	}
+	if d, err := time.ParseDuration(c.ServiceIdle); err != nil || d <= 0 {
+		return errors.New("service_idle must be a positive duration")
+	}
+	return nil
 }

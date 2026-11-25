@@ -1,0 +1,371 @@
+package fuel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
+	"github.com/kjhnns/agentd/internal/media"
+)
+
+const registryA = "ac_00000000000000000001"
+const registryB = "ac_00000000000000000002"
+const registryC = "ac_00000000000000000003"
+
+type registryStub struct{ close func() }
+
+func (s *registryStub) Handler() http.Handler { return http.NotFoundHandler() }
+func (s *registryStub) Close() {
+	if s.close != nil {
+		s.close()
+	}
+}
+
+func TestC6Registry(t *testing.T) {
+	for _, name := range []string{"reuse", "lru", "idle", "wait", "open failure", "remove", "invalid id", "close waits"} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			opened, closed := map[string]int{}, map[string]int{}
+			fail := name == "open failure"
+			factory := func(_ context.Context, id, dir string, slots chan struct{}) (AccountService, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if filepath.Base(dir) != id || cap(slots) != 2 {
+					t.Error("factory options")
+				}
+				opened[id]++
+				if fail {
+					fail = false
+					return nil, errors.New("injected")
+				}
+				return &registryStub{close: func() { mu.Lock(); closed[id]++; mu.Unlock() }}, nil
+			}
+			idle := time.Hour
+			if name == "idle" {
+				idle = 10 * time.Millisecond
+			}
+			max := 1
+			if name == "lru" {
+				max = 2
+			}
+			r, err := NewRegistry(t.TempDir(), max, idle, 2, factory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			ctx := context.Background()
+			acquire := func(id string) (AccountService, func()) {
+				t.Helper()
+				s, release, err := r.Acquire(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s, release
+			}
+			switch name {
+			case "reuse":
+				a, releaseA := acquire(registryA)
+				b, releaseB := acquire(registryA)
+				if a != b {
+					t.Fatal("two Services for one account")
+				}
+				releaseA()
+				releaseA()
+				releaseB()
+			case "lru":
+				_, release := acquire(registryA)
+				release()
+				_, release = acquire(registryB)
+				release()
+				_, release = acquire(registryA)
+				release()
+				_, release = acquire(registryC)
+				release()
+				mu.Lock()
+				defer mu.Unlock()
+				if closed[registryB] != 1 || closed[registryA] != 0 {
+					t.Errorf("eviction: %v", closed)
+				}
+			case "idle":
+				_, release := acquire(registryA)
+				time.Sleep(25 * time.Millisecond)
+				mu.Lock()
+				n := closed[registryA]
+				mu.Unlock()
+				if n != 0 {
+					t.Fatal("closed in-flight Service")
+				}
+				release()
+				deadline := time.After(time.Second)
+				for {
+					mu.Lock()
+					n = closed[registryA]
+					mu.Unlock()
+					if n == 1 {
+						break
+					}
+					select {
+					case <-deadline:
+						t.Fatal("idle close missing")
+					case <-time.After(time.Millisecond):
+					}
+				}
+				_, release = acquire(registryA)
+				release()
+			case "wait":
+				_, release := acquire(registryA)
+				cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				_, _, err := r.Acquire(cctx, registryB)
+				cancel()
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("wait: %v", err)
+				}
+				release()
+				_, release = acquire(registryB)
+				release()
+			case "open failure":
+				if _, _, err := r.Acquire(ctx, registryA); err == nil {
+					t.Fatal("missing open error")
+				}
+				_, release := acquire(registryA)
+				release()
+			case "remove":
+				_, release := acquire(registryA)
+				done := make(chan error, 1)
+				go func() { done <- r.Remove(ctx, registryA) }()
+				select {
+				case <-done:
+					t.Fatal("removed active Service")
+				case <-time.After(10 * time.Millisecond):
+				}
+				release()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := r.Acquire(ctx, registryA); !errors.Is(err, accounts.ErrInactive) {
+					t.Fatalf("reopened deleted account: %v", err)
+				}
+			case "invalid id":
+				for _, id := range []string{"../escape", "ac_bad", "", registryA + "/x"} {
+					if _, _, err := r.Acquire(ctx, id); err == nil {
+						t.Fatal(id)
+					}
+				}
+			case "close waits":
+				_, release := acquire(registryA)
+				done := make(chan struct{})
+				go func() { r.Close(); close(done) }()
+				select {
+				case <-done:
+					t.Fatal("close did not drain")
+				case <-time.After(10 * time.Millisecond):
+				}
+				release()
+				<-done
+				if _, _, err := r.Acquire(ctx, registryA); err == nil {
+					t.Fatal("acquired after close")
+				}
+			}
+		})
+	}
+}
+
+func TestC6RegistryCloseOpenNeverOverlap(t *testing.T) {
+	for _, concurrent := range []int{2, 12} {
+		t.Run(fmt.Sprint(concurrent), func(t *testing.T) {
+			var mu sync.Mutex
+			live := map[string]bool{}
+			factory := func(_ context.Context, id, _ string, _ chan struct{}) (AccountService, error) {
+				mu.Lock()
+				if live[id] {
+					t.Error("open overlaps existing Service or close")
+				}
+				live[id] = true
+				mu.Unlock()
+				return &registryStub{close: func() { time.Sleep(time.Millisecond); mu.Lock(); live[id] = false; mu.Unlock() }}, nil
+			}
+			r, err := NewRegistry(t.TempDir(), 1, time.Hour, 1, factory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			var wg sync.WaitGroup
+			for i := 0; i < concurrent; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					id := registryA
+					if i%2 == 1 {
+						id = registryB
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					_, release, err := r.Acquire(ctx, id)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					time.Sleep(time.Millisecond)
+					release()
+				}(i)
+			}
+			wg.Wait()
+		})
+	}
+}
+
+type failOutbound struct{ t *testing.T }
+
+func (f failOutbound) RoundTrip(r *http.Request) (*http.Response, error) {
+	f.t.Errorf("unexpected outbound request: %s", r.URL)
+	return nil, errors.New("outbound forbidden")
+}
+
+func TestC6AccountServiceNoRemoteRequests(t *testing.T) {
+	for _, account := range []string{"", registryA} {
+		t.Run(account, func(t *testing.T) {
+			h := newHarnessMode(t, true, func(o *Options) {
+				o.DisableRemote = true
+				o.AccountID = account
+				o.Vars = &VariablesHTTP{Base: "https://must-not-contact.invalid", Key: "private", Client: &http.Client{Transport: failOutbound{t}}}
+			})
+			if h.svc.local.remote != nil || h.svc.local.export || h.svc.o.StravaDir != "" {
+				t.Fatal("remote integration remained enabled")
+			}
+			ctx := context.Background()
+			if err := h.svc.local.importOnce(ctx, "", h.clk.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.svc.local.exportOnce(ctx, h.clk.Now()); err != nil {
+				t.Fatal(err)
+			}
+			h.svc.localSync(ctx, "")
+			h.svc.Stop()
+			h.svc.localLoop(ctx)
+		})
+	}
+}
+
+type concurrencyModel struct {
+	active, maximum *atomic.Int32
+	entered         chan struct{}
+	finish          <-chan struct{}
+}
+
+func (m concurrencyModel) Estimate(ctx context.Context, _ ModelInput) (json.RawMessage, error) {
+	n := m.active.Add(1)
+	defer m.active.Add(-1)
+	for {
+		old := m.maximum.Load()
+		if n <= old || m.maximum.CompareAndSwap(old, n) {
+			break
+		}
+	}
+	m.entered <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-m.finish:
+		return json.RawMessage(`{}`), nil
+	}
+}
+
+type concurrencyASR struct{ model concurrencyModel }
+
+func (a concurrencyASR) Transcribe(ctx context.Context, _ string) (media.Transcript, error) {
+	_, err := a.model.Estimate(ctx, ModelInput{})
+	return media.Transcript{}, err
+}
+
+func TestC6SharedModelAndTranscriptionSlots(t *testing.T) {
+	for _, capacity := range []int{1, 2, 4} {
+		t.Run(fmt.Sprint(capacity), func(t *testing.T) {
+			slots := make(chan struct{}, capacity)
+			var active, maximum atomic.Int32
+			finish := make(chan struct{})
+			entered := make(chan struct{}, 8)
+			model := concurrencyModel{&active, &maximum, entered, finish}
+			a := Options{Model: model, ModelSlots: slots}
+			b := Options{Model: model, ChatModel: model, ASR: concurrencyASR{model}, ModelSlots: slots}
+			prepareAccountOptions(&a)
+			prepareAccountOptions(&b)
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					var err error
+					switch i % 4 {
+					case 0:
+						_, err = a.Model.Estimate(context.Background(), ModelInput{})
+					case 1:
+						_, err = b.Model.Estimate(context.Background(), ModelInput{})
+					case 2:
+						_, err = b.ChatModel.Estimate(context.Background(), ModelInput{})
+					case 3:
+						_, err = b.ASR.Transcribe(context.Background(), "audio")
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}(i)
+			}
+			for i := 0; i < capacity; i++ {
+				<-entered
+			}
+			select {
+			case <-entered:
+				t.Error("exceeded shared slots")
+			case <-time.After(10 * time.Millisecond):
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err := a.Model.Estimate(ctx, ModelInput{}); !errors.Is(err, context.Canceled) {
+				t.Errorf("cancel: %v", err)
+			}
+			close(finish)
+			wg.Wait()
+			if maximum.Load() != int32(capacity) || len(slots) != 0 {
+				t.Fatalf("max %d slots %d", maximum.Load(), len(slots))
+			}
+		})
+	}
+}
+
+func TestC6RegistryConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, root string
+		max, slots int
+		idle       time.Duration
+		factory    ServiceFactory
+	}{
+		{name: "root", root: "relative", max: 1, slots: 1, idle: time.Minute, factory: func(context.Context, string, string, chan struct{}) (AccountService, error) {
+			return &registryStub{}, nil
+		}},
+		{name: "max", root: "/tmp", max: 0, slots: 1, idle: time.Minute, factory: func(context.Context, string, string, chan struct{}) (AccountService, error) {
+			return &registryStub{}, nil
+		}},
+		{name: "slots", root: "/tmp", max: 1, slots: 0, idle: time.Minute, factory: func(context.Context, string, string, chan struct{}) (AccountService, error) {
+			return &registryStub{}, nil
+		}},
+		{name: "idle", root: "/tmp", max: 1, slots: 1, idle: 0, factory: func(context.Context, string, string, chan struct{}) (AccountService, error) {
+			return &registryStub{}, nil
+		}},
+		{name: "factory", root: "/tmp", max: 1, slots: 1, idle: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if r, err := NewRegistry(tc.root, tc.max, tc.idle, tc.slots, tc.factory); err == nil {
+				r.Close()
+				t.Fatal("invalid registry accepted")
+			}
+		})
+	}
+}
