@@ -1,0 +1,1092 @@
+package fuel
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/kjhnns/agentd/internal/fuel/goals"
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
+)
+
+const ProtocolContextSchema = "fuel.turn.context/1"
+
+// ProtocolCollection distinguishes an empty read from unavailable or omitted data.
+type ProtocolCollection[T any] struct {
+	Items        []T  `json:"items"`
+	Complete     bool `json:"complete"`
+	OmittedCount int  `json:"omitted_count"`
+	Unavailable  bool `json:"unavailable,omitempty"`
+}
+
+func protocolCollection[T any](items []T) ProtocolCollection[T] {
+	if items == nil {
+		items = []T{}
+	}
+	return ProtocolCollection[T]{Items: items, Complete: true}
+}
+func (c *ProtocolCollection[T]) omit(i int) {
+	c.Items = append(c.Items[:i:i], c.Items[i+1:]...)
+	c.OmittedCount++
+	c.Complete = false
+}
+
+// Readers return full account-scoped collections, before protocol truncation.
+// A caller must hold its snapshot/lifecycle boundary across BuildProtocolContext.
+type ProtocolDayReader interface {
+	ProtocolDay(context.Context, string) (ProtocolDay, error)
+}
+type ProtocolRecentReader interface {
+	ProtocolRecent(context.Context) (ProtocolCollection[ProtocolRecent], error)
+}
+type ProtocolStapleReader interface {
+	ProtocolStaples(context.Context) (ProtocolCollection[ProtocolStaple], error)
+}
+type ProtocolHistoryReader interface {
+	ProtocolHistory(context.Context, time.Time) (ProtocolCollection[ProtocolHistoryLine], error)
+}
+type ProtocolPlanReader interface {
+	ProtocolPlans(context.Context) (ProtocolCollection[ProtocolPlan], error)
+}
+type ProtocolGoalsReader interface {
+	ProtocolGoals(context.Context, string) (ProtocolGoalsData, error)
+}
+type ProtocolTelegramReader interface {
+	ProtocolTelegram(context.Context, time.Time) (ProtocolCollection[ProtocolTelegramTurn], error)
+}
+type ProtocolPhotoReader interface {
+	ProtocolPhotoSet(context.Context, string) ([]string, error)
+	ProtocolPhoto(context.Context, string) ([]byte, error)
+}
+
+type ProtocolReaders struct {
+	Days     ProtocolDayReader
+	Recent   ProtocolRecentReader
+	Staples  ProtocolStapleReader
+	History  ProtocolHistoryReader
+	Plans    ProtocolPlanReader
+	Goals    ProtocolGoalsReader
+	Telegram ProtocolTelegramReader
+	Photos   ProtocolPhotoReader
+}
+
+type ProtocolTurn struct {
+	TurnID        string    `json:"turn_id"`
+	ContextID     string    `json:"context_id"`
+	StateRevision string    `json:"state_revision"`
+	GoalsRevision string    `json:"goals_revision"`
+	ReceivedAt    time.Time `json:"received_at"`
+	EffectiveAt   time.Time `json:"effective_at"`
+	TZ            string    `json:"tz"`
+	Date          string    `json:"date"`
+	Mode          string    `json:"mode"`
+	Via           string    `json:"via"`
+	Provider      string    `json:"provider"`
+	Model         string    `json:"model"`
+	Profile       string    `json:"profile"`
+}
+type ProtocolMessage struct {
+	Text       string `json:"text"`
+	Transcript string `json:"transcript"`
+	Spoken     bool   `json:"spoken"`
+}
+type ProtocolAmount struct {
+	PortionG  *float64 `json:"portion_g"`
+	VolumeML  *float64 `json:"volume_ml"`
+	UnitCount *float64 `json:"unit_count"`
+}
+type ProtocolItem struct {
+	SpreadItem
+	ItemID        string                     `json:"item_id"`
+	EntryID       string                     `json:"entry_id"`
+	Version       string                     `json:"version"`
+	RecordDate    string                     `json:"record_date"`
+	EatenAt       time.Time                  `json:"eaten_at"`
+	CreatedAt     time.Time                  `json:"created_at"`
+	Name          string                     `json:"name"`
+	Kind          string                     `json:"kind"`
+	Effective     ProtocolAmount             `json:"effective"`
+	Base          ProtocolAmount             `json:"base"`
+	Nutrients     map[string]*float64        `json:"nutrients"`
+	BaseNutrients map[string]*float64        `json:"base_nutrients"`
+	Custom        map[string]*float64        `json:"custom"`
+	BaseCustom    map[string]*float64        `json:"base_custom"`
+	Levers        Levers                     `json:"levers"`
+	Source        string                     `json:"source"`
+	PhotoIDs      []string                   `json:"photo_ids"`
+	Changes       ProtocolCollection[string] `json:"changes"`
+	Aliases       []string                   `json:"aliases"`
+	// RowKey stays outside model JSON and is resolved only by code.
+	RowKey string `json:"-"`
+}
+type ProtocolDay struct {
+	Date string `json:"date"`
+	ProtocolCollection[ProtocolItem]
+	Totals  map[string]float64 `json:"totals"`
+	Unknown map[string]int     `json:"unknown"`
+}
+type ProtocolRecent struct {
+	Key          string       `json:"key"`
+	Version      string       `json:"version"`
+	SourceItemID string       `json:"source_item_id"`
+	Item         ProtocolItem `json:"item"`
+	LastUse      time.Time    `json:"last_use"`
+}
+type ProtocolStaple struct {
+	Staple
+	Custom map[string]*float64 `json:"custom"`
+}
+type ProtocolHistoryLine struct {
+	EntryID   string    `json:"entry_id"`
+	Role      string    `json:"role"`
+	At        time.Time `json:"at"`
+	Via       string    `json:"via"`
+	Text      string    `json:"text"`
+	Writes    string    `json:"writes"`
+	Truncated bool      `json:"truncated"`
+	Clinical  bool      `json:"-"`
+}
+type ProtocolPlan struct {
+	ID              string           `json:"id"`
+	Version         string           `json:"version"`
+	CreatedAt       time.Time        `json:"created_at"`
+	Label           string           `json:"label"`
+	Items           []turnproto.Food `json:"items"`
+	SourceMessage   string           `json:"source_message"`
+	Consumable      bool             `json:"consumable"`
+	Consumed        bool             `json:"consumed"`
+	InactiveMetrics []goals.Metric   `json:"inactive_metrics"`
+}
+type ProtocolPlans struct {
+	ProtocolCollection[ProtocolPlan]
+	DefaultPlanID string `json:"default_plan_id,omitempty"`
+}
+type ProtocolGoalInput struct {
+	Date           string             `json:"date"`
+	WeightKg       *float64           `json:"weight_kg"`
+	WorkoutKcal    float64            `json:"workout_kcal"`
+	WorkoutMinutes float64            `json:"workout_minutes"`
+	Intake         map[string]float64 `json:"intake"`
+	WeekIntake     map[string]float64 `json:"week_intake"`
+	Unknown        map[string]int     `json:"unknown"`
+}
+
+func (in ProtocolGoalInput) evaluate(doc goals.Doc) goals.Result {
+	return goals.Evaluate(doc, goals.Input{Date: in.Date, WeightKg: in.WeightKg, WorkoutKcal: in.WorkoutKcal, WorkoutMinutes: in.WorkoutMinutes, Intake: in.Intake, WeekIntake: in.WeekIntake, Unknown: in.Unknown})
+}
+
+type ProtocolLegacyGoals struct {
+	Date    string       `json:"date"`
+	Macros  []MacroState `json:"macros"`
+	Intake  []MacroState `json:"intake"`
+	Budgets []Budget     `json:"budgets"`
+	Levers  []LeverState `json:"levers"`
+}
+type ProtocolGoalsData struct {
+	Raw      []byte
+	Revision string
+	Inputs   ProtocolCollection[ProtocolGoalInput]
+	Legacy   *ProtocolLegacyGoals
+}
+type ProtocolGoals struct {
+	Revision      string                                `json:"revision"`
+	Document      *goals.Doc                            `json:"document"`
+	Result        *goals.Result                         `json:"result"`
+	Inputs        ProtocolCollection[ProtocolGoalInput] `json:"inputs"`
+	Legacy        bool                                  `json:"legacy"`
+	LegacyTargets *ProtocolLegacyGoals                  `json:"legacy_targets,omitempty"`
+	RequiresSetup bool                                  `json:"requires_setup"`
+}
+type ProtocolSources struct {
+	ProtocolCollection[string]
+	Reason string `json:"reason"`
+}
+type ProtocolContext struct {
+	Schema         string                                  `json:"schema"`
+	Turn           ProtocolTurn                            `json:"turn"`
+	Message        ProtocolMessage                         `json:"message"`
+	Goals          ProtocolGoals                           `json:"goals"`
+	Days           ProtocolCollection[ProtocolDay]         `json:"days"`
+	Selectors      ProtocolCollection[ProtocolSelector]    `json:"selectors"`
+	Recent         ProtocolCollection[ProtocolRecent]      `json:"recent"`
+	Staples        ProtocolCollection[ProtocolStaple]      `json:"staples"`
+	History        ProtocolCollection[ProtocolHistoryLine] `json:"history"`
+	Plans          ProtocolPlans                           `json:"plans"`
+	Duplicates     ProtocolDuplicates                      `json:"duplicates"`
+	Sources        ProtocolSources                         `json:"sources"`
+	Photos         ProtocolPhotos                          `json:"photos"`
+	selectedRecent map[string]bool
+}
+type ProtocolContextRequest struct {
+	Turn                ProtocolTurn
+	Message             ProtocolMessage
+	TrustedInstructions string
+	// Ingress supplies the measured upload sizes and decoded audio duration.
+	UploadBytes        int64
+	AudioBytes         int64
+	AudioDuration      time.Duration
+	Dates              []string
+	SelectedItemIDs    []string
+	SelectedRecentKeys []string
+	Selectors          []ProtocolSelectorQuery
+	CurrentPhotos      []ProtocolCurrentPhoto
+	SelectedPlanID     string
+	PlanReference      bool
+}
+type ProtocolContextResult struct {
+	Context ProtocolContext
+	JSON    []byte
+	Images  [][]byte
+	// ItemKeys maps opaque context references back to legacy row keys.
+	ItemKeys map[string]string
+}
+
+func protocolSize(v any, max int, block string) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("protocol %s: %w", block, err)
+	}
+	if len(b) > max {
+		return fmt.Errorf("protocol %s exceeds %d JSON bytes", block, max)
+	}
+	return nil
+}
+func protocolBound[T any](c *ProtocolCollection[T], count, bytes int, block string) error {
+	for len(c.Items) > count {
+		c.omit(0)
+	}
+	for protocolSize(*c, bytes, block) != nil && len(c.Items) > 0 {
+		c.omit(0)
+	}
+	return protocolSize(*c, bytes, block)
+}
+func protocolHash(v any) string {
+	b, _ := json.Marshal(v)
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// BuildProtocolContext performs reads and deterministic selection only.
+func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolContextRequest) (ProtocolContextResult, error) {
+	var out ProtocolContextResult
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	loc, err := time.LoadLocation(req.Turn.TZ)
+	if err != nil {
+		return out, err
+	}
+	if req.Turn.ReceivedAt.IsZero() || req.Turn.EffectiveAt.IsZero() || req.Turn.TurnID == "" || req.Turn.ContextID == "" || req.Turn.StateRevision == "" || req.Turn.Provider == "" || req.Turn.Model == "" {
+		return out, errors.New("protocol: missing turn identity or time")
+	}
+	if !protocolOneOf(req.Turn.Mode, "auto", "log", "question", "later") || !protocolOneOf(req.Turn.Via, "app", "web", "telegram") {
+		return out, errors.New("protocol: invalid mode or via")
+	}
+	if req.Turn.Profile != "" && req.Turn.Profile != "minimum" {
+		return out, errors.New("protocol: unsupported profile")
+	}
+	req.Turn.Profile = "minimum"
+	date := req.Turn.EffectiveAt.In(loc).Format("2006-01-02")
+	if req.Turn.Date != "" && req.Turn.Date != date {
+		return out, errors.New("protocol: date differs from effective timestamp")
+	}
+	req.Turn.Date = date
+	if req.UploadBytes < 0 || req.UploadBytes > 24*1024*1024 || req.AudioBytes < 0 || req.AudioBytes > 10*1024*1024 || req.AudioDuration < 0 || req.AudioDuration > 120*time.Second {
+		return out, errors.New("protocol: upload or audio limit exceeded")
+	}
+	uploadBytes := req.AudioBytes
+	for _, p := range req.CurrentPhotos {
+		uploadBytes += int64(len(p.Bytes))
+	}
+	if uploadBytes > 24*1024*1024 {
+		return out, errors.New("protocol: combined uploads exceed 24 MiB")
+	}
+	if len(req.TrustedInstructions) > 12*1024 {
+		return out, errors.New("protocol: trusted instructions exceed 12 KiB")
+	}
+	if !utf8.ValidString(req.Message.Text) || !utf8.ValidString(req.Message.Transcript) || utf8.RuneCountInString(req.Message.Text) > 2000 {
+		return out, errors.New("protocol: message exceeds 2000 characters or is invalid UTF-8")
+	}
+	if utf8.RuneCountInString(req.Message.Transcript) > 12000 {
+		return out, errors.New("protocol: shorten the transcript to 12000 characters")
+	}
+	if err = protocolSize(req.Turn, 2*1024, "turn"); err != nil {
+		return out, err
+	}
+	if err = protocolSize(req.Message, 64*1024, "message"); err != nil {
+		return out, err
+	}
+	if r.Days == nil || r.Goals == nil {
+		return out, errors.New("protocol: days and goals readers are required")
+	}
+	c := ProtocolContext{Schema: ProtocolContextSchema, Turn: req.Turn, Message: req.Message, selectedRecent: map[string]bool{}}
+	for _, key := range req.SelectedRecentKeys {
+		c.selectedRecent[key] = true
+	}
+	gd, err := r.Goals.ProtocolGoals(ctx, date)
+	if err != nil {
+		return out, fmt.Errorf("protocol goals: %w", err)
+	}
+	c.Goals = ProtocolGoals{Revision: gd.Revision, Inputs: gd.Inputs}
+	if len(gd.Raw) == 0 {
+		if gd.Legacy == nil {
+			return out, errors.New("protocol: no goals or legacy targets")
+		}
+		c.Goals.Legacy, c.Goals.RequiresSetup, c.Goals.LegacyTargets = true, true, gd.Legacy
+	} else {
+		doc, e := goals.Decode(gd.Raw)
+		if e != nil {
+			return out, e
+		}
+		if issues, _ := goals.Validate(doc); len(issues) != 0 {
+			return out, fmt.Errorf("protocol: invalid goals: %s", issues[0].Message)
+		}
+		if doc.TZ != "" && doc.TZ != req.Turn.TZ {
+			return out, errors.New("protocol: goals timezone differs from accepted turn")
+		}
+		c.Goals.Document = &doc
+		expected := mondayOf(date)
+		for _, in := range gd.Inputs.Items {
+			if in.Date != expected {
+				return out, errors.New("protocol: goals inputs must cover Monday through the request date in order")
+			}
+			expected = dateAdd(expected, 1)
+		}
+		if expected != dateAdd(date, 1) {
+			return out, errors.New("protocol: missing weekly goals inputs")
+		}
+		found := false
+		for _, in := range gd.Inputs.Items {
+			if in.Date == date {
+				result := in.evaluate(doc)
+				c.Goals.Result = &result
+				found = true
+			}
+		}
+		if !found || !gd.Inputs.Complete || gd.Inputs.Unavailable || len(gd.Inputs.Items) > 7 {
+			return out, errors.New("protocol: complete goals inputs required")
+		}
+	}
+	if c.Goals.Revision == "" {
+		return out, errors.New("protocol: goals revision required")
+	}
+	if c.Turn.GoalsRevision != "" && c.Turn.GoalsRevision != gd.Revision {
+		return out, errors.New("protocol: goals revision changed")
+	}
+	c.Turn.GoalsRevision = gd.Revision
+	text := strings.TrimSpace(req.Message.Text + " " + req.Message.Transcript)
+	dates := protocolDates(text, req.Turn.EffectiveAt, loc)
+	dates = append(append([]string{}, req.Dates...), dates...)
+	for _, query := range req.Selectors {
+		if query.Date != "" {
+			dates = append(dates, query.Date)
+		}
+	}
+	requested := []string{date, dateAdd(date, -1)}
+	for _, d := range dates {
+		if !protocolContains(requested, d) {
+			requested = append(requested, d)
+		}
+	}
+	c.Days = protocolCollection([]ProtocolDay{})
+	today := req.Turn.ReceivedAt.In(loc).Format("2006-01-02")
+	allItems := []ProtocolItem{}
+	allComplete := true
+	out.ItemKeys = map[string]string{}
+	for i, d := range requested {
+		if i >= 4 {
+			c.Days.Complete = false
+			c.Days.OmittedCount++
+			allComplete = false
+			continue
+		}
+		day := ProtocolDay{Date: d, ProtocolCollection: protocolCollection([]ProtocolItem{})}
+		if _, e := time.Parse("2006-01-02", d); e != nil || d > today || d < dateAdd(today, -34) {
+			day.Complete, day.Unavailable = false, true
+		} else {
+			day, err = r.Days.ProtocolDay(ctx, d)
+			if err != nil {
+				day = ProtocolDay{Date: d, ProtocolCollection: ProtocolCollection[ProtocolItem]{Items: []ProtocolItem{}, Unavailable: true}}
+			}
+		}
+		day.Items = append([]ProtocolItem{}, day.Items...)
+		if !day.Complete || day.Unavailable {
+			allComplete = false
+		}
+		for j := range day.Items {
+			it := &day.Items[j]
+			if it.ItemID == "" || it.Version == "" || it.RecordDate != d {
+				return out, errors.New("protocol: invalid item identity/version/date")
+			}
+			if strings.HasPrefix(it.ItemID, "v:") {
+				it.RowKey = it.ItemID
+				it.ItemID = "ref_" + protocolHash(it.RowKey)[:24]
+			}
+			if _, exists := out.ItemKeys[it.ItemID]; exists {
+				return out, errors.New("protocol: duplicate item identity")
+			}
+			key := it.RowKey
+			if key == "" {
+				key = it.ItemID
+			}
+			out.ItemKeys[it.ItemID] = key
+			for len(it.Changes.Items) > 4 {
+				it.Changes.omit(0)
+			}
+		}
+		allItems = append(allItems, day.Items...)
+		sort.Slice(day.Items, func(i, j int) bool { return protocolItemLess(day.Items[i], day.Items[j]) })
+		c.Days.Items = append(c.Days.Items, day)
+	}
+	queries := append([]ProtocolSelectorQuery{}, req.Selectors...)
+	for _, id := range req.SelectedItemIDs {
+		queries = append(queries, ProtocolSelectorQuery{ItemID: id, TextSpan: "selected item"})
+	}
+	queries = append(queries, ProtocolTextSelectors(text, allItems, req.Turn.EffectiveAt, loc)...)
+	c.Selectors, err = BuildProtocolSelectors(allItems, queries, allComplete, loc)
+	if err != nil {
+		return out, err
+	}
+	protected := map[string]bool{}
+	for _, s := range c.Selectors.Items {
+		for _, id := range s.CandidateItemIDs {
+			protected[id] = true
+		}
+	}
+	for i := range c.Days.Items {
+		d := &c.Days.Items[i]
+		for len(d.Items) > 60 {
+			if !protocolDropDayItem(d, protected) {
+				return out, errors.New("protocol: selected targets exceed day limit")
+			}
+		}
+	}
+	for protocolSize(c.Days, 96*1024, "days") != nil {
+		dropped := false
+		// Drop the oldest unselected item across all loaded dates.
+		di := -1
+		var oldest ProtocolItem
+		for i, d := range c.Days.Items {
+			for _, it := range d.Items {
+				if !protected[it.ItemID] && (di < 0 || protocolItemLess(it, oldest)) {
+					di = i
+					oldest = it
+				}
+			}
+		}
+		if di >= 0 {
+			dropped = protocolDropDayItem(&c.Days.Items[di], protected)
+		}
+		if !dropped {
+			return out, errors.New("protocol: required days exceed 96 KiB")
+		}
+	}
+	c.Recent = ProtocolCollection[ProtocolRecent]{Items: []ProtocolRecent{}, Unavailable: true}
+	if r.Recent != nil {
+		c.Recent, err = r.Recent.ProtocolRecent(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
+	c.Recent.Items = append([]ProtocolRecent{}, c.Recent.Items...)
+	sort.Slice(c.Recent.Items, func(i, j int) bool {
+		a, b := c.Recent.Items[i], c.Recent.Items[j]
+		if !a.LastUse.Equal(b.LastUse) {
+			return a.LastUse.Before(b.LastUse)
+		}
+		return a.Key < b.Key
+	})
+	for i := range c.Recent.Items {
+		recent := &c.Recent.Items[i]
+		if strings.HasPrefix(recent.Item.ItemID, "v:") {
+			recent.Item.RowKey = recent.Item.ItemID
+			recent.Item.ItemID = "ref_" + protocolHash(recent.Item.RowKey)[:24]
+		}
+		if strings.HasPrefix(recent.SourceItemID, "v:") {
+			key := recent.SourceItemID
+			recent.SourceItemID = "ref_" + protocolHash(key)[:24]
+			out.ItemKeys[recent.SourceItemID] = key
+		}
+		if recent.Item.RowKey != "" {
+			out.ItemKeys[recent.Item.ItemID] = recent.Item.RowKey
+		}
+		if recent.Key == "" || recent.Version == "" || recent.SourceItemID == "" {
+			return out, errors.New("protocol: unpinned recent source")
+		}
+	}
+	for len(c.Recent.Items) > 25 || protocolSize(c.Recent, 24*1024, "recent") != nil {
+		if !protocolDropRecent(&c) {
+			return out, errors.New("protocol: selected recent sources exceed limits")
+		}
+	}
+	c.Staples = ProtocolCollection[ProtocolStaple]{Items: []ProtocolStaple{}, Unavailable: true}
+	if r.Staples != nil {
+		c.Staples, err = r.Staples.ProtocolStaples(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
+	c.Staples.Items = append([]ProtocolStaple{}, c.Staples.Items...)
+	sort.SliceStable(c.Staples.Items, func(i, j int) bool {
+		a, b := c.Staples.Items[i], c.Staples.Items[j]
+		am, bm := protocolStapleMatch(text, a), protocolStapleMatch(text, b)
+		if am != bm {
+			return !am
+		}
+		return a.Key > b.Key
+	})
+	if err = protocolBound(&c.Staples, 40, 16*1024, "staples"); err != nil {
+		return out, err
+	}
+	// Highest priority staples appear first after dropping the lowest priority.
+	for i, j := 0, len(c.Staples.Items)-1; i < j; i, j = i+1, j-1 {
+		c.Staples.Items[i], c.Staples.Items[j] = c.Staples.Items[j], c.Staples.Items[i]
+	}
+	c.History = ProtocolCollection[ProtocolHistoryLine]{Items: []ProtocolHistoryLine{}, Unavailable: true}
+	if r.History != nil {
+		c.History, err = r.History.ProtocolHistory(ctx, req.Turn.EffectiveAt)
+		if err != nil {
+			return out, err
+		}
+	}
+	clinical := map[string]bool{}
+	for _, l := range c.History.Items {
+		if l.Clinical {
+			clinical[l.EntryID] = true
+		}
+	}
+	lines := []ProtocolHistoryLine{}
+	for _, l := range c.History.Items {
+		if l.Clinical || clinical[l.EntryID] {
+			continue
+		}
+		writes := []rune(l.Writes)
+		if len(writes) > 400 {
+			l.Writes = string(writes[:400])
+			l.Truncated = true
+			writes = writes[:400]
+		}
+		rs := []rune(l.Text)
+		remaining := 400 - len(writes)
+		if len(rs) > remaining {
+			l.Text = string(rs[:remaining])
+			l.Truncated = true
+		}
+		lines = append(lines, l)
+	}
+	c.History.Items = lines
+	sort.SliceStable(c.History.Items, func(i, j int) bool {
+		a, b := c.History.Items[i], c.History.Items[j]
+		if !a.At.Equal(b.At) {
+			return a.At.Before(b.At)
+		}
+		if a.EntryID != b.EntryID {
+			return a.EntryID < b.EntryID
+		}
+		return a.Role > b.Role
+	})
+	if err = protocolBound(&c.History, 16, 16*1024, "history"); err != nil {
+		return out, err
+	}
+	c.Plans, err = protocolBuildPlans(ctx, r.Plans, req.SelectedPlanID, req.PlanReference || protocolOneOf(normName(text), "ate it", "ate the plan", "had the planned meal"))
+	if err != nil {
+		return out, err
+	}
+	telegram := ProtocolCollection[ProtocolTelegramTurn]{Items: []ProtocolTelegramTurn{}, Unavailable: true}
+	if r.Telegram != nil {
+		telegram, err = r.Telegram.ProtocolTelegram(ctx, req.Turn.EffectiveAt)
+		if err != nil {
+			return out, err
+		}
+	}
+	duplicateText := text
+	if len(req.CurrentPhotos) > 0 {
+		duplicateText = ""
+	}
+	c.Duplicates, err = BuildProtocolDuplicates(allItems, telegram, duplicateText, c.Turn, allComplete)
+	if err != nil {
+		return out, err
+	}
+	c.Sources = ProtocolSources{ProtocolCollection: ProtocolCollection[string]{Items: []string{}, Unavailable: true}, Reason: "No configured source loaded"}
+	c.Photos, out.Images, err = BuildProtocolPhotos(ctx, r.Photos, req.CurrentPhotos, allItems, c.Selectors, text)
+	if err != nil {
+		return out, err
+	}
+	if err = protocolFitContext(&c); err != nil {
+		return out, err
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	out.Context = c
+	out.JSON, err = json.Marshal(c)
+	return out, err
+}
+
+func protocolOneOf(s string, choices ...string) bool { return protocolContains(choices, s) }
+func protocolContains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+func protocolItemLess(a, b ProtocolItem) bool {
+	if !a.EatenAt.Equal(b.EatenAt) {
+		return a.EatenAt.Before(b.EatenAt)
+	}
+	return a.ItemID < b.ItemID
+}
+func protocolDropDayItem(d *ProtocolDay, protected map[string]bool) bool {
+	for i, it := range d.Items {
+		if !protected[it.ItemID] {
+			d.omit(i)
+			return true
+		}
+	}
+	return false
+}
+func protocolStapleMatch(text string, s ProtocolStaple) bool {
+	for _, a := range append([]string{s.Key}, s.Aliases...) {
+		if protocolPhrase(text, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func protocolDropRecent(c *ProtocolContext) bool {
+	for i, item := range c.Recent.Items {
+		if !c.selectedRecent[item.Key] {
+			c.Recent.omit(i)
+			return true
+		}
+	}
+	return false
+}
+
+func protocolFitContext(c *ProtocolContext) error {
+	for _, b := range []struct {
+		name string
+		v    any
+		max  int
+	}{{"turn", c.Turn, 2 * 1024}, {"message", c.Message, 64 * 1024}, {"goals", c.Goals, 80 * 1024}, {"days", c.Days, 96 * 1024}, {"selectors", c.Selectors, 16 * 1024}, {"recent", c.Recent, 24 * 1024}, {"staples", c.Staples, 16 * 1024}, {"history", c.History, 16 * 1024}, {"plans", c.Plans, 24 * 1024}, {"duplicates", c.Duplicates, 24 * 1024}, {"sources", c.Sources, 16 * 1024}, {"photos", c.Photos, 4 * 1024}} {
+		if err := protocolSize(b.v, b.max, b.name); err != nil {
+			return err
+		}
+	}
+	for protocolSize(c, 256*1024, "context") != nil {
+		if len(c.History.Items) > 0 {
+			c.History.omit(0)
+			continue
+		}
+		if protocolDropRecent(c) {
+			continue
+		}
+		// The minimum profile has no optional evidence excerpts.
+		return errors.New("protocol: required context exceeds 256 KiB")
+	}
+	return nil
+}
+
+func protocolBuildPlans(ctx context.Context, r ProtocolPlanReader, selected string, reference bool) (ProtocolPlans, error) {
+	out := ProtocolPlans{ProtocolCollection: ProtocolCollection[ProtocolPlan]{Items: []ProtocolPlan{}, Unavailable: true}}
+	if r == nil {
+		return out, nil
+	}
+	all, err := r.ProtocolPlans(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.ProtocolCollection = all
+	out.Items = []ProtocolPlan{}
+	eligible := []string{}
+	for _, p := range all.Items {
+		if p.Consumed {
+			continue
+		}
+		if p.ID == "" || p.Version == "" {
+			return out, errors.New("protocol: unpinned plan")
+		}
+		out.Items = append(out.Items, p)
+		if p.Consumable {
+			eligible = append(eligible, p.ID)
+		}
+	}
+	if all.Complete && !all.Unavailable && reference {
+		if selected != "" && protocolContains(eligible, selected) {
+			out.DefaultPlanID = selected
+		} else if selected == "" && len(eligible) == 1 {
+			out.DefaultPlanID = eligible[0]
+		}
+	}
+	sort.Slice(out.Items, func(i, j int) bool {
+		a, b := out.Items[i], out.Items[j]
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
+	for len(out.Items) > 3 || protocolSize(out, 24*1024, "plans") != nil {
+		drop := -1
+		for i, p := range out.Items {
+			if p.ID != selected && p.ID != out.DefaultPlanID {
+				drop = i
+				break
+			}
+		}
+		if drop < 0 {
+			return out, errors.New("protocol: selected plan exceeds limit")
+		}
+		out.omit(drop)
+	}
+	return out, nil
+}
+
+// ProtocolServiceReader reads account data without refreshing caches or persisting projections.
+// Plans needs an adapter from the durable store and retained metric registry.
+// Callers must serialize the snapshot with all writers before enabling turn execution.
+type ProtocolServiceReader struct {
+	Service *Service
+	Plans   ProtocolPlanReader
+}
+
+func (r *ProtocolServiceReader) Readers() ProtocolReaders {
+	return ProtocolReaders{Days: r, Recent: r, Staples: r, History: r, Plans: r, Goals: r, Telegram: r, Photos: r}
+}
+
+// ProtocolPlans delegates store-owned frozen values and retained definitions.
+func (r *ProtocolServiceReader) ProtocolPlans(ctx context.Context) (ProtocolCollection[ProtocolPlan], error) {
+	if r.Plans != nil {
+		return r.Plans.ProtocolPlans(ctx)
+	}
+	return ProtocolCollection[ProtocolPlan]{Items: []ProtocolPlan{}, Unavailable: true}, nil
+}
+
+func (r *ProtocolServiceReader) protocolRows(ctx context.Context, date string) ([]Value, error) {
+	s := r.Service
+	var rows []Value
+	var err error
+	if s.local != nil {
+		rows, err = s.local.ByDate(ctx, date)
+	} else {
+		s.mu.Lock()
+		id := s.ids.Food
+		s.mu.Unlock()
+		var vals []Value
+		vals, err = s.o.Vars.ByDate(ctx, date)
+		for _, v := range vals {
+			if v.VariableID == id {
+				rows = append(rows, v)
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.local != nil {
+		filtered := []Value{}
+		for _, v := range rows {
+			if v.VariableID == s.local.food {
+				filtered = append(filtered, v)
+			}
+		}
+		rows = filtered
+	}
+	for _, row := range rows {
+		if row.Data["custom"] != nil || row.Data["sugar_g"] != nil {
+			return nil, errors.New("protocol: consumer metric rows require an authoritative metric reader")
+		}
+	}
+	return rows, nil
+}
+
+func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (ProtocolDay, error) {
+	s := r.Service
+	rows, err := r.protocolRows(ctx, date)
+	if err != nil {
+		return ProtocolDay{}, err
+	}
+	// Reuse the legacy reducer on a private cache so reads cannot publish state.
+	cache := newCache(nil, VarIDs{}, s.journal, s.o.Now)
+	cache.days[date] = &dayCache{rows: rows, ok: true}
+	for _, row := range rows {
+		source, _ := row.Data["moved_from_date"].(string)
+		if source == "" || source == date || cache.days[source] != nil {
+			continue
+		}
+		sourceRows, e := r.protocolRows(ctx, source)
+		if e != nil {
+			return ProtocolDay{}, e
+		}
+		cache.days[source] = &dayCache{rows: sourceRows, ok: true}
+	}
+	rows, _, _ = cache.Rows(date)
+	view := &Service{cache: cache, journal: s.journal, photos: s.photos, recal: s.recal, o: s.o}
+	day := ProtocolDay{Date: date, ProtocolCollection: protocolCollection([]ProtocolItem{}), Totals: map[string]float64{}, Unknown: map[string]int{}}
+	for _, d := range view.dayItems(date) {
+		g := itemGroup(rows, d.RowKey)
+		if g == nil {
+			continue
+		}
+		bm, bp, bv := groupBase(g)
+		it := ProtocolItem{SpreadItem: d.SpreadItem, ItemID: d.RowKey, RowKey: d.RowKey, RecordDate: date, EatenAt: d.EatenAt, CreatedAt: g.orig.CreatedAt, Name: d.Item, Kind: d.Kind, Effective: ProtocolAmount{PortionG: d.PortionG, VolumeML: d.VolumeML, UnitCount: d.UnitCount}, Base: ProtocolAmount{PortionG: bp, VolumeML: bv, UnitCount: spreadItemFromGroup(g).UnitCount}, Nutrients: protocolNutrients(d.Macros), BaseNutrients: protocolNutrients(bm), Custom: map[string]*float64{}, BaseCustom: map[string]*float64{}, Levers: d.Levers, Source: d.Source, PhotoIDs: []string{}, Aliases: []string{}}
+		if d.EntryID != nil {
+			it.EntryID = *d.EntryID
+		}
+		if e, ok := s.journal.Entry(it.EntryID); ok {
+			it.CreatedAt = e.CreatedAt
+			it.PhotoIDs = append(it.PhotoIDs, e.PhotoIDs...)
+		} else if refs, ok := g.orig.Data["photo_ref"].(string); ok && refs != "" {
+			it.PhotoIDs = strings.Split(refs, ",")
+		}
+		if strings.HasPrefix(it.ItemID, "v:") {
+			it.ItemID = "ref_" + protocolHash(it.RowKey)[:24]
+		}
+		// Feed the existing formatter one change at a time to avoid its old cap.
+		changes := []string{}
+		for _, row := range g.rows {
+			part := *g
+			part.rows = []Value{row}
+			changes = append(changes, itemChanges(&part, time.UTC)...)
+		}
+		it.Changes = protocolCollection(changes)
+		if d.Unit != nil {
+			if bp != nil && d.Unit.G != nil && *d.Unit.G > 0 {
+				n := *bp / *d.Unit.G
+				it.Base.UnitCount = &n
+			} else if bv != nil && d.Unit.ML != nil && *d.Unit.ML > 0 {
+				n := *bv / *d.Unit.ML
+				it.Base.UnitCount = &n
+			}
+		}
+		ji, _ := s.journal.Item(d.RowKey)
+		s.mu.Lock()
+		for _, st := range s.staples {
+			if ji.StapleKey == st.Key || normName(d.Item) == normName(st.Key) || protocolAlias(st.Aliases, d.Item) {
+				it.Aliases = append(it.Aliases, st.Aliases...)
+			}
+		}
+		s.mu.Unlock()
+		it.Version = "rows_" + protocolHash(g.rows)
+		day.Items = append(day.Items, it)
+	}
+	totals := totalsFromRows(rows)
+	for _, k := range AllKeys {
+		key := k
+		if key == "volume_ml" {
+			key = "water_ml"
+		}
+		day.Totals[key] = float64(totals.Sum[k]) / 10
+		day.Unknown[key] = totals.Unknown[k]
+	}
+	day.Unknown["sugar_g"] = len(day.Items)
+	return day, nil
+}
+func protocolAlias(aliases []string, name string) bool {
+	for _, a := range aliases {
+		if normName(a) == normName(name) {
+			return true
+		}
+	}
+	return false
+}
+func protocolNutrients(m Macros) map[string]*float64 {
+	out := map[string]*float64{}
+	for _, k := range AllKeys {
+		out[k] = m.Get(k).ptr()
+	}
+	out["sugar_g"] = nil
+	return out
+}
+func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCollection[ProtocolRecent], error) {
+	byKey := map[string]ProtocolRecent{}
+	targets, err := r.protocolTargets()
+	if err != nil {
+		return ProtocolCollection[ProtocolRecent]{}, err
+	}
+	today := r.Service.o.Now().In(targets.loc).Format("2006-01-02")
+	for i := 0; i < recentDays; i++ {
+		d, err := r.ProtocolDay(ctx, dateAdd(today, -i))
+		if err != nil {
+			return ProtocolCollection[ProtocolRecent]{}, err
+		}
+		for _, it := range d.Items {
+			key := recentKey(it.Kind, it.Name, it.Effective.PortionG, it.Effective.VolumeML)
+			old, ok := byKey[key]
+			if !ok || protocolItemLess(old.Item, it) {
+				byKey[key] = ProtocolRecent{Key: key, Version: it.Version, SourceItemID: it.ItemID, Item: it, LastUse: it.EatenAt}
+			}
+		}
+	}
+	out := []ProtocolRecent{}
+	for _, v := range byKey {
+		out = append(out, v)
+	}
+	return protocolCollection(out), nil
+}
+func (r *ProtocolServiceReader) ProtocolStaples(context.Context) (ProtocolCollection[ProtocolStaple], error) {
+	r.Service.mu.Lock()
+	defer r.Service.mu.Unlock()
+	out := []ProtocolStaple{}
+	for _, s := range r.Service.staples {
+		out = append(out, ProtocolStaple{Staple: s, Custom: map[string]*float64{}})
+	}
+	return protocolCollection(out), nil
+}
+
+// protocolTargets avoids loadTargets, whose reload schedules background work.
+func (r *ProtocolServiceReader) protocolTargets() (*Targets, error) {
+	path := r.Service.o.TargetsFile
+	if path == "" {
+		path = filepath.Join(r.Service.o.StateDir, "no-targets-file")
+	}
+	targets, _, err := LoadTargets(expandHome(path))
+	if err == nil && targets.V2 != nil && r.Service.calib != nil {
+		err = r.Service.calib.checkAdoption(targets.V2.Energy.Maintenance)
+	}
+	return targets, err
+}
+
+func (r *ProtocolServiceReader) protocolLegacySnapshot(date string) (Snapshot, error) {
+	s := r.Service
+	targets, err := r.protocolTargets()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// Freeze targets on a private view so snapshot evaluation cannot reload them.
+	frozen := *targets
+	frozen.isDefaults = true
+	options := s.o
+	options.TargetsFile = ""
+	s.varMu.Lock()
+	vars := append([]VarInfo{}, s.varList...)
+	s.varMu.Unlock()
+	view := &Service{o: options, targets: &frozen, targetsSeen: true, cache: s.cache,
+		journal: s.journal, strava: newStravaIndex(s.o.StravaDir), steps: s.steps, calib: s.calib, records: s.records, varList: vars}
+	return view.snapshotFor(date)
+}
+
+func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) (ProtocolGoalsData, error) {
+	s := r.Service
+	out := ProtocolGoalsData{Inputs: protocolCollection([]ProtocolGoalInput{})}
+	f, err := os.Open(filepath.Join(s.o.StateDir, "goals.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		s.stateMu.RLock()
+		snap, e := r.protocolLegacySnapshot(date)
+		s.stateMu.RUnlock()
+		if e != nil {
+			return out, e
+		}
+		out.Legacy = &ProtocolLegacyGoals{Date: date, Macros: snap.Macros, Intake: snap.Intake, Budgets: snap.Budgets, Levers: snap.Levers}
+		out.Revision = "legacy_" + protocolHash(out.Legacy)
+		return out, nil
+	}
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
+	out.Raw, err = io.ReadAll(io.LimitReader(f, 64*1024+1))
+	if err != nil {
+		return out, err
+	}
+	doc, err := goals.Decode(out.Raw)
+	if err != nil {
+		return out, err
+	}
+	out.Revision = "goals_" + protocolHash(json.RawMessage(out.Raw))
+	if s.local == nil || !s.o.Consumer {
+		return out, errors.New("protocol: goals inputs need the consumer local store")
+	}
+	sums := map[string]float64{}
+	for d := mondayOf(date); d <= date; d = dateAdd(d, 1) {
+		var weight *float64
+		w, err := s.local.db.NewestWeight(ctx, d)
+		if err == nil {
+			weight = &w.Kg
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return out, err
+		}
+		day, e := r.ProtocolDay(ctx, d)
+		if e != nil {
+			return out, e
+		}
+		for _, metric := range doc.Metrics {
+			day.Unknown[metric.ID] = len(day.Items)
+		}
+		for k, v := range day.Totals {
+			sums[k] += v
+		}
+		week := map[string]float64{}
+		for k, v := range sums {
+			week[k] = v
+		}
+		workouts, e := s.local.db.WorkoutsOfDate(ctx, d)
+		if e != nil {
+			return out, e
+		}
+		out.Inputs.Items = append(out.Inputs.Items, ProtocolGoalInput{Date: d, WeightKg: weight, WorkoutKcal: workouts.Kcal, WorkoutMinutes: float64(workouts.Minutes), Intake: day.Totals, WeekIntake: week, Unknown: day.Unknown})
+	}
+	return out, nil
+}
+
+func (r *ProtocolServiceReader) ProtocolHistory(ctx context.Context, at time.Time) (ProtocolCollection[ProtocolHistoryLine], error) {
+	if err := ctx.Err(); err != nil {
+		return ProtocolCollection[ProtocolHistoryLine]{}, err
+	}
+	s := r.Service
+	s.feed.mu.Lock()
+	feed := append([]FeedItem{}, s.feed.items...)
+	s.feed.mu.Unlock()
+	out := []ProtocolHistoryLine{}
+	for _, f := range feed {
+		if f.At.After(at) {
+			continue
+		}
+		line := ProtocolHistoryLine{Role: f.Role, At: f.At, Via: f.Via}
+		if line.Via == "" {
+			line.Via = "app"
+		}
+		if f.EntryID != nil {
+			line.EntryID = *f.EntryID
+			if e, ok := s.journal.Entry(line.EntryID); ok {
+				line.Clinical = e.Clinical
+				if e.Via != "" {
+					line.Via = e.Via
+				}
+				if f.Role != "user" {
+					line.Writes = protocolWriteSummary(s, e)
+				}
+			}
+		}
+		if f.Text != nil {
+			line.Text = *f.Text
+		} else {
+			for _, b := range f.Blocks {
+				if b.Type == "text" {
+					if line.Text != "" {
+						line.Text += " "
+					}
+					line.Text += b.Text
+				}
+			}
+		}
+		if clinicalWords(line.Text) {
+			line.Clinical = true
+		}
+		out = append(out, line)
+	}
+	return protocolCollection(out), nil
+}
