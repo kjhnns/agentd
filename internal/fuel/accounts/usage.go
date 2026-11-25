@@ -41,7 +41,7 @@ func getUsage(ctx context.Context, db queryRower, accountID, day string) (Usage,
 }
 
 func (s *Store) GetUsage(ctx context.Context, accountID, day string) (Usage, error) {
-	return getUsage(ctx, s.db, accountID, day)
+	return getUsage(ctx, s.read, accountID, day)
 }
 
 func checkQuota(u Usage, limits Limits) error {

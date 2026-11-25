@@ -140,9 +140,14 @@ func (s *HTTPKeySource) Key(ctx context.Context, kid string) (*rsa.PublicKey, er
 		go s.refreshKeys(context.WithoutCancel(ctx), refresh)
 	}
 	s.mu.Unlock()
+	// Bound each waiter even when the transport ignores request cancellation.
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
 	case <-refresh.done:
 	}
 	if err := ctx.Err(); err != nil {

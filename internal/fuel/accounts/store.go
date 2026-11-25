@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -54,8 +56,11 @@ type Account struct {
 
 // Store serializes local writes. SQLite also serializes independent processes.
 type Store struct {
-	db  *sql.DB
-	now func() time.Time
+	db          *sql.DB
+	read        *sql.DB
+	now         func() time.Time
+	lifecycleMu sync.Mutex
+	lifecycle   atomic.Pointer[Lifecycle]
 }
 
 // Open opens the accounts.sqlite path supplied by the caller and migrates it.
@@ -106,14 +111,28 @@ func Open(path string) (*Store, error) {
 	if err == nil {
 		err = s.migrate(ctx)
 	}
+	if err == nil {
+		readQuery := url.Values{"mode": {"ro"}}
+		for _, p := range []string{"foreign_keys(ON)", "query_only(ON)", "busy_timeout(5000)"} {
+			readQuery.Add("_pragma", p)
+		}
+		u.RawQuery = readQuery.Encode()
+		s.read, err = sql.Open("sqlite", u.String())
+		if err == nil {
+			err = s.read.PingContext(ctx)
+		}
+	}
 	if err != nil {
+		if s.read != nil {
+			s.read.Close()
+		}
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error { return errors.Join(s.read.Close(), s.db.Close()) }
 
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
 
@@ -155,11 +174,11 @@ func scanAccount(row scanner) (Account, error) {
 }
 
 func (s *Store) GetAccount(ctx context.Context, id string) (Account, error) {
-	return scanAccount(s.db.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ?", id))
+	return scanAccount(s.read.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ?", id))
 }
 
 func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+accountColumns+" FROM accounts ORDER BY created_at, id")
+	rows, err := s.read.QueryContext(ctx, "SELECT "+accountColumns+" FROM accounts ORDER BY created_at, id")
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +260,13 @@ func (s *Store) SignInApple(ctx context.Context, sub, email string) (Account, er
 
 // BindAppleSub is an explicit admin operation. Even the same binding conflicts.
 func (s *Store) BindAppleSub(ctx context.Context, accountID, sub string) error {
+	if l := s.lifecycle.Load(); l != nil {
+		return l.withAccount(ctx, accountID, func() error { return s.bindAppleSub(ctx, accountID, sub) })
+	}
+	return s.bindAppleSub(ctx, accountID, sub)
+}
+
+func (s *Store) bindAppleSub(ctx context.Context, accountID, sub string) error {
 	if sub == "" {
 		return ErrInvalid
 	}
@@ -273,10 +299,16 @@ func (s *Store) BindAppleSub(ctx context.Context, accountID, sub string) error {
 }
 
 func (s *Store) Disable(ctx context.Context, id string) error {
+	if l := s.lifecycle.Load(); l != nil {
+		return l.Disable(ctx, id)
+	}
 	return s.setStatus(ctx, id, StatusDisabled)
 }
 
 func (s *Store) Enable(ctx context.Context, id string) error {
+	if l := s.lifecycle.Load(); l != nil {
+		return l.Enable(ctx, id)
+	}
 	return s.setStatus(ctx, id, StatusActive)
 }
 

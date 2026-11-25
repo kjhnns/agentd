@@ -36,6 +36,13 @@ func (s *Store) Delete(ctx context.Context, accountID string) error {
 }
 
 func (s *Store) deleteAccount(ctx context.Context, accountID string) (int64, error) {
+	if l := s.lifecycle.Load(); l != nil {
+		return l.deleteAccount(ctx, accountID)
+	}
+	return s.deleteAccountTransaction(ctx, accountID, false)
+}
+
+func (s *Store) deleteAccountTransaction(ctx context.Context, accountID string, lifecycle bool) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -72,6 +79,11 @@ func (s *Store) deleteAccount(ctx context.Context, accountID string) (int64, err
 			return 0, err
 		}
 	}
+	if lifecycle && a.Status != StatusDeleted {
+		if err = advanceGeneration(ctx, tx, accountID, true); err != nil {
+			return 0, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -102,7 +114,7 @@ func (s *Store) RetryAppleRevocation(ctx context.Context, id int64, freshCode st
 func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, client AppleRevoker) (error, error) {
 	var done sql.NullString
 	var sub string
-	if err := s.db.QueryRowContext(ctx, `SELECT r.done_at, coalesce(a.apple_sub, '')
+	if err := s.read.QueryRowContext(ctx, `SELECT r.done_at, coalesce(a.apple_sub, '')
         FROM apple_revocations r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?`, id).Scan(&done, &sub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = ErrNotFound
@@ -135,7 +147,7 @@ func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, c
 }
 
 func (s *Store) PendingAppleRevocations(ctx context.Context) ([]AppleRevocation, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account_id, created_at, attempts, last_error
+	rows, err := s.read.QueryContext(ctx, `SELECT id, account_id, created_at, attempts, last_error
         FROM apple_revocations WHERE done_at IS NULL ORDER BY id`)
 	if err != nil {
 		return nil, err

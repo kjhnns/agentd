@@ -81,3 +81,21 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	return tx.Commit()
 }
+
+// Lifecycle metadata is created only by explicit coordinator initialization.
+const lifecycleSchema = `
+CREATE TABLE IF NOT EXISTS account_lifecycle (
+    account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id),
+    generation INTEGER NOT NULL DEFAULT 1 CHECK(generation > 0),
+    cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_pending IN (0, 1))
+);
+CREATE TABLE IF NOT EXISTS lifecycle_owner (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    epoch INTEGER NOT NULL CHECK(epoch > 0)
+);
+INSERT INTO account_lifecycle(account_id, generation, cleanup_pending)
+    SELECT id, 1, 1 FROM accounts WHERE status = 'deleted'
+    ON CONFLICT(account_id) DO NOTHING;
+INSERT INTO lifecycle_owner(id, epoch) VALUES (1, 1)
+    ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1;
+`

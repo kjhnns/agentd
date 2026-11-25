@@ -46,6 +46,19 @@ func createToken(ctx context.Context, tx *sql.Tx, accountID, name, kind, scope s
 }
 
 func (s *Store) CreateToken(ctx context.Context, accountID, name, kind, scope string) (Token, string, error) {
+	if l := s.lifecycle.Load(); l != nil {
+		var token Token
+		var plain string
+		err := l.withAccount(ctx, accountID, func() (err error) {
+			token, plain, err = s.createToken(ctx, accountID, name, kind, scope)
+			return err
+		})
+		return token, plain, err
+	}
+	return s.createToken(ctx, accountID, name, kind, scope)
+}
+
+func (s *Store) createToken(ctx context.Context, accountID, name, kind, scope string) (Token, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Token{}, "", err
@@ -67,7 +80,7 @@ func (s *Store) Resolve(ctx context.Context, plain string) (Account, string, str
 	var a Account
 	var scope, id, created string
 	var lastUsed sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), coalesce(a.email, ''), t.scope, t.id, t.last_used_at
+	err := s.read.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), coalesce(a.email, ''), t.scope, t.id, t.last_used_at
         FROM tokens t JOIN accounts a ON a.id = t.account_id
         WHERE t.hash = ? AND t.revoked_at IS NULL AND a.status = 'active'`, secretHash(plain)).
 		Scan(&a.ID, &created, &a.Status, &a.AppleSub, &a.Email, &scope, &id, &lastUsed)
@@ -101,13 +114,20 @@ func (s *Store) touchToken(ctx context.Context, id string, now time.Time) {
 
 // RevokeToken scopes the mutation to its account and preserves the first time.
 func (s *Store) RevokeToken(ctx context.Context, accountID, tokenID string) error {
+	if l := s.lifecycle.Load(); l != nil {
+		return l.RevokeToken(ctx, accountID, tokenID)
+	}
+	return s.revokeToken(ctx, accountID, tokenID)
+}
+
+func (s *Store) revokeToken(ctx context.Context, accountID, tokenID string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at = coalesce(revoked_at, ?)
         WHERE id = ? AND account_id = ?`, stamp(s.now()), tokenID, accountID)
 	return affected(res, err, ErrNotFound)
 }
 
 func (s *Store) ListTokens(ctx context.Context, accountID string) ([]Token, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account_id, name, kind, scope, created_at, last_used_at, revoked_at
+	rows, err := s.read.QueryContext(ctx, `SELECT id, account_id, name, kind, scope, created_at, last_used_at, revoked_at
         FROM tokens WHERE account_id = ? ORDER BY created_at, id`, accountID)
 	if err != nil {
 		return nil, err
@@ -148,6 +168,18 @@ const codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 func validPurpose(purpose string) bool { return purpose == PurposeWeb || purpose == PurposeTelegram }
 
 func (s *Store) CreateLinkCode(ctx context.Context, accountID, purpose string) (string, error) {
+	if l := s.lifecycle.Load(); l != nil {
+		var code string
+		err := l.withAccount(ctx, accountID, func() (err error) {
+			code, err = s.createLinkCode(ctx, accountID, purpose)
+			return err
+		})
+		return code, err
+	}
+	return s.createLinkCode(ctx, accountID, purpose)
+}
+
+func (s *Store) createLinkCode(ctx context.Context, accountID, purpose string) (string, error) {
 	if !validPurpose(purpose) {
 		return "", ErrInvalid
 	}
@@ -186,6 +218,18 @@ func consumeCode(ctx context.Context, tx *sql.Tx, code, purpose string, now time
 
 // RedeemLinkCode consumes a code. Use the specialized methods for linked writes.
 func (s *Store) RedeemLinkCode(ctx context.Context, code, purpose string) (Account, error) {
+	if l := s.lifecycle.Load(); l != nil {
+		var account Account
+		err := l.withCode(ctx, code, purpose, func() (err error) {
+			account, err = s.redeemLinkCode(ctx, code, purpose)
+			return err
+		})
+		return account, err
+	}
+	return s.redeemLinkCode(ctx, code, purpose)
+}
+
+func (s *Store) redeemLinkCode(ctx context.Context, code, purpose string) (Account, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Account{}, err
@@ -204,6 +248,19 @@ func (s *Store) RedeemLinkCode(ctx context.Context, code, purpose string) (Accou
 // RedeemWebCode consumes the code and creates its web token in one transaction.
 // The caller chooses the web session scope through its server policy.
 func (s *Store) RedeemWebCode(ctx context.Context, code, name, scope string) (Token, string, error) {
+	if l := s.lifecycle.Load(); l != nil {
+		var token Token
+		var plain string
+		err := l.withCode(ctx, code, PurposeWeb, func() (err error) {
+			token, plain, err = s.redeemWebCode(ctx, code, name, scope)
+			return err
+		})
+		return token, plain, err
+	}
+	return s.redeemWebCode(ctx, code, name, scope)
+}
+
+func (s *Store) redeemWebCode(ctx context.Context, code, name, scope string) (Token, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Token{}, "", err
@@ -226,6 +283,13 @@ func (s *Store) RedeemWebCode(ctx context.Context, code, name, scope string) (To
 
 // RedeemTelegramCode replaces the user's link and consumes the code atomically.
 func (s *Store) RedeemTelegramCode(ctx context.Context, code string, userID int64) (Account, error) {
+	if l := s.lifecycle.Load(); l != nil {
+		return l.redeemTelegramCode(ctx, code, userID)
+	}
+	return s.redeemTelegramCode(ctx, code, userID)
+}
+
+func (s *Store) redeemTelegramCode(ctx context.Context, code string, userID int64) (Account, error) {
 	if userID <= 0 {
 		return Account{}, ErrInvalid
 	}
@@ -251,7 +315,7 @@ func (s *Store) RedeemTelegramCode(ctx context.Context, code string, userID int6
 }
 
 func (s *Store) ResolveTelegram(ctx context.Context, userID int64) (Account, error) {
-	a, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts
+	a, err := scanAccount(s.read.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts
         WHERE id = (SELECT account_id FROM telegram_links WHERE telegram_user_id = ?) AND status = 'active'`, userID))
 	if err != nil {
 		return Account{}, ErrUnauthorized
@@ -260,6 +324,18 @@ func (s *Store) ResolveTelegram(ctx context.Context, userID int64) (Account, err
 }
 
 func (s *Store) UnlinkTelegram(ctx context.Context, accountID string, userID int64) error {
+	if l := s.lifecycle.Load(); l != nil {
+		unlock, err := l.lockTelegram(ctx, userID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return l.withAccount(ctx, accountID, func() error { return s.unlinkTelegram(ctx, accountID, userID) })
+	}
+	return s.unlinkTelegram(ctx, accountID, userID)
+}
+
+func (s *Store) unlinkTelegram(ctx context.Context, accountID string, userID int64) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM telegram_links WHERE account_id = ? AND telegram_user_id = ?", accountID, userID)
 	return err
 }
