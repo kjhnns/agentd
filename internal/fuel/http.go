@@ -472,6 +472,7 @@ func maxBytesErr(err error) bool {
 func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput, *apiError) {
 	var in logInput
 	var saveIntent string
+	var mode string
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(s.o.ReadDeadline))
 	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
@@ -509,8 +510,12 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 				return b, nil
 			}
 			switch name {
-			case "client_id", "text", "local_time", "intent_hint", "intent":
-				b, e := readCap(16 << 10)
+			case "client_id", "text", "local_time", "intent_hint", "intent", "mode":
+				limit := int64(16 << 10)
+				if s.o.Consumer && name == "text" {
+					limit = 64000
+				}
+				b, e := readCap(limit)
 				if e != nil {
 					if name == "text" {
 						return in, tooBig
@@ -526,6 +531,8 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 					in.LocalTime = strings.TrimSpace(string(b))
 				case "intent_hint":
 					in.Intent = strings.TrimSpace(string(b))
+				case "mode":
+					mode = string(b)
 				case "intent":
 					saveIntent = strings.TrimSpace(string(b))
 				}
@@ -559,6 +566,7 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 			LocalTime  string `json:"local_time"`
 			Intent     string `json:"intent_hint"`
 			SaveIntent string `json:"intent"`
+			Mode       string `json:"mode"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		if err := decodeStrict(r.Body, &body); err != nil {
@@ -570,6 +578,7 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 		in.ClientID, in.Text, in.LocalTime = strings.TrimSpace(body.ClientID), body.Text, strings.TrimSpace(body.LocalTime)
 		in.Intent = strings.TrimSpace(body.Intent)
 		saveIntent = strings.TrimSpace(body.SaveIntent)
+		mode = body.Mode
 	default:
 		return in, errf(http.StatusUnsupportedMediaType, "unsupported_media", false, "use multipart/form-data or application/json")
 	}
@@ -587,8 +596,16 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 	if in.Intent != "" && in.Intent != intentLog && in.Intent != intentAsk && in.Intent != intentLater {
 		return in, errf(http.StatusBadRequest, "bad_input", false, "intent_hint must be log, ask or later")
 	}
-	if utf8.RuneCountInString(in.Text) > maxTextChars {
-		return in, errf(http.StatusRequestEntityTooLarge, "too_large", false, "text over %d characters", maxTextChars)
+	limit := maxTextChars
+	if mode != "" {
+		if mode != "goals" || !s.o.Consumer || in.Intent != "" {
+			return in, errf(400, "bad_input", false, "unknown or conflicting mode")
+		}
+		in.Intent = "goals"
+		limit = 16000
+	}
+	if utf8.RuneCountInString(in.Text) > limit {
+		return in, errf(http.StatusRequestEntityTooLarge, "too_large", false, "text over %d characters", limit)
 	}
 	if in.Text == "" && in.Audio == nil && len(in.Images) == 0 {
 		return in, errf(http.StatusBadRequest, "empty_input", false, "give text, audio or a photo")
@@ -649,6 +666,10 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 	in, e := s.readLogInput(w, r)
 	if e != nil {
 		writeErr(w, e)
+		return
+	}
+	if in.Intent == "goals" {
+		s.admitHTTPGoals(w, r, in)
 		return
 	}
 	if s.o.TurnProtocolEnabled {
@@ -2602,12 +2623,16 @@ func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in
 	if effort == "" {
 		effort = s.o.ProtocolEffort
 	}
+	transport, provider, model := s.o.ProtocolTransport, s.o.ProtocolProvider, s.o.ProtocolModel
+	if mode == "goals" {
+		transport, provider, model = s.protocolGoalsTransport()
+	}
 	req := ProtocolTurnRequest{
-		Transport: s.o.ProtocolTransport, Effort: effort,
+		Transport: transport, Effort: effort,
 		Request: ProtocolExecuteRequest{ClientID: in.ClientID, EffectiveAtExplicit: in.LocalTime != "", Metadata: audit,
 			Context: ProtocolContextRequest{Turn: ProtocolTurn{
 				StateRevision: "admission", ReceivedAt: now, EffectiveAt: eatenAt, TZ: loc.String(), Date: accountDate(eatenAt, loc),
-				Mode: mode, Via: via, Provider: s.o.ProtocolProvider, Model: s.o.ProtocolModel,
+				Mode: mode, Via: via, Provider: provider, Model: model,
 			}, Message: message, CurrentPhotos: photos}},
 	}
 	ctx = context.WithValue(ctx, protocolAdmissionKey{}, &protocolAdmissionPhase{identity: admissionIdentity{in.ClientID, in.hash()}, photo: len(imgs) > 0})

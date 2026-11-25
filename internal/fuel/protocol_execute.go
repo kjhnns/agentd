@@ -65,6 +65,7 @@ type ProtocolFailure struct {
 // ProtocolResult distinguishes a durable failure from an unresolved commit.
 // ReceiptJSON is the exact stored representation, including on replay.
 type ProtocolResult struct {
+	Profile     string
 	TurnID      string
 	State       sqlstore.TurnState
 	Replay      bool
@@ -83,6 +84,7 @@ type ProtocolResult struct {
 // Operation references in reply use local op_id; changes resolves stored IDs.
 // This receipt confirms local commit only. It makes no remote export claim.
 type ProtocolReceipt struct {
+	Goals        *ProtocolGoalsReceipt        `json:"goals_chat,omitempty"`
 	ChoiceLabels map[string]string            `json:"choice_labels,omitempty"`
 	Weeks        map[string]ProtocolDayTotals `json:"weeks,omitempty"`
 	Turn         ProtocolTurn                 `json:"turn"`
@@ -172,6 +174,9 @@ func protocolRequestHash(r ProtocolExecuteRequest) string {
 // The Service and Store must share one authoritative local database and one owner.
 // Every writer must join the lifecycle barrier before enabling account traffic.
 func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteRequest) (ProtocolResult, error) {
+	if req.Context.Turn.Mode == "goals" {
+		return e.executeGoals(ctx, req)
+	}
 	profile := "compact/2"
 	if protocolOptimized(e.Transport) {
 		profile = "compact/3"
@@ -514,7 +519,7 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 }
 
 func protocolStoredResult(t sqlstore.Turn, replay bool) (ProtocolResult, error) {
-	r := ProtocolResult{TurnID: t.ID, State: t.State, Replay: replay}
+	r := ProtocolResult{TurnID: t.ID, State: t.State, Replay: replay, Profile: t.Profile}
 	switch t.State {
 	case sqlstore.TurnCommitted:
 		if t.Receipt == nil {
@@ -1524,7 +1529,7 @@ func RunProtocolTurn(ctx context.Context, s *Service, req ProtocolTurnRequest) (
 	if _, err := protocolLoadLocation(req.Request.Context.Turn.TZ); err != nil {
 		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
 	}
-	if !protocolOneOf(req.Request.Context.Turn.Mode, "auto", "log", "question", "later") || !protocolOneOf(req.Request.Context.Turn.Via, "app", "web", "telegram") {
+	if !protocolOneOf(req.Request.Context.Turn.Mode, "auto", "log", "question", "later", "goals") || !protocolOneOf(req.Request.Context.Turn.Via, "app", "web", "telegram") {
 		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
 	}
 	for _, photo := range req.Request.Context.CurrentPhotos {
