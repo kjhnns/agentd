@@ -53,3 +53,14 @@ func TestRound26TemplateTolerance(t *testing.T) {
 		})
 	}
 }
+
+// Live run 2026-11-25: a pasted "2000 kcal" came as a range with tolerance 0
+// and read "between 2000 and 2000 kcal per day".
+func TestRound26RangeWithoutToleranceIsOneNumber(t *testing.T) {
+	zero := 0.0
+	doc := Doc{Schema: Schema, Targets: []Target{{Metric: "kcal", Kind: "range", Value: Value{Abs: number(2000)}, Period: "day", Tolerance: &zero}}}
+	got := Summary(doc)
+	if len(got) != 1 || got[0] != "Energy: 2000 kcal per day." {
+		t.Fatalf("summary: %q", got)
+	}
+}

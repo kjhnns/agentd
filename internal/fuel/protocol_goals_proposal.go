@@ -107,9 +107,25 @@ func protocolCheckProposalStructure(doc goals.Doc) error {
 		if issue.Code == "bounds" && adjustable[issue.Path] {
 			continue
 		}
-		return fmt.Errorf("invalid document: %s: %s", issue.Path, issue.Message)
+		return fmt.Errorf("invalid document: %s: %s; the built-in metric ids are %s", issue.Path, issue.Message, protocolFixedMetricIDs())
+	}
+	// A custom copy of a built-in metric would never be measured from the log.
+	for _, custom := range doc.Metrics {
+		for _, fixed := range goals.FixedMetrics() {
+			if strings.EqualFold(strings.TrimSpace(custom.Label), fixed.Label) {
+				return fmt.Errorf("invalid document: custom metric %q duplicates the built-in metric %q; use that id", custom.ID, fixed.ID)
+			}
+		}
 	}
 	return nil
+}
+
+func protocolFixedMetricIDs() string {
+	ids := []string{}
+	for _, m := range goals.FixedMetrics() {
+		ids = append(ids, m.ID)
+	}
+	return strings.Join(ids, ", ")
 }
 
 func (e *ProtocolExecutor) prepareGoalProposal(ctx context.Context, doc goals.Doc, raw json.RawMessage, revision *string, facts goals.Facts, message string, pasted bool, at time.Time) (*ProtocolGoalsProposal, string, string, error) {

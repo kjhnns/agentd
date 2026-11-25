@@ -85,7 +85,7 @@ func TestRound26CompletingTargetsLiveReplay(t *testing.T) {
 				{Metric: "protein_g", Kind: "floor", Value: goals.Value{Abs: gp(110.0)}},
 				{Metric: "fiber_g", Kind: "floor", Value: goals.Value{Abs: gp(25.0)}},
 				{Metric: "sugar_g", Kind: "cap", Value: goals.Value{Abs: gp(30.0)}},
-			}}, []string{"Energy: between 2000 and 2000 kcal per day.", "Protein: at least 110 g per day.", "Fibre: at least 25 g per day.", "Sugar: at most 30 g per day."}},
+			}}, []string{"Energy: 2000 kcal per day.", "Protein: at least 110 g per day.", "Fibre: at least 25 g per day.", "Sugar: at most 30 g per day."}},
 	} {
 		for _, earlier := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.name, "/earlier=", earlier), func(t *testing.T) {

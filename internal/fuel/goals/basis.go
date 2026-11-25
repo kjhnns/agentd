@@ -259,6 +259,10 @@ func Summary(d Doc) []string {
 				}
 				bounds := strings.TrimSpace(summaryNumber(low) + " and " + summaryNumber(high) + " " + unit)
 				line = fmt.Sprintf("%s: between %s per %s", m.Label, bounds, period(t))
+				// A range with no tolerance is one number.
+				if summaryNumber(low) == summaryNumber(high) {
+					line = fmt.Sprintf("%s: %s per %s", m.Label, strings.TrimSpace(summaryNumber(low)+" "+unit), period(t))
+				}
 			}
 		}
 		if t.When != nil {
