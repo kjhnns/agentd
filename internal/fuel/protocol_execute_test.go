@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
@@ -43,14 +45,14 @@ func (r *executorOrderedRandom) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func executorHarness(t *testing.T) (*harness, *ProtocolExecutor) {
+func executorHarness(t *testing.T, opts ...func(*Options)) (*harness, *ProtocolExecutor) {
 	t.Helper()
 	// Monotonic random bytes make equal-clock ID tie breaks follow creation order.
 	// These fixtures run serially and restore the process reader at cleanup.
 	oldRandom := cryptorand.Reader
 	cryptorand.Reader = &executorOrderedRandom{}
 	t.Cleanup(func() { cryptorand.Reader = oldRandom })
-	h := newLocalHarness(t)
+	h := newLocalHarness(t, opts...)
 	db, err := sqlstore.Open(h.svc.o.StorePath, sqlstore.WithConsumerSchema())
 	if err != nil {
 		t.Fatal(err)
@@ -1092,6 +1094,368 @@ func TestProtocolEquivalenceKeepsEvidence(t *testing.T) {
 			executorNormalize(b, ids)
 			if reflect.DeepEqual(a, b) {
 				t.Fatalf("lost %s", field)
+			}
+		})
+	}
+}
+
+func TestRunProtocolTurnEndToEnd(t *testing.T) {
+	for _, scenario := range []string{"photo", "correction", "plan_then_ate", "invalid"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			c7PutGoals(t, h, `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"range","value":{"abs":2200}}]}`, nil, 200)
+			calls := 0
+			request := ProtocolTurnRequest{Request: executorRequest(h, "facade-"+scenario, "meal")}
+			food := executorFood("Lunch")
+			if scenario == "photo" {
+				photo := testJPEG(100, 100)
+				id, err := h.svc.photos.save(photo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Request.Context.CurrentPhotos = []ProtocolCurrentPhoto{{ID: id, Bytes: photo}}
+			}
+			if scenario == "plan_then_ate" {
+				request.Request.Context.Turn.Mode = "question"
+			}
+			request.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				switch scenario {
+				case "plan_then_ate":
+					return []turnproto.Operation{{OpID: "plan", Kind: turnproto.PlanKind, Payload: turnproto.Plan{Label: "Lunch", Date: c.Turn.Date, Purpose: "meal", Items: []turnproto.Food{food}}}}
+				case "photo":
+					add := executorAdd(c, food, "add")
+					payload := add.Payload.(turnproto.Add)
+					payload.Dish = &turnproto.DishRef{SaveOpID: "save", DishIndex: 0, UnitCount: 1}
+					add.Payload = payload
+					return []turnproto.Operation{{OpID: "save", Kind: turnproto.SaveDishesKind, Payload: turnproto.SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{{Name: food.Item, Kind: "food", PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients, Custom: map[string]*float64{}}}}}, add}
+				default:
+					return []turnproto.Operation{executorAdd(c, food, "add")}
+				}
+			}, &calls)
+			if scenario == "invalid" {
+				request.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+					calls++
+					return json.RawMessage(`{"invalid":true}`), TransportUsage{}, nil
+				})
+			}
+			out, err := RunProtocolTurn(context.Background(), h.svc, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.HTTPStatus != 200 || out.Log.EntryID == "" || out.Log.Items == nil || out.Log.PhotoIDs == nil || out.Log.Blocks == nil || out.Entry.Snapshot.Date == "" {
+				t.Fatalf("response %+v", out)
+			}
+			if scenario == "invalid" {
+				if out.State != sqlstore.TurnFailed || out.Log.Status != StatusFailed || !strings.Contains(out.Log.Blocks[0].Text, "Nothing was logged") || len(h.svc.journal.Ops()) != 0 {
+					t.Fatalf("invalid output %+v", out)
+				}
+			} else if out.State != sqlstore.TurnCommitted {
+				t.Fatalf("not committed %+v", out)
+			}
+			if scenario == "photo" {
+				if len(out.Log.PhotoIDs) != 1 || len(out.Log.Items) != 1 || len(h.svc.journal.spreads) != 1 {
+					t.Fatalf("photo %+v", out.Log)
+				}
+			}
+			if scenario == "plan_then_ate" {
+				if len(h.svc.journal.Ops()) != 0 || !strings.Contains(fmt.Sprint(out.Log.Blocks), "Nothing logged") || !strings.Contains(fmt.Sprint(out.Log.Blocks), "100 kcal") {
+					t.Fatalf("plan %+v", out.Log)
+				}
+			}
+			// Config changes on retry cannot change the stored backend or dispatch again.
+			h.clk.Add(time.Minute)
+			request.Request.Context.Turn.Provider = "other"
+			request.Request.Context.Turn.Model = "other"
+			request.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+				t.Fatal("replay dispatched")
+				return nil, TransportUsage{}, nil
+			})
+			replay, err := RunProtocolTurn(context.Background(), h.svc, request)
+			if err != nil || !replay.Replay || calls != 1 || !bytes.Equal(out.LogJSON, replay.LogJSON) {
+				t.Fatalf("replay %+v %v", replay, err)
+			}
+			poll, err := PollProtocolTurn(context.Background(), h.svc, out.TurnID)
+			if err != nil || poll.Entry.Status != out.Log.Status || poll.Entry.EntryID != out.TurnID {
+				t.Fatalf("poll %+v %v", poll, err)
+			}
+			if scenario != "correction" && scenario != "plan_then_ate" {
+				h.restart()
+				h.svc.Stop()
+				restarted, err := RunProtocolTurn(context.Background(), h.svc, request)
+				if err != nil || !bytes.Equal(restarted.LogJSON, out.LogJSON) || calls != 1 {
+					t.Fatal("restart changed replay", err)
+				}
+				if !h.svc.feed.HasKey("r:" + out.TurnID) {
+					t.Fatal("missing final feed")
+				}
+				return
+			}
+			h.clk.Add(time.Minute)
+			follow := ProtocolTurnRequest{Request: executorRequest(h, "facade-follow", "change lunch to 50 g")}
+			if scenario == "correction" {
+				follow.Request.Context.SelectedItemIDs = []string{out.Log.Items[0].ItemID}
+			} else {
+				follow.Request.Context.Message.Text = "ate it"
+				follow.Request.Context.PlanReference = true
+			}
+			follow.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				if scenario == "correction" {
+					return []turnproto.Operation{executorFix(c, executorTarget(t, c, food.Item), "portion_g", 50, nil)}
+				}
+				if len(c.Plans.Items) != 1 {
+					t.Fatalf("plans %+v", c.Plans)
+				}
+				p := c.Plans.Items[0]
+				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+			}, &calls)
+			followed, err := RunProtocolTurn(context.Background(), h.svc, follow)
+			if err != nil || followed.State != sqlstore.TurnCommitted {
+				t.Fatalf("follow %+v %v", followed, err)
+			}
+			if scenario == "correction" {
+				if len(h.svc.journal.Ops()) != 2 || !strings.Contains(followed.Log.Blocks[0].Text, "50 g") {
+					t.Fatalf("correction %+v", followed.Log)
+				}
+				poll, err := PollProtocolTurn(context.Background(), h.svc, out.TurnID)
+				if err != nil || len(poll.Entry.Items) != 1 || !poll.Entry.Items[0].Effective.Kcal.OK || poll.Entry.Items[0].Effective.Kcal.V != 500 {
+					t.Fatalf("current poll items %+v %v", poll.Entry.Items, err)
+				}
+				retry, err := RunProtocolTurn(context.Background(), h.svc, request)
+				if err != nil || !bytes.Equal(retry.LogJSON, out.LogJSON) {
+					t.Fatal("later correction changed POST replay")
+				}
+			} else if len(followed.Log.Items) != 1 || followed.Log.Items[0].Item != food.Item || len(h.svc.journal.Ops()) != 1 {
+				t.Fatalf("ate %+v", followed.Log)
+			}
+			replay, err = RunProtocolTurn(context.Background(), h.svc, follow)
+			if err != nil || !bytes.Equal(replay.LogJSON, followed.LogJSON) || calls != 2 {
+				t.Fatalf("follow replay %+v %v", replay, err)
+			}
+		})
+	}
+}
+
+func TestRunProtocolTurnPendingAndErrors(t *testing.T) {
+	for _, scenario := range []string{"disabled", "missing_transport", "conflict", "unknown", "pending", "transport_failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			calls := 0
+			req := ProtocolTurnRequest{Request: executorRequest(h, "facade-errors", "meal")}
+			req.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{executorAdd(c, executorFood("Food"), "add")}
+			}, &calls)
+			switch scenario {
+			case "disabled":
+				h.svc.o.Consumer = false
+				_, err := RunProtocolTurn(context.Background(), h.svc, req)
+				if !errors.Is(err, ErrProtocolTurnDisabled) {
+					t.Fatal(err)
+				}
+			case "missing_transport":
+				req.Transport = nil
+				_, err := RunProtocolTurn(context.Background(), h.svc, req)
+				if !errors.Is(err, ErrProtocolTurnRequest) {
+					t.Fatal(err)
+				}
+			case "unknown":
+				_, err := PollProtocolTurn(context.Background(), h.svc, "unknown")
+				if !errors.Is(err, sql.ErrNoRows) {
+					t.Fatal(err)
+				}
+			case "conflict":
+				if _, err := RunProtocolTurn(context.Background(), h.svc, req); err != nil {
+					t.Fatal(err)
+				}
+				req.Request.Context.Message.Text = "other"
+				if _, err := RunProtocolTurn(context.Background(), h.svc, req); !errors.Is(err, sqlstore.ErrConflict) {
+					t.Fatal(err)
+				}
+			case "pending":
+				base := req.Transport
+				req.Transport = protocolTransportFunc(func(ctx context.Context, in TransportRequest) (json.RawMessage, TransportUsage, error) {
+					var c ProtocolContext
+					if err := json.Unmarshal(in.Context, &c); err != nil {
+						t.Fatal(err)
+					}
+					poll, err := PollProtocolTurn(ctx, h.svc, c.Turn.TurnID)
+					if err != nil || poll.HTTPStatus != 202 || poll.Entry.Status != StatusPending {
+						t.Fatalf("pending %+v %v", poll, err)
+					}
+					retry, err := RunProtocolTurn(ctx, h.svc, req)
+					if err != nil || retry.HTTPStatus != 202 || !retry.Replay {
+						t.Fatalf("pending retry %+v %v", retry, err)
+					}
+					return base.Call(ctx, in)
+				})
+				out, err := RunProtocolTurn(context.Background(), h.svc, req)
+				if err != nil || out.State != sqlstore.TurnCommitted || calls != 1 {
+					t.Fatalf("owner %+v %v", out, err)
+				}
+			case "transport_failure":
+				req.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+					calls++
+					return nil, TransportUsage{}, errors.New("provider failed")
+				})
+				for i := 0; i < 2; i++ {
+					out, err := RunProtocolTurn(context.Background(), h.svc, req)
+					if err != nil || out.State != sqlstore.TurnFailed || calls != 1 {
+						t.Fatalf("failure %+v %v", out, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolExecutorNewestGroupEntryBoundary(t *testing.T) {
+	for _, sameEntry := range []bool{false, true} {
+		t.Run(fmt.Sprint(sameEntry), func(t *testing.T) {
+			h, e := executorHarness(t)
+			seed := executorLegacyLog(t, h, executorFood("Rice"), executorFood("Beans"))
+			req := executorRequest(h, "group-boundary", "move that to yesterday")
+			req.Context.Turn.TurnID, req.Context.Turn.ContextID = "en_group", "cx_group"
+			built, err := BuildProtocolContext(context.Background(), e.Readers, req.Context)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := []string{seed.Items[0].ItemID, seed.Items[1].ItemID}
+			if !sameEntry {
+				for di := range built.Context.Days.Items {
+					for ii := range built.Context.Days.Items[di].Items {
+						it := &built.Context.Days.Items[di].Items[ii]
+						if it.ItemID == ids[1] {
+							it.EntryID = "another-entry"
+						}
+					}
+				}
+			}
+			// Even a reader that reports a complete tie cannot authorize two entries.
+			built.Context.Selectors.Items = []ProtocolSelector{{SelectorID: "group", Rule: "newest_entry", CandidateItemIDs: ids, Complete: true}}
+			v, err := e.validationContext(context.Background(), built)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sel := v.Selectors["group"]
+			if sameEntry && len(sel.Resolved) != 2 || !sameEntry && (sel.Complete || len(sel.Resolved) != 0) {
+				t.Fatalf("selector %+v", sel)
+			}
+		})
+	}
+}
+
+func TestProtocolExecutorPendingTelegramReader(t *testing.T) {
+	for _, caption := range []string{"", "rice with vegetables"} {
+		t.Run(caption, func(t *testing.T) {
+			h, e := executorHarness(t)
+			entry := Entry{ID: "en_telegram_pending", ClientID: "tg-chat-message", Date: h.svc.today(), CreatedAt: h.clk.Now(), EatenAt: h.clk.Now(), UserText: caption, Via: ViaTelegram, Chat: chatAgent, Agent: agentPending, Intent: "log"}
+			if err := h.svc.journal.Append(journalRec{T: "txn", Entry: &entry}); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				if len(c.Duplicates.Telegram.Items) != 1 || c.Duplicates.Telegram.Items[0].Outcome != StatusPending {
+					t.Fatalf("reader %+v", c.Duplicates.Telegram)
+				}
+				return []turnproto.Operation{executorAdd(c, executorFood("Rice"), "add")}
+			}, &calls)
+			out, err := e.Execute(context.Background(), executorRequest(h, "telegram-duplicate", "rice"))
+			if err != nil || out.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 0 {
+				t.Fatalf("pending duplicate %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestRunProtocolTurnRejectsIngress(t *testing.T) {
+	for _, field := range []string{"client_id", "provider", "model", "revision", "profile", "metadata", "tz", "mode", "via", "photo_id"} {
+		t.Run(field, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			req := ProtocolTurnRequest{Request: executorRequest(h, "bad-ingress", "meal"), Transport: protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+				t.Fatal("invalid ingress dispatched")
+				return nil, TransportUsage{}, nil
+			})}
+			switch field {
+			case "client_id":
+				req.Request.ClientID = ""
+			case "provider":
+				req.Request.Context.Turn.Provider = ""
+			case "model":
+				req.Request.Context.Turn.Model = ""
+			case "revision":
+				req.Request.Context.Turn.StateRevision = ""
+			case "profile":
+				req.Request.Context.Turn.Profile = "unknown"
+			case "metadata":
+				req.Request.Metadata = json.RawMessage(`{`)
+			case "tz":
+				req.Request.Context.Turn.TZ = "bad/zone"
+			case "mode":
+				req.Request.Context.Turn.Mode = "bad"
+			case "via":
+				req.Request.Context.Turn.Via = "bad"
+			case "photo_id":
+				req.Request.Context.CurrentPhotos = []ProtocolCurrentPhoto{{Bytes: testJPEG(100, 100)}}
+			}
+			if _, err := RunProtocolTurn(context.Background(), h.svc, req); !errors.Is(err, ErrProtocolTurnRequest) {
+				t.Fatal(err)
+			}
+			if len(h.svc.feed.items) != 0 {
+				t.Fatal("invalid ingress admitted")
+			}
+		})
+	}
+}
+
+func TestRunProtocolTurnRechecksGuard(t *testing.T) {
+	for _, phase := range []string{"admission", "commit", "projection", "replay", "poll"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			blocked := phase == "admission"
+			calls := 0
+			h.svc.o.Commit = func(ctx context.Context, fn func(context.Context) error) error {
+				if blocked {
+					return accounts.ErrUnauthorized
+				}
+				return fn(ctx)
+			}
+			req := ProtocolTurnRequest{Request: executorRequest(h, "guard", "meal")}
+			base := executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{executorAdd(c, executorFood("Rice"), "add")}
+			}, &calls)
+			req.Transport = protocolTransportFunc(func(ctx context.Context, in TransportRequest) (json.RawMessage, TransportUsage, error) {
+				if phase == "commit" {
+					blocked = true
+				}
+				if phase == "projection" {
+					h.svc.o.Commit = func(ctx context.Context, fn func(context.Context) error) error {
+						if len(h.svc.journal.Ops()) > 0 {
+							return accounts.ErrUnauthorized
+						}
+						return fn(ctx)
+					}
+				}
+				return base.Call(ctx, in)
+			})
+			out, err := RunProtocolTurn(context.Background(), h.svc, req)
+			if phase == "replay" || phase == "poll" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocked = true
+				if phase == "replay" {
+					_, err = RunProtocolTurn(context.Background(), h.svc, req)
+				} else {
+					_, err = PollProtocolTurn(context.Background(), h.svc, out.TurnID)
+				}
+			}
+			if !errors.Is(err, accounts.ErrUnauthorized) {
+				t.Fatalf("guard error %v", err)
+			}
+			if phase == "admission" && calls != 0 || phase == "commit" && len(h.svc.journal.Ops()) != 0 {
+				t.Fatal("unauthorized write or dispatch")
+			}
+			if phase == "projection" && len(h.svc.journal.Ops()) != 1 {
+				t.Fatal("committed write lost")
 			}
 		})
 	}

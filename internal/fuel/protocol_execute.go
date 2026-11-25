@@ -46,9 +46,11 @@ type ProtocolExecuteRequest struct {
 	// EffectiveAtExplicit distinguishes a client timestamp from the ingress default.
 	// A retry without a client timestamp keeps the original accepted instant.
 	EffectiveAtExplicit bool
-	ClientID            string
-	Context             ProtocolContextRequest
-	// Metadata carries caller-owned authorization audit data without credentials.
+	// ClientID is the caller's stable idempotency key within this account.
+	ClientID string
+	// Context is validated ingress data and trusted server turn metadata.
+	Context ProtocolContextRequest
+	// Metadata carries optional JSON authorization audit data without credentials.
 	Metadata json.RawMessage
 }
 
@@ -457,6 +459,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 			v.Metrics[m.ID] = turnproto.Metric{Unit: m.Unit, Describe: m.Describe, Active: true}
 		}
 	}
+	entryIDs := map[string]string{}
 	for _, day := range c.Days.Items {
 		v.Dates[day.Date] = turnproto.DateContext{TargetsAvailable: c.Goals.Document != nil || c.Goals.LegacyTargets != nil}
 		for _, it := range day.Items {
@@ -484,6 +487,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 				pi.Share = shareOf(g, g.c.effective(), bm)
 			}
 			v.Items[it.ItemID] = pi
+			entryIDs[it.ItemID] = it.EntryID
 		}
 	}
 	for _, sel := range c.Selectors.Items {
@@ -493,6 +497,17 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		}
 		// Group selectors are explicitly built by code for the newest entry.
 		group := strings.Contains(sel.Rule, "newest_entry")
+		if group {
+			entryID := ""
+			for _, id := range sel.CandidateItemIDs {
+				if entryIDs[id] == "" || entryID != "" && entryID != entryIDs[id] {
+					sel.Complete = false
+					resolved = nil
+					break
+				}
+				entryID = entryIDs[id]
+			}
+		}
 		if group && sel.Complete {
 			resolved = append([]string(nil), sel.CandidateItemIDs...)
 		}
@@ -558,7 +573,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		addDuplicate(d)
 	}
 	for _, t := range c.Duplicates.Telegram.Items {
-		if len(t.Items) == 0 && (t.Outcome == "pending" || strings.TrimSpace(t.Text) == "") {
+		if len(t.Items) == 0 && (t.Outcome == "pending" || t.Outcome == StatusPending || strings.TrimSpace(t.Text) == "") {
 			v.DuplicateSets = append(v.DuplicateSets, turnproto.DuplicateSet{Complete: true, Unresolved: true})
 		}
 		for _, d := range t.Items {
@@ -1177,4 +1192,96 @@ func (e *ProtocolExecutor) protocolRows(ctx context.Context, date string) ([]Val
 		}
 	}
 	return food, nil
+}
+
+// ErrProtocolTurnDisabled means the caller must return 503 protocol_unavailable.
+var ErrProtocolTurnDisabled = errors.New("protocol: consumer local service required")
+
+// ErrProtocolTurnRequest means the caller must return 400 invalid_request.
+var ErrProtocolTurnRequest = errors.New("protocol: invalid turn request")
+
+// ProtocolTurnRequest is the adapter between validated ingress and the executor.
+// The caller authenticates, validates uploads and selects a backend before calling.
+// A request context must retain its account lease until this function returns.
+// Use a request job context that survives disconnect but honors lifecycle cancellation.
+type ProtocolTurnRequest struct {
+	// Request holds the client ID, explicit-time flag, context and audit metadata.
+	// Context carries validated message, stored photos, dates and explicit selections.
+	// Turn supplies the account TZ, mode, trusted channel, provider and model.
+	// The executor allocates IDs, supplies missing times and pins the minimum profile.
+	// StateRevision is required; use the ingress revision or a stable admission marker.
+	// TrustedInstructions is ignored. Metadata must be JSON without credentials.
+	Request ProtocolExecuteRequest
+	// Transport is the selected real or fake single-call provider. It must not retry.
+	Transport Transport
+	// Effort is the configured reasoning effort passed to Transport.Call.
+	Effort string
+}
+
+// ProtocolTurnResponse contains existing build 57 payloads, not a new wire envelope.
+type ProtocolTurnResponse struct {
+	// HTTPStatus is 202 while accepted, otherwise 200 for a terminal entry payload.
+	HTTPStatus int
+	// TurnID is the durable entry ID used by the polling route.
+	TurnID string
+	// State is accepted, committed or failed in the authoritative turn store.
+	State sqlstore.TurnState
+	// Replay is true when the turn was already admitted, including all polls.
+	Replay bool
+	// Log is the POST response. Failed answers contain a clear no-write message.
+	Log LogResponse
+	// Entry is the GET entry response with the same required arrays and snapshot.
+	// Polling refreshes its cards and snapshot after later corrections.
+	Entry entryResponse
+	// LogJSON is the saved POST response. Write these bytes for exact final replay.
+	LogJSON json.RawMessage
+}
+
+// RunProtocolTurn admits, executes, projects and renders one protocol turn.
+// It never invokes a fallback. Call only behind turn_protocol_enabled.
+// Map ErrProtocolTurnRequest to 400, sqlstore.ErrConflict to 409,
+// accounts.ErrUnauthorized to 401, accounts.ErrQuota to 429, sql.ErrNoRows to 404,
+// and ErrProtocolTurnDisabled or other storage/context errors to 503.
+// Use the existing error envelope, including status and error.retryable.
+// A nonempty TurnID on error may already be committed. Retry that ID, not a backend.
+// Invalid model output is a terminal failed payload, not an error or a second call.
+func RunProtocolTurn(ctx context.Context, s *Service, req ProtocolTurnRequest) (ProtocolTurnResponse, error) {
+	e, err := protocolTurnExecutor(s)
+	if err != nil {
+		return ProtocolTurnResponse{}, err
+	}
+	if req.Transport == nil || req.Request.ClientID == "" || req.Request.Context.Turn.Provider == "" || req.Request.Context.Turn.Model == "" || req.Request.Context.Turn.StateRevision == "" || req.Request.Context.Turn.Profile != "" && req.Request.Context.Turn.Profile != "minimum" || len(req.Request.Metadata) > 0 && !json.Valid(req.Request.Metadata) {
+		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
+	}
+	if _, err := time.LoadLocation(req.Request.Context.Turn.TZ); err != nil {
+		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
+	}
+	if !protocolOneOf(req.Request.Context.Turn.Mode, "auto", "log", "question", "later") || !protocolOneOf(req.Request.Context.Turn.Via, "app", "web", "telegram") {
+		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
+	}
+	for _, photo := range req.Request.Context.CurrentPhotos {
+		if photo.ID == "" {
+			return ProtocolTurnResponse{}, ErrProtocolTurnRequest
+		}
+	}
+	e.Transport, e.Effort = req.Transport, req.Effort
+	result, err := e.Execute(ctx, req.Request)
+	if err != nil {
+		return ProtocolTurnResponse{TurnID: result.TurnID, State: result.State, Replay: result.Replay}, err
+	}
+	return e.protocolTurnResponse(ctx, result)
+}
+
+func protocolTurnExecutor(s *Service) (*ProtocolExecutor, error) {
+	if s == nil || !s.o.Consumer || s.local == nil {
+		return nil, ErrProtocolTurnDisabled
+	}
+	e := &ProtocolExecutor{Service: s, Store: s.local.db}
+	e.Guard = func(ctx context.Context, fn func() error) error {
+		if s.o.AccountID != "" {
+			return s.withAccountWrites(ctx, func(context.Context) error { return fn() })
+		}
+		return s.commitStore(ctx, func(context.Context) error { return fn() })
+	}
+	return e, nil
 }

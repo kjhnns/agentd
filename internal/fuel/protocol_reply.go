@@ -392,10 +392,12 @@ func (r *protocolReplyRenderer) text(p turnproto.TextPart) (string, string) {
 				return "", ""
 			}
 		}
-		line := t.literal
+		// Replace only the trusted literal. Inserted labels stay data.
+		pairs := make([]string, 0, 2*len(names))
 		for i, name := range names {
-			line = strings.ReplaceAll(line, fmt.Sprintf("{%d}", i), name)
+			pairs = append(pairs, fmt.Sprintf("{%d}", i), name)
 		}
+		line := strings.NewReplacer(pairs...).Replace(t.literal)
 		return line + " " + strings.Join(values, " "), key
 	default:
 		if p.Kind == "question" && len(p.Refs) == 0 {

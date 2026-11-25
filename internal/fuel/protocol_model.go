@@ -31,3 +31,23 @@ Use ask for clarification, a food question, missing sources, identity, scope or 
 No clinical advice or interpretation of symptoms, injury, blood pressure, medicines or lab results. Mark clinical_topic when present. Code supplies the clinical routing line. Additional model-detected clinical content suppresses optional prose; only unambiguous food operations may remain. The broker may already have blocked such a request before dispatch.
 
 Reply parts are optional and must use the schema's allowed templates and checked references. Never write success claims, totals, targets or remaining amounts in free text. Code owns logged, changed, removed, moved, saved and planned confirmations. Keep phone prose short, plain and directly responsive. No headings, tables, emoji or long dash. Do not open with unsolicited day status, repeat earlier advice, or recommend the rest of the day unless asked. Name material estimation assumptions. An ordinary log often needs no optional remark. Invalid operations cause the whole turn to fail; invalid optional parts are dropped. Return no text outside the JSON object.`
+
+// Wiring handoff for the default-off protocol:
+//
+// config.go: parse turn_protocol_enabled as false by default. Require a consumer
+// local store and audited lifecycle writers when enabled. Retain provider checks.
+// main.go: construct OpenAITransport from ModelKey, Model and ModelBaseURL, or call
+// NewCodexTransport with the validated daemon config. Pass the configured effort.
+// Keep model-slot limits and C5 transcription credentials on their existing paths.
+// http.go: select the backend before admission and consult durable turn identity
+// before legacy replay or dispatch. Retain that selection on retry after config
+// changes. Pass validated media, account zone, explicit selections and audit data
+// to RunProtocolTurn. Keep the account lease alive through publication and reply.
+// Charge quota only for a newly admitted turn, coordinated with its reservation.
+// Write HTTPStatus and LogJSON for POST; use Entry for PollProtocolTurn on GET.
+// Preserve existing errors using the mappings on RunProtocolTurn. Keep accepted
+// work in the existing request-job lifetime when the client disconnects.
+// Startup: rebuild protocol memory, Recover interrupted turns after the old owner
+// stops, then PollProtocolTurn committed receipts to finish missing projections.
+// Never select another backend after starting the call, including on errors,
+// cancellation, invalid answers, uncertain commits, retries or failed projections.
