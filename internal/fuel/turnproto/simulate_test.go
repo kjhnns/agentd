@@ -15,10 +15,10 @@ func TestFixFormsExactArithmetic(t *testing.T) {
 		{"absolute grams", "portion_g", 120, 120, 240, 12, 6, 4.8, false},
 		{"absolute volume", "volume_ml", 120, 120, 240, 12, 6, 4.8, true},
 		{"revision share", "share", .5, 50, 100, 5, 2.5, 2, false},
-		{"add grams", "portion_g_delta", 25, 175, 350, 17.5, 8.8, 7, false},
-		{"subtract grams", "portion_g_delta", -25, 125, 250, 12.5, 6.3, 5, false},
-		{"add volume", "volume_ml_delta", 25, 175, 350, 17.5, 8.8, 7, true},
-		{"subtract volume", "volume_ml_delta", -25, 125, 250, 12.5, 6.3, 5, true},
+		{"add grams", "portion_g_delta", 25, 175, 350, 17.5, 8.75, 7, false},
+		{"subtract grams", "portion_g_delta", -25, 125, 250, 12.5, 6.25, 5, false},
+		{"add volume", "volume_ml_delta", 25, 175, 350, 17.5, 8.75, 7, true},
+		{"subtract volume", "volume_ml_delta", -25, 125, 250, 12.5, 6.25, 5, true},
 		{"count from base", "count_delta", 1, 250, 500, 25, 12.5, 10, false},
 		{"subtract base count", "count_delta", -.5, 100, 200, 10, 5, 4, false},
 	} {
@@ -127,7 +127,7 @@ func TestRelogExactSources(t *testing.T) {
 				}
 				r := mustSimulate(t, mustValidate(t, c, o))
 				got := r.NewItems[0].Item
-				want := []float64{150 * scale, 300 * scale, round(12.3 * scale), round(3.3 * scale), 6 * scale}
+				want := []float64{150 * scale, 300 * scale, 12.3 * scale, round(3.3 * scale), 6 * scale}
 				actual := []float64{*got.Food.PortionG, got.Food.Kcal, *got.Food.Custom["x_old"], *got.Food.Levers.NutsG, got.Dish.Count}
 				if !reflect.DeepEqual(actual, want) {
 					t.Fatalf("got %v want %v", actual, want)
