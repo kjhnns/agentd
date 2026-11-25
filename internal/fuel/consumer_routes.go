@@ -1,7 +1,191 @@
 package fuel
 
-import "net/http"
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"reflect"
+	"strconv"
+	"sync"
 
-// registerConsumerRoutes adds the routes of contract C7 (goals, buttons,
-// workouts, weights). It runs only when Options.Consumer is set.
-func (s *Service) registerConsumerRoutes(mux *http.ServeMux) {}
+	"github.com/kjhnns/agentd/internal/fuel/goals"
+	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
+)
+
+// consumerWrite is the shared boundary for consumer commits.
+func (s *Service) consumerWrite(ctx context.Context, fn func() error) error {
+	return fn()
+}
+
+type consumerIssues []goals.Issue
+
+func (e consumerIssues) Error() string { return "invalid consumer input" }
+func consumerInvalid(path, message string) error {
+	return consumerIssues{{Path: path, Code: "invalid", Message: message}}
+}
+
+type consumerHandler func(*http.Request, *sqlstore.Store, []byte) (any, error)
+
+// registerConsumerRoutes adds C7 routes only for an enabled Service.
+func (s *Service) registerConsumerRoutes(mux *http.ServeMux) {
+	if !s.o.Consumer {
+		return
+	}
+	mux.HandleFunc("GET /fuel/goals", s.consumerRoute(s.consumerGetGoals))
+	mux.HandleFunc("PUT /fuel/goals", s.consumerRoute(s.consumerPutGoals))
+	mux.HandleFunc("DELETE /fuel/goals", s.consumerRoute(s.consumerDeleteGoals))
+	mux.HandleFunc("GET /fuel/buttons", s.consumerRoute(s.consumerGetButtons))
+	mux.HandleFunc("PUT /fuel/buttons/{key}", s.consumerRoute(s.consumerPutButton))
+	mux.HandleFunc("POST /fuel/workout-buttons", s.consumerRoute(s.consumerPostWorkoutButton))
+	mux.HandleFunc("DELETE /fuel/workout-buttons/{id}", s.consumerRoute(s.consumerDeleteWorkoutButton))
+	mux.HandleFunc("POST /fuel/workouts", s.consumerRoute(s.consumerPostWorkout))
+	mux.HandleFunc("GET /fuel/workouts", s.consumerRoute(s.consumerGetWorkouts))
+	mux.HandleFunc("DELETE /fuel/workouts/{id}", s.consumerRoute(s.consumerDeleteWorkout))
+	mux.HandleFunc("POST /fuel/weights", s.consumerRoute(s.consumerPostWeight))
+	mux.HandleFunc("GET /fuel/weights", s.consumerRoute(s.consumerGetWeights))
+	mux.HandleFunc("DELETE /fuel/weights/{id}", s.consumerRoute(s.consumerDeleteWeight))
+}
+
+func (s *Service) consumerRoute(handler consumerHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writing := r.Method != http.MethodGet && r.Method != http.MethodHead
+		if p, ok := PrincipalFromContext(r.Context()); writing && ok && p.Scope == "read" {
+			writeErr(w, errf(403, "forbidden", false, "insufficient scope"))
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, goals.MaxDocumentBytes))
+		if err != nil {
+			if maxBytesErr(err) {
+				writeErr(w, errf(413, "too_large", false, "request body exceeds 64 KiB"))
+			} else {
+				writeErr(w, errf(400, "bad_input", false, "could not read request body"))
+			}
+			return
+		}
+		if r.Method == http.MethodDelete && r.URL.Path != "/fuel/goals" && len(bytes.TrimSpace(raw)) > 0 {
+			if _, err := consumerObject(raw); err != nil {
+				consumerError(w, err)
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), s.o.Budget)
+		defer cancel()
+		r = r.WithContext(ctx)
+		// Share the lock across repeated Handler calls on the same Service.
+		lock, _ := s.itemLocks.LoadOrStore("consumer:routes", &sync.Mutex{})
+		mu := lock.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
+		var result any
+		run := func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// The Service's existing handle does not enable consumer accessors.
+			db, err := sqlstore.Open(s.o.StorePath, sqlstore.WithConsumerSchema())
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			result, err = handler(r, db, raw)
+			return err
+		}
+		// Opening a handle can migrate, so reads also cross the write boundary.
+		err = s.consumerWrite(ctx, run)
+		if err != nil {
+			consumerError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}
+}
+
+func consumerError(w http.ResponseWriter, err error) {
+	var issues consumerIssues
+	var api *apiError
+	switch {
+	case errors.As(err, &issues):
+		writeJSON(w, 422, map[string]any{"error": map[string]any{"code": "invalid", "message": err.Error(), "retryable": false, "issues": issues}})
+	case errors.As(err, &api):
+		writeErr(w, api)
+	case errors.Is(err, sqlstore.ErrConflict):
+		writeErr(w, errf(409, "conflict", false, "identity conflicts with a stored entry"))
+	default:
+		writeErr(w, errf(503, "store_unavailable", true, "consumer storage is unavailable"))
+	}
+}
+
+// consumerObject rejects duplicate and unknown keys before decoding values.
+func consumerObject(raw []byte, allowed ...string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	token, err := dec.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, consumerInvalid("$", "expected a JSON object")
+	}
+	out := map[string]json.RawMessage{}
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return nil, consumerInvalid("$", "invalid JSON")
+		}
+		key, ok := token.(string)
+		if !ok {
+			return nil, consumerInvalid("$", "invalid key")
+		}
+		known := false
+		for _, name := range allowed {
+			known = known || key == name
+		}
+		if !known {
+			return nil, consumerInvalid(key, "unknown field")
+		}
+		if _, ok := out[key]; ok {
+			return nil, consumerInvalid(key, "duplicate field")
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, consumerInvalid(key, "invalid JSON value")
+		}
+		out[key] = v
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, consumerInvalid("$", "invalid JSON")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, consumerInvalid("$", "trailing JSON")
+	}
+	return out, nil
+}
+
+func consumerDecode(raw []byte, out any) error {
+	typ := reflect.TypeOf(out).Elem()
+	fields := make([]string, typ.NumField())
+	for i := range fields {
+		fields[i] = typ.Field(i).Tag.Get("json")
+	}
+	if _, err := consumerObject(raw, fields...); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return consumerInvalid("$", "invalid field type")
+	}
+	return nil
+}
+
+func consumerLimit(r *http.Request, key string, fallback, max int) (int, error) {
+	v, ok := r.URL.Query()[key]
+	if !ok {
+		return fallback, nil
+	}
+	if len(v) != 1 {
+		return 0, consumerInvalid(key, "expected one integer")
+	}
+	n, err := strconv.Atoi(v[0])
+	if err != nil || n < 1 || n > max {
+		return 0, consumerInvalid(key, "integer is outside the allowed range")
+	}
+	return n, nil
+}
