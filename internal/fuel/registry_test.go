@@ -232,6 +232,15 @@ func (f failOutbound) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestC6AccountServiceNoRemoteRequests(t *testing.T) {
 	for _, account := range []string{"", registryA} {
 		t.Run(account, func(t *testing.T) {
+			if account != "" {
+				f := newAccountFixture(t)
+				svc, release := f.service(t, f.b.ID)
+				defer release()
+				if svc.local.remote != nil || svc.local.export || svc.o.StravaDir != "" {
+					t.Fatal("remote integration remained enabled")
+				}
+				return
+			}
 			h := newHarnessMode(t, true, func(o *Options) {
 				o.DisableRemote = true
 				o.AccountID = account

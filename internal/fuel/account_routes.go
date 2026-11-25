@@ -26,6 +26,8 @@ import (
 
 // AccountHandler authenticates before selecting an account Service.
 type AccountHandler struct {
+	web          *webState
+	webLinks     *sql.DB
 	owner        *accounts.Owner
 	lifecycle    *accounts.Lifecycle
 	stop         context.CancelFunc
@@ -64,9 +66,17 @@ func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Regist
 	}
 	reads.SetMaxOpenConns(2)
 	a := &AccountHandler{cfg: cfg, store: store, registry: registry, keys: keys, apple: apple, reads: reads, owner: owner, lifecycle: lifecycle, done: make(chan struct{})}
+	if err := a.openAccountWeb(); err != nil {
+		reads.Close()
+		return nil, err
+	}
 	a.public.trusted = cfg.TrustedProxies
 	registry.state = lifecycle.State
+	registry.lifecycle = lifecycle
 	if err := a.RunPending(context.Background()); err != nil {
+		if a.webLinks != nil {
+			a.webLinks.Close()
+		}
 		reads.Close()
 		return nil, err
 	}
@@ -81,6 +91,11 @@ func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Regist
 	register("GET /fuel/web", a.static)
 	register("GET /fuel/web/", a.static)
 	register("POST /fuel/account/apple", a.signIn)
+	register("POST /fuel/session/link/start", a.webLinkStart)
+	register("POST /fuel/link/confirm", a.webLinkConfirm)
+	register("POST /fuel/session/link", a.webLinkRedeem)
+	register("GET /fuel/session", a.accountSession)
+	register("DELETE /fuel/session", a.accountSession)
 	register("GET /fuel/account", a.account)
 	register("DELETE /fuel/account", a.deleteAccount)
 	register("GET /fuel/tokens", a.tokens)
@@ -116,6 +131,9 @@ func (a *AccountHandler) Close() {
 	<-a.done
 	a.registry.Close()
 	a.appleWorkers.Wait()
+	if a.webLinks != nil {
+		_ = a.webLinks.Close()
+	}
 	_ = a.reads.Close()
 	_ = a.owner.Close()
 }
@@ -144,7 +162,25 @@ func (a *AccountHandler) finishCleanup(ctx context.Context, cleanup *accounts.Cl
 	if err != nil {
 		return err
 	}
-	if err := cleanup.Remove(ctx, func(context.Context) error { return os.RemoveAll(dir) }); err != nil {
+	if err := cleanup.Remove(ctx, func(ctx context.Context) error {
+		if a.webLinks != nil {
+			tx, err := a.webLinks.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if _, err = tx.ExecContext(ctx, "DELETE FROM browser_links WHERE account_id=?", cleanup.AccountID); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, "DELETE FROM browser_sessions WHERE account_id=?", cleanup.AccountID); err != nil {
+				return err
+			}
+			if err = tx.Commit(); err != nil {
+				return err
+			}
+		}
+		return os.RemoveAll(dir)
+	}); err != nil {
 		return err
 	}
 	return cleanup.Done(ctx)
@@ -215,7 +251,12 @@ func (a *AccountHandler) signIn(w http.ResponseWriter, r *http.Request) {
 		accountError(w, err)
 		return
 	}
-	_, token, err := a.store.CreateToken(r.Context(), account.ID, in.DeviceName, accounts.KindApp, accounts.ScopeFull)
+	var token string
+	err = AccountOwnerCommit(r.Context(), a.lifecycle, account.ID, func(ctx context.Context) error {
+		var err error
+		_, token, err = a.store.CreateToken(ctx, account.ID, in.DeviceName, accounts.KindApp, accounts.ScopeFull)
+		return err
+	})
 	if err != nil {
 		accountError(w, err)
 		return
@@ -464,7 +505,7 @@ func (a *AccountHandler) export(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	account, _, token, err := a.store.Resolve(r.Context(), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	account, _, token, err := a.store.Resolve(r.Context(), a.requestToken(r))
 	if err != nil || account.ID != p.AccountID || token != p.TokenID {
 		accountError(w, accounts.ErrUnauthorized)
 		return
@@ -569,6 +610,9 @@ func (a *AccountHandler) static(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := webFiles.ReadFile("web/" + name)
+	if err == nil && name == "app.js" && a.web != nil {
+		raw = accountWebScript(raw)
+	}
 	if err != nil {
 		accountError(w, accounts.ErrNotFound)
 		return
@@ -621,4 +665,9 @@ func EnsureAccountID(dir string) (string, error) {
 	}
 	err = errors.Join(d.Sync(), d.Close())
 	return id, err
+}
+
+// TelegramOptions connects the daemon poller to this owner and registry.
+func (a *AccountHandler) TelegramOptions() TelegramAccountsOptions {
+	return TelegramAccountsOptions{AccountsEnabled: true, Accounts: a.store, Lifecycle: a.lifecycle, Registry: a.registry}
 }

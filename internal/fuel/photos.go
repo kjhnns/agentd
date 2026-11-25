@@ -13,11 +13,12 @@ import (
 // resolves only through the stored metadata, never through a path the
 // client names.
 type photoStore struct {
-	mu   sync.Mutex
-	dir  string
-	idx  string
-	meta map[string]photoMeta
-	now  func() time.Time
+	guard func() error
+	mu    sync.Mutex
+	dir   string
+	idx   string
+	meta  map[string]photoMeta
+	now   func() time.Time
 	// failSave lets tests make a save fail.
 	failSave func() bool
 	failIdx  func() bool
@@ -50,6 +51,11 @@ func openPhotoStore(dir string, now func() time.Time) (*photoStore, error) {
 }
 
 func (p *photoStore) save(jpeg []byte) (string, error) {
+	if p.guard != nil {
+		if err := p.guard(); err != nil {
+			return "", err
+		}
+	}
 	if p.failSave != nil && p.failSave() {
 		return "", errors.New("injected save failure")
 	}
@@ -73,6 +79,11 @@ func (p *photoStore) save(jpeg []byte) (string, error) {
 
 // appendIdx writes one metadata line (a test can make it fail).
 func (p *photoStore) appendIdx(m photoMeta) error {
+	if p.guard != nil {
+		if err := p.guard(); err != nil {
+			return err
+		}
+	}
 	if p.failIdx != nil && p.failIdx() {
 		return errors.New("injected index failure")
 	}
@@ -95,6 +106,11 @@ func (p *photoStore) path(id string) string {
 }
 
 func (p *photoStore) prune(maxAge time.Duration) int {
+	if p.guard != nil {
+		if err := p.guard(); err != nil {
+			return 0
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := 0
@@ -111,6 +127,11 @@ func (p *photoStore) prune(maxAge time.Duration) int {
 
 // remove deletes photos that belong to a request that was not committed.
 func (p *photoStore) remove(ids []string) {
+	if p.guard != nil {
+		if err := p.guard(); err != nil {
+			return
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, id := range ids {

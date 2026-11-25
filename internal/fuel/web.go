@@ -1,18 +1,22 @@
 package fuel
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"io/fs"
 	"log"
+	"math/big"
 	"mime"
 	"net/http"
 	"net/url"
@@ -589,3 +593,374 @@ func (s *Service) webLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ws *webState) String() string { return fmt.Sprintf("web(%d files)", len(ws.files)) }
+
+// Account web links use a separate owner-held database because a pending code has no account yet.
+// It stores only hashes of the displayed code and the browser secret.
+func (a *AccountHandler) openAccountWeb() error {
+	if !a.cfg.WebEnabled {
+		return nil
+	}
+	o := WebOptions{Enabled: true, PublicOrigin: a.cfg.PublicOrigin, InsecureTestCookie: a.cfg.WebInsecureTestCookie}
+	if err := o.validate(a.cfg.TestMode); err != nil {
+		return err
+	}
+	keyPath := filepath.Join(a.cfg.AccountsRoot, "account-web.key")
+	key, err := os.ReadFile(keyPath)
+	if errors.Is(err, os.ErrNotExist) {
+		key = make([]byte, 32)
+		if _, err = rand.Read(key); err == nil {
+			err = writeAccountFile(keyPath, key)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if len(key) != 32 {
+		return errors.New("invalid account web key")
+	}
+	a.web = &webState{o: o, key: key, now: time.Now}
+	path := filepath.Join(a.cfg.AccountsRoot, "browser-links.sqlite")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err = file.Close(); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String())
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA journal_mode=WAL;
+		PRAGMA synchronous=FULL;
+		CREATE TABLE IF NOT EXISTS browser_links(code_hash TEXT PRIMARY KEY, secret_hash TEXT NOT NULL,
+		expires INTEGER NOT NULL, account_id TEXT NOT NULL DEFAULT '', token_id TEXT NOT NULL DEFAULT '',
+		generation INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE IF NOT EXISTS browser_sessions(token_id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+		created INTEGER NOT NULL, seen INTEGER NOT NULL, expires INTEGER NOT NULL)`)
+	if err != nil {
+		db.Close()
+		return err
+	}
+	a.webLinks = db
+	return nil
+}
+
+func (a *AccountHandler) requestToken(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); h != "" {
+		if strings.HasPrefix(h, "Bearer ") {
+			return strings.TrimPrefix(h, "Bearer ")
+		}
+		return ""
+	}
+	if a.web != nil {
+		return a.web.cookieID(r)
+	}
+	return ""
+}
+
+func (a *AccountHandler) webToken(ctx context.Context, id, tokenID string) bool {
+	if a.webLinks == nil {
+		return false
+	}
+	var expires int64
+	err := a.webLinks.QueryRowContext(ctx, "SELECT expires FROM browser_sessions WHERE token_id=? AND account_id=?", tokenID, id).Scan(&expires)
+	if err != nil || expires <= time.Now().Unix() {
+		return false
+	}
+	tokens, err := a.store.ListTokens(ctx, id)
+	if err != nil {
+		return false
+	}
+	for _, token := range tokens {
+		if token.ID == tokenID {
+			return token.Kind == accounts.KindWeb && token.RevokedAt == nil
+		}
+	}
+	return false
+}
+
+func (a *AccountHandler) renewAccountSession(ctx context.Context, p Principal, plain string, w http.ResponseWriter) error {
+	return AccountCommit(ctx, func(ctx context.Context) error {
+		var created, seen, expires int64
+		if err := a.webLinks.QueryRowContext(ctx, "SELECT created,seen,expires FROM browser_sessions WHERE token_id=? AND account_id=?", p.TokenID, p.AccountID).Scan(&created, &seen, &expires); err != nil {
+			return accounts.ErrUnauthorized
+		}
+		now := time.Now()
+		if expires <= now.Unix() {
+			return accounts.ErrUnauthorized
+		}
+		if now.Sub(time.Unix(seen, 0)) < webRenewAfter {
+			return nil
+		}
+		expiry := now.Add(webSessionSlide)
+		if cap := time.Unix(created, 0).Add(webSessionCap); expiry.After(cap) {
+			expiry = cap
+		}
+		if _, err := a.webLinks.ExecContext(ctx, "UPDATE browser_sessions SET seen=?,expires=? WHERE token_id=?", now.Unix(), expiry.Unix(), p.TokenID); err != nil {
+			return err
+		}
+		a.web.setCookie(w, plain, int(expiry.Sub(now).Seconds()))
+		return nil
+	})
+}
+
+func (a *AccountHandler) browserOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if a.web == nil {
+		writeErr(w, errf(404, "not_found", false, "no such route"))
+		return false
+	}
+	if r.Header.Get("Origin") != a.web.o.PublicOrigin || (r.Header.Get("Sec-Fetch-Site") != "" && r.Header.Get("Sec-Fetch-Site") != "same-origin" && r.Header.Get("Sec-Fetch-Site") != "none") {
+		writeErr(w, errf(403, "wrong_origin", false, "sign in on the Fuel page"))
+		return false
+	}
+	return true
+}
+
+func (a *AccountHandler) webLinkStart(w http.ResponseWriter, r *http.Request) {
+	if !a.browserOrigin(w, r) {
+		return
+	}
+	var in struct {
+		Secret string `json:"browser_secret"`
+	}
+	if !accountJSON(w, r, &in) {
+		return
+	}
+	secret, err := hex.DecodeString(in.Secret)
+	if err != nil || len(secret) != 32 {
+		accountError(w, accounts.ErrInvalid)
+		return
+	}
+	const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+	var code [8]byte
+	for i := range code {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			accountError(w, err)
+			return
+		}
+		code[i] = alphabet[n.Int64()]
+	}
+	_, err = a.webLinks.ExecContext(r.Context(), "DELETE FROM browser_links WHERE expires <= ?", time.Now().Unix())
+	if err == nil {
+		_, err = a.webLinks.ExecContext(r.Context(), "INSERT INTO browser_links(code_hash,secret_hash,expires) VALUES(?,?,?)", webHash(string(code[:])), webHash(in.Secret), time.Now().Add(10*time.Minute).Unix())
+	}
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"code": string(code[:]), "expires_in": 600})
+}
+
+func (a *AccountHandler) webLinkConfirm(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code string `json:"code"`
+	}
+	if !accountJSON(w, r, &in) {
+		return
+	}
+	p, _ := PrincipalFromContext(r.Context())
+	tokens, err := a.store.ListTokens(r.Context(), p.AccountID)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	app := false
+	for _, token := range tokens {
+		if token.ID == p.TokenID && token.Kind == accounts.KindApp {
+			app = true
+		}
+	}
+	if !app {
+		writeErr(w, errf(403, "forbidden", false, "an app token is required"))
+		return
+	}
+	err = AccountCommit(r.Context(), func(ctx context.Context) error {
+		lease := ctx.Value(accountLeaseKey{}).(*requestLease)
+		res, err := a.webLinks.ExecContext(ctx, `UPDATE browser_links SET account_id=?, token_id=?, generation=?
+			WHERE code_hash=? AND expires>? AND used=0 AND account_id=''`, p.AccountID, p.TokenID, lease.lease.Generation(), webHash(in.Code), time.Now().Unix())
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n != 1 {
+			return accounts.ErrCode
+		}
+		return err
+	})
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (a *AccountHandler) webLinkRedeem(w http.ResponseWriter, r *http.Request) {
+	if !a.browserOrigin(w, r) {
+		return
+	}
+	var in struct {
+		Code   string `json:"code"`
+		Secret string `json:"browser_secret"`
+	}
+	if !accountJSON(w, r, &in) {
+		return
+	}
+	var id, tokenID string
+	var generation int64
+	err := a.webLinks.QueryRowContext(r.Context(), `SELECT account_id, token_id, generation FROM browser_links
+		WHERE code_hash=? AND secret_hash=? AND expires>? AND used=0 AND account_id<>''`, webHash(in.Code), webHash(in.Secret), time.Now().Unix()).Scan(&id, &tokenID, &generation)
+	if err != nil {
+		accountError(w, accounts.ErrCode)
+		return
+	}
+	lease, err := a.lifecycle.BeginGeneration(r.Context(), id, tokenID, generation)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	defer lease.Done()
+	var plain string
+	err = lease.Commit(func(ctx context.Context) error {
+		res, err := a.webLinks.ExecContext(ctx, `UPDATE browser_links SET used=1 WHERE code_hash=? AND secret_hash=? AND expires>? AND used=0`, webHash(in.Code), webHash(in.Secret), time.Now().Unix())
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return accounts.ErrCode
+		}
+		var token accounts.Token
+		token, plain, err = a.store.CreateToken(ctx, id, "Browser", accounts.KindWeb, accounts.ScopeFull)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		if _, err = a.webLinks.ExecContext(ctx, "INSERT INTO browser_sessions VALUES(?,?,?,?,?)", token.ID, id, now.Unix(), now.Unix(), now.Add(webSessionSlide).Unix()); err != nil {
+			return err
+		}
+		rows, err := a.webLinks.QueryContext(ctx, "SELECT token_id FROM browser_sessions WHERE account_id=? ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?", id, webMaxSessions)
+		if err != nil {
+			return err
+		}
+		var old []string
+		for rows.Next() {
+			var tokenID string
+			if err = rows.Scan(&tokenID); err != nil {
+				break
+			}
+			old = append(old, tokenID)
+		}
+		err = errors.Join(err, rows.Err(), rows.Close())
+		if err != nil {
+			return err
+		}
+		for _, tokenID := range old {
+			if err = a.store.RevokeToken(ctx, id, tokenID); err != nil {
+				return err
+			}
+			if _, err = a.webLinks.ExecContext(ctx, "DELETE FROM browser_sessions WHERE token_id=?", tokenID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	a.web.setCookie(w, plain, int(webSessionSlide.Seconds()))
+	writeJSON(w, 200, map[string]any{"csrf": a.web.csrf(plain), "expires_at": time.Now().Add(webSessionSlide).UTC().Format(time.RFC3339), "test_mode": a.cfg.TestMode})
+}
+
+func (a *AccountHandler) accountSession(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	if !a.webToken(r.Context(), p.AccountID, p.TokenID) {
+		accountError(w, accounts.ErrUnauthorized)
+		return
+	}
+	if r.Method == "DELETE" {
+		if err := AccountCommit(r.Context(), func(ctx context.Context) error {
+			if r.URL.Query().Get("all") == "1" {
+				tokens, err := a.store.ListTokens(ctx, p.AccountID)
+				if err != nil {
+					return err
+				}
+				for _, token := range tokens {
+					if token.Kind == accounts.KindWeb && token.RevokedAt == nil && token.ID != p.TokenID {
+						if err = a.store.RevokeToken(ctx, p.AccountID, token.ID); err != nil {
+							return err
+						}
+					}
+				}
+				_, err = a.webLinks.ExecContext(ctx, "DELETE FROM browser_sessions WHERE account_id=?", p.AccountID)
+				if err != nil {
+					return err
+				}
+				return a.store.RevokeToken(ctx, p.AccountID, p.TokenID)
+			}
+			_, err := a.webLinks.ExecContext(ctx, "DELETE FROM browser_sessions WHERE token_id=?", p.TokenID)
+			if err != nil {
+				return err
+			}
+			return a.store.RevokeToken(ctx, p.AccountID, p.TokenID)
+		}); err != nil {
+			accountError(w, err)
+			return
+		}
+		a.web.clearCookie(w)
+		w.WriteHeader(204)
+		return
+	}
+	var expires int64
+	if err := a.webLinks.QueryRowContext(r.Context(), "SELECT expires FROM browser_sessions WHERE token_id=?", p.TokenID).Scan(&expires); err != nil {
+		accountError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"csrf": a.web.csrf(a.requestToken(r)), "expires_at": time.Unix(expires, 0).UTC().Format(time.RFC3339), "test_mode": a.cfg.TestMode})
+}
+
+// Only the account page replaces the legacy token login with browser linking.
+func accountWebScript(raw []byte) []byte {
+	return []byte(strings.Replace(string(raw), "function renderLogin(message) {", "function renderLogin(message) { return renderAccountLogin(message);\n}\nfunction unusedLegacyLogin(message) {", 1) + accountWebLogin)
+}
+
+const accountWebLogin = `
+async function renderAccountLogin(message) {
+  stop();
+  document.body.dataset.view = 'login';
+  const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('');
+  const msg = el('p', {role: 'status'}, message || 'Getting a link code…');
+  const code = el('strong');
+  const btn = el('button', {class: 'btn primary', disabled: true}, 'I confirmed in Fuel');
+  const panel = el('div', {class: 'login'}, el('h1', null, 'Fuel'), msg, code, btn);
+  clear(app).append(panel);
+  const post = async (path, body) => {
+    const response = await fetch(path, {method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    return {ok: response.ok, data: await response.json()};
+  };
+  try {
+    const link = await post('/fuel/session/link/start', {browser_secret: secret});
+    if (!link.ok) throw new Error('Could not get a link code. Reload to try again.');
+    code.textContent = link.data.code;
+    msg.textContent = 'Confirm this code in the Fuel app, then continue here. It expires in ten minutes.';
+    btn.disabled = false;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const result = await post('/fuel/session/link', {code: link.data.code, browser_secret: secret});
+        if (!result.ok) throw new Error('Not confirmed or expired. Confirm in Fuel, or reload for a new code.');
+        const session = await loadSession();
+        if (!session) throw new Error('The session did not start. Check that cookies are allowed.');
+        start(session);
+      } catch (err) { msg.textContent = err.message; btn.disabled = false; }
+    });
+  } catch (err) { msg.textContent = err.message; }
+}
+`

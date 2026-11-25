@@ -185,12 +185,17 @@ func TestC6AccountDaemonWiring(t *testing.T) {
 	defer func() { http.DefaultTransport = original }()
 	h, store, err := buildAccounts(cfg)
 	if err != nil {
-		if !strings.Contains(err.Error(), "writers still lack request leases") {
-			t.Fatal(err)
-		}
-		return
+		t.Fatal(err)
 	}
-	t.Error("daemon admitted unfenced legacy writers")
+	bot, err := newAccountsBot(cfg, h)
+	if err != nil {
+		h.Close()
+		store.Close()
+		t.Fatal(err)
+	}
+	if err := bot.Close(); err != nil {
+		t.Fatal(err)
+	}
 	defer store.Close()
 	defer h.Close()
 	for _, tc := range []struct {
@@ -198,8 +203,8 @@ func TestC6AccountDaemonWiring(t *testing.T) {
 		want                int
 	}{
 		{"GET", "/fuel/day", created.Token, 200}, {"GET", "/fuel/day", cfg.Token, 401},
-		{"POST", "/fuel/session", "", 404}, {"POST", "/fuel/session/link", "", 404},
-		{"POST", "/fuel/link/confirm", created.Token, 404}, {"GET", "/fuel/web/", "", 200},
+		{"POST", "/fuel/session", "", 404}, {"POST", "/fuel/session/link", "", 403},
+		{"POST", "/fuel/link/confirm", created.Token, 400}, {"GET", "/fuel/web/", "", 200},
 		{"GET", "/fuel/account", "", 401},
 	} {
 		t.Run(tc.method+tc.path+tc.token[:min(4, len(tc.token))], func(t *testing.T) {
@@ -593,24 +598,27 @@ func TestC6AccountStartupOwnerGate(t *testing.T) {
 				defer owner.Close()
 			}
 			h, store, err := buildAccounts(cfg)
-			if err == nil {
-				h.Close()
-				store.Close()
-				t.Fatal("unsafe account daemon started")
-			}
-			if held && !errors.Is(err, accounts.ErrOwnerHeld) {
-				t.Fatal("did not enforce root ownership", err)
-			}
-			if !held {
-				if !strings.Contains(err.Error(), "writers still lack request leases") {
-					t.Fatal(err)
+			if held {
+				if err == nil {
+					h.Close()
+					store.Close()
+					t.Fatal("second owner admitted")
 				}
-				owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
-				if err != nil {
-					t.Fatal("failed startup leaked owner lock", err)
+				if !errors.Is(err, accounts.ErrOwnerHeld) {
+					t.Fatal("did not enforce root ownership", err)
 				}
-				owner.Close()
+				return
 			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Close()
+			store.Close()
+			owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+			if err != nil {
+				t.Fatal("shutdown leaked owner lock", err)
+			}
+			owner.Close()
 		})
 	}
 }

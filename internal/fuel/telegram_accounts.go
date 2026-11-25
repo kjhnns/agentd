@@ -479,17 +479,17 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 			accountError(w, accounts.ErrUnauthorized)
 			return
 		}
-		requestCtx := context.WithValue(r.Context(), telegramPrincipalKey{}, p)
-		requestCtx = WithPrincipal(requestCtx, Principal{AccountID: p.AccountID, Scope: p.Scope})
+		lease, err := b.cfg.Lifecycle.BeginPrincipal(r.Context(), p.AccountID, "telegram", p.Generation)
+		if err != nil {
+			accountError(w, err)
+			return
+		}
+		defer lease.Done()
+		requestCtx := context.WithValue(lease.Context(), telegramPrincipalKey{}, p)
+		principal := Principal{AccountID: p.AccountID, Scope: p.Scope}
+		requestCtx = WithPrincipal(requestCtx, principal)
+		requestCtx = context.WithValue(requestCtx, accountLeaseKey{}, &requestLease{lease: lease, lifecycle: b.cfg.Lifecycle, principal: principal, kind: "telegram"})
 		r.Header.Del("Authorization")
-		// LIFECYCLE SEAM: the Service must authorize the actual commit, after model work.
-		// Use the doc.go flow: lease, err := lifecycle.Begin(ctx, accountID, tokenID)
-		// defer lease.Done(); return lease.Commit(func(commitCtx context.Context) error {
-		//     return commitAccountData(commitCtx)
-		// })
-		// Recovery uses lifecycle.BeginGeneration(ctx, p.AccountID, p.TokenID, p.Generation).
-		// Both calls currently reject an empty tokenID. Add token-less telegram
-		// support and read TelegramPrincipalFromContext in the Service gate first.
 		svc.Handler().ServeHTTP(w, r.WithContext(requestCtx))
 	})
 	child := NewTelegramBot(o)

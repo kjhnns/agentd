@@ -119,6 +119,9 @@ func (s *Service) gate(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if s.o.AccountID != "" {
 			p, ok := PrincipalFromContext(r.Context())
+			if tp, valid := TelegramPrincipalFromContext(r.Context()); valid {
+				p, ok = Principal{AccountID: tp.AccountID, Scope: tp.Scope}, true
+			}
 			if !ok || p.AccountID != s.o.AccountID {
 				writeErr(w, errf(401, "unauthorized", false, "missing or wrong token"))
 				return
@@ -141,7 +144,20 @@ func (s *Service) gate(next http.Handler) http.Handler {
 					return
 				}
 			}
-			next.ServeHTTP(&accountResponse{ResponseWriter: w, ctx: r.Context()}, r)
+			response := &accountResponse{ResponseWriter: w, ctx: r.Context()}
+			if r.Method == "POST" && r.URL.Path == "/fuel/log" {
+				next.ServeHTTP(response, r)
+			} else {
+				s.accountWrite(response, r.Context(), func(ctx context.Context) {
+					if s.o.Consumer && r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/fuel/buttons/") {
+						if err := s.accountButtonKey(ctx, strings.TrimPrefix(r.URL.Path, "/fuel/buttons/")); err != nil {
+							accountError(response, err)
+							return
+						}
+					}
+					next.ServeHTTP(response, r.WithContext(ctx))
+				})
+			}
 			return
 		}
 		if r.URL.Path == "/fuel/admin/store-status" {
@@ -218,7 +234,9 @@ func (s *Service) Handler() http.Handler {
 			writeJSON(w, 200, map[string]string{"account_id": s.legacyAccountID})
 		})
 	}
-	mux.HandleFunc("POST /fuel/spreads", s.turnBound(s.handleSpreadCreate))
+	if s.o.AccountID == "" {
+		mux.HandleFunc("POST /fuel/spreads", s.turnBound(s.handleSpreadCreate))
+	}
 	mux.HandleFunc("GET /fuel/spreads", s.handleSpreads)
 	mux.HandleFunc("GET /fuel/spread/{id}", s.handleSpread)
 	mux.HandleFunc("POST /fuel/spread/{id}/tap", s.handleSpreadTap)
@@ -227,7 +245,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /fuel/undo", s.turnBound(func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "undo") }))
 	mux.HandleFunc("POST /fuel/fraction", func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "fraction") })
 	mux.HandleFunc("POST /fuel/fix", s.turnBound(func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "fix") }))
-	mux.HandleFunc("POST /fuel/recalibration/revert", func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, revertKind) })
+	if s.o.AccountID == "" {
+		mux.HandleFunc("POST /fuel/recalibration/revert", func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, revertKind) })
+	}
 	mux.HandleFunc("GET /fuel/entry/{id}", s.handleEntry)
 	mux.HandleFunc("GET /fuel/feed", s.handleFeed)
 	mux.HandleFunc("GET /fuel/photo/{id}", s.handlePhoto)
@@ -245,13 +265,15 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /fuel/move", s.turnBound(s.handleMove))
 	// Section 22: what a list of items would add (no write).
 	mux.HandleFunc("POST /fuel/preview", s.handlePreview)
-	mux.HandleFunc("POST /fuel/record", s.handleRecord)
-	mux.HandleFunc("POST /fuel/record/void", s.handleRecordVoid)
-	mux.HandleFunc("GET /fuel/record/{id}", s.handleRecordGet)
-	mux.HandleFunc("GET /fuel/records", s.handleRecords)
-	mux.HandleFunc("POST /fuel/calibration/run", s.handleCalibrationRun)
-	mux.HandleFunc("POST /fuel/calibration/accept", s.handleCalibrationAccept)
-	mux.HandleFunc("POST /fuel/steps", s.handleSteps)
+	if s.o.AccountID == "" {
+		mux.HandleFunc("POST /fuel/record", s.handleRecord)
+		mux.HandleFunc("POST /fuel/record/void", s.handleRecordVoid)
+		mux.HandleFunc("GET /fuel/record/{id}", s.handleRecordGet)
+		mux.HandleFunc("GET /fuel/records", s.handleRecords)
+		mux.HandleFunc("POST /fuel/calibration/run", s.handleCalibrationRun)
+		mux.HandleFunc("POST /fuel/calibration/accept", s.handleCalibrationAccept)
+		mux.HandleFunc("POST /fuel/steps", s.handleSteps)
+	}
 	if s.o.Consumer {
 		s.registerConsumerRoutes(mux)
 	}
@@ -645,7 +667,7 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if claim.replay != nil {
-		s.replayLog(ctx, w, *claim.replay)
+		s.accountWrite(w, ctx, func(ctx context.Context) { s.replayLog(ctx, w, *claim.replay) })
 		return
 	}
 	defer claim.release()
@@ -706,6 +728,9 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 	var fresh sync.WaitGroup
 	fresh.Add(1)
 	go func() { defer fresh.Done(); s.freshen(ctx, date) }()
+	if s.o.AccountID != "" {
+		defer func() { cancel(); fresh.Wait() }()
+	}
 
 	// ASR.
 	var transcript *string
@@ -732,7 +757,7 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.o.AdmitLog != nil {
-		if err := s.o.AdmitLog(ctx, len(imgs) != 0); err != nil {
+		if err := s.o.AdmitLog(context.WithValue(ctx, admissionKey{}, admissionIdentity{in.ClientID, hash}), len(imgs) != 0); err != nil {
 			accountError(w, err)
 			return
 		}
@@ -853,217 +878,219 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
-	if ctx.Err() != nil {
-		// Before the first Variables write: nothing is journaled, a retry with
-		// the same client_id runs again.
-		writeErr(w, errf(http.StatusGatewayTimeout, "timeout", true, "took too long; nothing was written, retry"))
-		return
-	}
-	if in.Intent == intentAsk && out.Intent != "question" {
-		// A marked question writes NOTHING (spec 22.13), whatever the model
-		// made of it: no log, no correction, no removal, no move.
-		log.Printf("fuel: a marked question came back as %s; nothing is written", out.Intent)
-		txt := strings.TrimSpace(out.Text)
-		if txt == "" {
-			txt = "You sent this as a question, so nothing was logged or changed. I have no answer to it; ask again in other words."
-		}
-		out = &ModelOutput{Intent: "question", RawIntent: "question", Text: txt, ClinicalTopic: out.ClinicalTopic}
-		checks, scaleNotes, badRevised, ask = nil, nil, nil, ""
-	}
-	// The chat guard (spec 18.4): on a clinical topic the model's text is
-	// dropped and never stored or shown; food in the same message is processed
-	// normally and the reply ends with the fixed line.
-	agentQ := out.Intent == "question" && len(imgs) == 0 && s.questionAgentOn()
-	if agentQ && !out.clinical() && clinicalWords(foodText) {
-		// The agent never gets blood pressure, the valve or the aorta (spec
-		// 21): the fixed line answers, also when the classifier missed it.
-		yes := true
-		out.ClinicalTopic = &yes
-	}
-	clinical := out.clinical()
-	agentQ = agentQ && !clinical
-	if clinical {
-		out.Text = ""
-		if out.Intent == "question" {
-			out.Widgets = nil
-		}
-	}
-	if out.Intent == "undo" {
-		s.finishUndo(ctx, w, out, in.ClientID, hash, foodText, now, t0,
-			map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD)})
-		return
-	}
-	if out.Intent == "correct" {
-		s.finishCorrect(ctx, w, out, in.ClientID, hash, foodText, date, now, t0,
-			map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD)}, ask, badRevised, additive)
-		return
-	}
-	if out.Intent == "move" {
-		s.finishMove(ctx, w, out, in.ClientID, hash, foodText, now, t0,
-			map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD)}, nil)
-		return
-	}
-	// The day the food was consumed, when the user states one (spec 15.6).
-	note := ""
-	requestDate := date // the request's own day, before the model's day
-	if out.Intent == "log" && (out.Day != nil || out.Time != nil) {
-		d, at, refuse := resolveDay(out.Day, out.Time, now, targets.loc, date, eatenAt)
-		if refuse != "" {
-			note = refuse
-			out = &ModelOutput{Intent: "log", RawIntent: "log"}
-		} else {
-			if d != date {
-				// The reply shows THAT day: make sure it is loaded and fresh.
-				s.freshen(ctx, d)
-			}
-			date, eatenAt = d, at
-		}
-	}
-
-	entry := Entry{ID: newID("en_"), ClientID: in.ClientID, Date: date, EatenAt: eatenAt, CreatedAt: now, IntentHint: in.Intent, Via: in.Via,
-		Intent: out.Intent, Transcript: transcript, PhotoIDs: []string{}, ReqHash: hash, Note: note, Clinical: clinical}
-	if out.Intent == "log" && (date != now.In(targets.loc).Format("2006-01-02") || date != requestDate) {
-		entry.DayLabel = dayLabel(date)
-	}
-	items := s.buildItems(out, entry)
-	if note == "" {
-		entry.Checks = append(entry.Checks, scaleNotes...)
-		for i := range items {
-			if why := checks[i]; why != "" {
-				items[i].Check = why
-				entry.Checks = append(entry.Checks, "Check this: "+items[i].Name+": "+why+".")
-			}
-		}
-	}
-	for _, it := range items {
-		entry.ItemIDs = append(entry.ItemIDs, it.ID)
-	}
-	modelText, hadDigits := stripDigits(out.Text)
-	if hadDigits {
-		log.Printf("fuel: entry %s: digits stripped from the model text", entry.ID)
-	}
-
-	timeout := errf(http.StatusGatewayTimeout, "timeout", true, "took too long; nothing was written, retry")
-	if ctx.Err() != nil {
-		writeErr(w, timeout)
-		return
-	}
-	// Photos are stored only for an accepted request.
-	// ALL photos or none (spec 15.5): a failed save removes the saved ones
-	// and nothing is journaled, so a retry with the same client_id works.
-	for _, p := range imgs {
-		id, err := s.photos.save(p.Stored)
-		if err != nil {
-			log.Printf("fuel: photo save failed; nothing written")
-			s.photos.remove(entry.PhotoIDs)
-			writeErr(w, errf(http.StatusInternalServerError, "internal", true, "could not store the photos; nothing was written, retry"))
+	s.accountWrite(w, ctx, func(ctx context.Context) {
+		if ctx.Err() != nil {
+			// Before the first Variables write: nothing is journaled, a retry with
+			// the same client_id runs again.
+			writeErr(w, errf(http.StatusGatewayTimeout, "timeout", true, "took too long; nothing was written, retry"))
 			return
 		}
-		entry.PhotoIDs = append(entry.PhotoIDs, id)
-	}
-	photoIDs := entry.PhotoIDs
+		if in.Intent == intentAsk && out.Intent != "question" {
+			// A marked question writes NOTHING (spec 22.13), whatever the model
+			// made of it: no log, no correction, no removal, no move.
+			log.Printf("fuel: a marked question came back as %s; nothing is written", out.Intent)
+			txt := strings.TrimSpace(out.Text)
+			if txt == "" {
+				txt = "You sent this as a question, so nothing was logged or changed. I have no answer to it; ask again in other words."
+			}
+			out = &ModelOutput{Intent: "question", RawIntent: "question", Text: txt, ClinicalTopic: out.ClinicalTopic}
+			checks, scaleNotes, badRevised, ask = nil, nil, nil, ""
+		}
+		// The chat guard (spec 18.4): on a clinical topic the model's text is
+		// dropped and never stored or shown; food in the same message is processed
+		// normally and the reply ends with the fixed line.
+		agentQ := out.Intent == "question" && len(imgs) == 0 && s.questionAgentOn()
+		if agentQ && !out.clinical() && clinicalWords(foodText) {
+			// The agent never gets blood pressure, the valve or the aorta (spec
+			// 21): the fixed line answers, also when the classifier missed it.
+			yes := true
+			out.ClinicalTopic = &yes
+		}
+		clinical := out.clinical()
+		agentQ = agentQ && !clinical
+		if clinical {
+			out.Text = ""
+			if out.Intent == "question" {
+				out.Widgets = nil
+			}
+		}
+		if out.Intent == "undo" {
+			s.finishUndo(ctx, w, out, in.ClientID, hash, foodText, now, t0,
+				map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD)})
+			return
+		}
+		if out.Intent == "correct" {
+			s.finishCorrect(ctx, w, out, in.ClientID, hash, foodText, date, now, t0,
+				map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD)}, ask, badRevised, additive)
+			return
+		}
+		if out.Intent == "move" {
+			s.finishMove(ctx, w, out, in.ClientID, hash, foodText, now, t0,
+				map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD)}, nil)
+			return
+		}
+		// The day the food was consumed, when the user states one (spec 15.6).
+		note := ""
+		requestDate := date // the request's own day, before the model's day
+		if out.Intent == "log" && (out.Day != nil || out.Time != nil) {
+			d, at, refuse := resolveDay(out.Day, out.Time, now, targets.loc, date, eatenAt)
+			if refuse != "" {
+				note = refuse
+				out = &ModelOutput{Intent: "log", RawIntent: "log"}
+			} else {
+				if d != date {
+					// The reply shows THAT day: make sure it is loaded and fresh.
+					s.freshen(ctx, d)
+				}
+				date, eatenAt = d, at
+			}
+		}
 
-	// The transition into durable writing: ONE journal txn (entry, items and
-	// ops together; the journal is the source of truth), then the idempotency
-	// reservation, both BEFORE any external write (spec 6). The deadline is
-	// checked right at this boundary: expired = 504, nothing journaled.
-	tWrite := time.Now()
-	var ops []Op
-	if out.Intent == "log" {
-		photoRef := strings.Join(photoIDs, ",")
+		entry := Entry{ID: newID("en_"), ClientID: in.ClientID, Date: date, EatenAt: eatenAt, CreatedAt: now, IntentHint: in.Intent, Via: in.Via,
+			Intent: out.Intent, Transcript: transcript, PhotoIDs: []string{}, ReqHash: hash, Note: note, Clinical: clinical}
+		if out.Intent == "log" && (date != now.In(targets.loc).Format("2006-01-02") || date != requestDate) {
+			entry.DayLabel = dayLabel(date)
+		}
+		items := s.buildItems(out, entry)
+		if note == "" {
+			entry.Checks = append(entry.Checks, scaleNotes...)
+			for i := range items {
+				if why := checks[i]; why != "" {
+					items[i].Check = why
+					entry.Checks = append(entry.Checks, "Check this: "+items[i].Name+": "+why+".")
+				}
+			}
+		}
 		for _, it := range items {
-			opID := newID("op_")
-			ops = append(ops, Op{ID: opID, Kind: "original", EntryID: entry.ID, ItemID: it.ID, RowItemID: it.ID, Date: date,
-				Data: originalRowData(it, opID, photoRef), Macros: it.Orig, CreatedAt: now, State: OpPending,
-				Attempts: 1, LastTry: s.o.Now()})
+			entry.ItemIDs = append(entry.ItemIDs, it.ID)
 		}
-	}
-	entry.UserText, entry.ModelText, entry.Widgets = foodText, modelText, out.Widgets
-	entry.NoFood = noFood
-	questionTask := ""
-	if agentQ && note == "" && len(items) == 0 && len(ops) == 0 {
-		// A question for the agent (spec 21): the entry is journaled as
-		// pending with the model text as its fallback, then the agent is asked.
-		entry.Agent = agentPending
-		questionTask = s.questionTask(foodText, preSnap, s.dayItems(date), s.questionHistory(now, targets.loc), now, targets.loc)
-	}
-	s.stateMu.Lock()
-	persistErr := s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &entry, Items: items, Ops: ops})
-	s.stateMu.Unlock()
-	if err := persistErr; err != nil {
-		switch {
-		case errors.Is(err, ErrDeadline):
-			s.photos.remove(photoIDs)
+		modelText, hadDigits := stripDigits(out.Text)
+		if hadDigits {
+			log.Printf("fuel: entry %s: digits stripped from the model text", entry.ID)
+		}
+
+		timeout := errf(http.StatusGatewayTimeout, "timeout", true, "took too long; nothing was written, retry")
+		if ctx.Err() != nil {
 			writeErr(w, timeout)
-		case errors.Is(err, ErrJournalBroken) && s.journalHas(entry.ID):
-			// Possibly durable: keep the identity, write nothing now; a
-			// restart replays and reconciles it. The retry sees the state.
-			log.Printf("fuel: journal durability uncertain after entry %s; writes stopped", entry.ID)
-			e := errf(http.StatusServiceUnavailable, "busy", true, "storage problem on the server; retry later")
-			e.retryAfter = 60
-			writeErr(w, e)
-		default:
-			s.photos.remove(photoIDs)
-			log.Printf("fuel: journal txn for %s failed; nothing written", entry.ID)
-			writeErr(w, errf(http.StatusInternalServerError, "internal", true, "could not persist the request; nothing was written"))
+			return
 		}
-		return
-	}
-	if err := s.idem.Put(idemRec{ClientID: in.ClientID, Hash: hash, Kind: "log", At: now, EntryID: entry.ID, ItemIDs: entry.ItemIDs}); err != nil {
-		log.Printf("fuel: idem reservation for %s failed (the journal identity still holds)", entry.ID)
-	}
-	if entry.Agent == agentPending {
-		s.finishQuestion(w, entry, questionTask, map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD), "write": ms(time.Since(tWrite))}, t0, release, claim.release)
-		return
-	}
-	s.recalEnqueue(entry) // a photo log gets a second opinion (spec 16)
-	if len(ops) > 0 {
-		s.runOps(ctx, ops)
-	}
-	writeD := time.Since(tWrite)
-	fresh.Wait()
+		// Photos are stored only for an accepted request.
+		// ALL photos or none (spec 15.5): a failed save removes the saved ones
+		// and nothing is journaled, so a retry with the same client_id works.
+		for _, p := range imgs {
+			id, err := s.photos.save(p.Stored)
+			if err != nil {
+				log.Printf("fuel: photo save failed; nothing written")
+				s.photos.remove(entry.PhotoIDs)
+				writeErr(w, errf(http.StatusInternalServerError, "internal", true, "could not store the photos; nothing was written, retry"))
+				return
+			}
+			entry.PhotoIDs = append(entry.PhotoIDs, id)
+		}
+		photoIDs := entry.PhotoIDs
 
-	// Status, items and widgets are captured together in ONE render; a
-	// render from incomplete history is answered but never persisted (feed,
-	// coach event, final response): recovery renders those later.
-	ready := s.renderReady(ctx, date)
-	resp, status := s.buildLogResponse(entry)
-	if resp.renderErr != nil {
-		writeErr(w, errf(http.StatusServiceUnavailable, "targets_invalid", false, "targets invalid; the request itself was saved, retry to see it"))
-		return
-	}
-	resp.LatencyMs = map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD), "write": ms(writeD), "total": ms(time.Since(t0))}
-	states, snap := resp.Items, resp.Snapshot
-	if ready {
-		s.appendEntryFeed(entry, resp.Blocks)
-	}
+		// The transition into durable writing: ONE journal txn (entry, items and
+		// ops together; the journal is the source of truth), then the idempotency
+		// reservation, both BEFORE any external write (spec 6). The deadline is
+		// checked right at this boundary: expired = 504, nothing journaled.
+		tWrite := time.Now()
+		var ops []Op
+		if out.Intent == "log" {
+			photoRef := strings.Join(photoIDs, ",")
+			for _, it := range items {
+				opID := newID("op_")
+				ops = append(ops, Op{ID: opID, Kind: "original", EntryID: entry.ID, ItemID: it.ID, RowItemID: it.ID, Date: date,
+					Data: originalRowData(it, opID, photoRef), Macros: it.Orig, CreatedAt: now, State: OpPending,
+					Attempts: 1, LastTry: s.o.Now()})
+			}
+		}
+		entry.UserText, entry.ModelText, entry.Widgets = foodText, modelText, out.Widgets
+		entry.NoFood = noFood
+		questionTask := ""
+		if agentQ && note == "" && len(items) == 0 && len(ops) == 0 {
+			// A question for the agent (spec 21): the entry is journaled as
+			// pending with the model text as its fallback, then the agent is asked.
+			entry.Agent = agentPending
+			questionTask = s.questionTask(foodText, preSnap, s.dayItems(date), s.questionHistory(now, targets.loc), now, targets.loc)
+		}
+		s.stateMu.Lock()
+		persistErr := s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &entry, Items: items, Ops: ops})
+		s.stateMu.Unlock()
+		if err := persistErr; err != nil {
+			switch {
+			case errors.Is(err, ErrDeadline):
+				s.photos.remove(photoIDs)
+				writeErr(w, timeout)
+			case errors.Is(err, ErrJournalBroken) && s.journalHas(entry.ID):
+				// Possibly durable: keep the identity, write nothing now; a
+				// restart replays and reconciles it. The retry sees the state.
+				log.Printf("fuel: journal durability uncertain after entry %s; writes stopped", entry.ID)
+				e := errf(http.StatusServiceUnavailable, "busy", true, "storage problem on the server; retry later")
+				e.retryAfter = 60
+				writeErr(w, e)
+			default:
+				s.photos.remove(photoIDs)
+				log.Printf("fuel: journal txn for %s failed; nothing written", entry.ID)
+				writeErr(w, errf(http.StatusInternalServerError, "internal", true, "could not persist the request; nothing was written"))
+			}
+			return
+		}
+		if err := s.idem.Put(idemRec{ClientID: in.ClientID, Hash: hash, Kind: "log", At: now, EntryID: entry.ID, ItemIDs: entry.ItemIDs}); err != nil {
+			log.Printf("fuel: idem reservation for %s failed (the journal identity still holds)", entry.ID)
+		}
+		if entry.Agent == agentPending {
+			s.finishQuestion(w, entry, questionTask, map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD), "write": ms(time.Since(tWrite))}, t0, release, claim.release)
+			return
+		}
+		s.recalEnqueue(entry) // a photo log gets a second opinion (spec 16)
+		if len(ops) > 0 {
+			s.runOps(ctx, ops)
+		}
+		writeD := time.Since(tWrite)
+		fresh.Wait()
 
-	code := http.StatusOK
-	switch status {
-	case StatusPending:
-		code = http.StatusAccepted
-	case StatusFailed:
-		s.logLine("log", entry.ID, len(items), resp.LatencyMs, "failed")
-		writeErr(w, errf(http.StatusBadGateway, "upstream_failed", false, "Variables rejected part of the entry; nothing more is written and the saved part is being cancelled"))
-		return
-	}
-	body, _ := json.Marshal(resp)
-	if out.Intent == "log" && len(items) > 0 && status == StatusDone && ready {
-		// Before the final response is stored; a pending entry gets its
-		// event from the reconciler once it is done, with its real macros.
-		s.coachEvent(entry, states, snap)
-	}
-	if status == StatusDone && ready {
-		_ = s.idem.Put(idemRec{ClientID: in.ClientID, Hash: hash, Kind: "log", At: now, EntryID: entry.ID, ItemIDs: entry.ItemIDs, Status: code, Response: body})
-	}
-	if out.Intent != "log" && ready {
-		// Questions write nothing; the idempotency record is the answer.
-		_ = s.idem.Put(idemRec{ClientID: in.ClientID, Hash: hash, Kind: "log", At: now, EntryID: entry.ID, Status: code, Response: body})
-	}
-	s.logLine("log", entry.ID, len(items), resp.LatencyMs, status)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_, _ = w.Write(append(body, '\n'))
+		// Status, items and widgets are captured together in ONE render; a
+		// render from incomplete history is answered but never persisted (feed,
+		// coach event, final response): recovery renders those later.
+		ready := s.renderReady(ctx, date)
+		resp, status := s.buildLogResponse(entry)
+		if resp.renderErr != nil {
+			writeErr(w, errf(http.StatusServiceUnavailable, "targets_invalid", false, "targets invalid; the request itself was saved, retry to see it"))
+			return
+		}
+		resp.LatencyMs = map[string]int{"upload": ms(upload), "asr": ms(asrD), "model": ms(modelD), "write": ms(writeD), "total": ms(time.Since(t0))}
+		states, snap := resp.Items, resp.Snapshot
+		if ready {
+			s.appendEntryFeed(entry, resp.Blocks)
+		}
+
+		code := http.StatusOK
+		switch status {
+		case StatusPending:
+			code = http.StatusAccepted
+		case StatusFailed:
+			s.logLine("log", entry.ID, len(items), resp.LatencyMs, "failed")
+			writeErr(w, errf(http.StatusBadGateway, "upstream_failed", false, "Variables rejected part of the entry; nothing more is written and the saved part is being cancelled"))
+			return
+		}
+		body, _ := json.Marshal(resp)
+		if out.Intent == "log" && len(items) > 0 && status == StatusDone && ready {
+			// Before the final response is stored; a pending entry gets its
+			// event from the reconciler once it is done, with its real macros.
+			s.coachEvent(entry, states, snap)
+		}
+		if status == StatusDone && ready {
+			_ = s.idem.Put(idemRec{ClientID: in.ClientID, Hash: hash, Kind: "log", At: now, EntryID: entry.ID, ItemIDs: entry.ItemIDs, Status: code, Response: body})
+		}
+		if out.Intent != "log" && ready {
+			// Questions write nothing; the idempotency record is the answer.
+			_ = s.idem.Put(idemRec{ClientID: in.ClientID, Hash: hash, Kind: "log", At: now, EntryID: entry.ID, Status: code, Response: body})
+		}
+		s.logLine("log", entry.ID, len(items), resp.LatencyMs, status)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write(append(body, '\n'))
+	})
 }
 
 func (s *Service) logLine(kind, id string, n int, lat map[string]int, status string) {
@@ -1074,6 +1101,9 @@ func (s *Service) logLine(kind, id string, n int, lat map[string]int, status str
 // coachEvent appends one line per log to coach-events.jsonl (spec 11),
 // once per entry: startup re-adds a line a crash lost (materializeFeed).
 func (s *Service) coachEvent(e Entry, states []ItemState, snap Snapshot) {
+	if s.o.AccountID != "" {
+		return
+	}
 	s.coachMu.Lock()
 	defer s.coachMu.Unlock()
 	if s.coachSeen[e.ID] {
@@ -1355,6 +1385,9 @@ func (s *Service) appendUserFeed(e Entry) {
 }
 
 func (s *Service) transcribe(ctx context.Context, audio []byte, ext string) (string, *apiError) {
+	if s.o.AccountID != "" {
+		return s.accountTranscribe(ctx, audio, ext)
+	}
 	if s.o.ASR == nil {
 		return "", errf(http.StatusServiceUnavailable, "busy", false, "voice transcription is not configured")
 	}

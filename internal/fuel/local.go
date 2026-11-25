@@ -96,6 +96,9 @@ func (s *Service) initLocal() error {
 		l.defaults = append(l.defaults, VarInfo{ID: v, Name: v, Type: "numeric"})
 	}
 	ctx := context.Background()
+	if s.o.AccountID != "" {
+		ctx = s.o.StartupContext
+	}
 	seeded, err := db.LocalMeta(ctx, "local_initialized")
 	if err != nil {
 		db.Close()
@@ -493,6 +496,9 @@ func (l *localStore) exportOnce(ctx context.Context, now time.Time) error {
 	return nil
 }
 func (s *Service) localSync(ctx context.Context, date string) {
+	if s.o.AccountID != "" {
+		return
+	}
 	c, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := s.local.importOnce(c, date, s.o.Now()); err != nil {

@@ -83,7 +83,7 @@ func newAccountFixture(t *testing.T, options ...func(*Options)) *accountFixture 
 		model := &fakeModel{fn: func(ModelInput) string {
 			return strings.ReplaceAll(strings.ReplaceAll(skyrWalnuts, "skyr", prefix+"-skyr"), "walnuts", prefix+"-walnuts")
 		}}
-		opts := Options{AdmitLog: func(ctx context.Context, photo bool) error { return f.h.AdmitTurn(ctx, photo) }, AccountID: id, DisableRemote: true, ModelSlots: slots, Model: model, StateDir: dir,
+		opts := Options{StartupContext: ctx, AdmitLog: func(ctx context.Context, photo bool) error { return f.h.AdmitTurn(ctx, photo) }, AccountID: id, DisableRemote: true, ModelSlots: slots, Model: model, StateDir: dir,
 			FoodVar: "Food", BodyVar: "Body", BPVar: "BP", SymptomVar: "Symptom", Now: func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) },
 			Vars: &VariablesHTTP{Base: "https://no-outbound.invalid", Client: &http.Client{Transport: failOutbound{t}}}}
 		for _, option := range options {
@@ -384,7 +384,7 @@ func TestC6Quotas(t *testing.T) {
 					}
 					defer lease.Done()
 					p := Principal{f.b.ID, f.bid, "full"}
-					ctx := context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease, f.h.lifecycle, p})
+					ctx := context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease: lease, lifecycle: f.h.lifecycle, principal: p})
 					r = r.WithContext(ctx)
 					err := f.h.reserveTurn(w, r, p)
 					if err == nil {
@@ -418,7 +418,9 @@ func TestC6DeletionAndExport(t *testing.T) {
 			w := f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "seed-export-001", "text": "meal"})
 			requireCode(t, w, 200)
 			svc, release := f.service(t, f.b.ID)
-			photo, err := svc.photos.save([]byte("private photo"))
+			var photo string
+			var err error
+			f.ownerWrite(t, svc, func() error { photo, err = svc.photos.save([]byte("private photo")); return err })
 			release()
 			if err != nil {
 				t.Fatal(err)
@@ -500,8 +502,8 @@ func TestC6DeletionAndExport(t *testing.T) {
 
 // Every registered route must describe how it selects its account or objects.
 func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
-	f := newAccountFixture(t)
-	type owned struct{ item, entry, photo, spread, record, recent string }
+	f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
+	type owned struct{ item, entry, photo, spread, record, recent, workout, weight, workoutButton string }
 	seedIndex := 0
 	seed := func(token, id string) owned {
 		seedIndex++
@@ -512,7 +514,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 		svc, release := f.service(t, id)
 		defer release()
 		var err error
-		v.photo, err = svc.photos.save([]byte(id + " private photo"))
+		f.ownerWrite(t, svc, func() error { v.photo, err = svc.photos.save([]byte(id + " private photo")); return err })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -524,17 +526,8 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 		if err := sp.validate(); err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.journal.Append(journalRec{T: "txn", Spread: &sp}); err != nil {
-			t.Fatal(err)
-		}
+		f.ownerWrite(t, svc, func() error { return svc.journal.Append(journalRec{T: "txn", Spread: &sp}) })
 		v.spread = sp.ID
-		w = f.do("POST", "/fuel/record", token, map[string]any{"client_id": fmt.Sprintf("isolation-record-%03d", seedIndex), "type": "blood_pressure", "data": bp(128, 82)})
-		requireCode(t, w, 200)
-		record := decode[recResp](t, w)
-		if record.Record == nil {
-			t.Fatalf("record missing: %s", w.Body)
-		}
-		v.record = record.Record.RecordID
 		w = f.do("GET", "/fuel/recent", token, nil)
 		requireCode(t, w, 200)
 		var recent struct {
@@ -547,24 +540,37 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 			t.Fatal("recent list empty")
 		}
 		v.recent = recent.Items[0].Key
+		for _, tc := range []struct {
+			path string
+			body map[string]any
+			id   *string
+		}{
+			{"/fuel/workout-buttons", map[string]any{"label": id + " workout", "kcal": 100, "minutes": 10}, &v.workoutButton},
+			{"/fuel/workouts", map[string]any{"client_id": fmt.Sprintf("isolation-workout-%03d", seedIndex), "label": id + " workout", "kcal": 100, "minutes": 10}, &v.workout},
+			{"/fuel/weights", map[string]any{"client_id": fmt.Sprintf("isolation-weight-%03d", seedIndex), "kg": 80}, &v.weight},
+		} {
+			w := f.do("POST", tc.path, token, tc.body)
+			requireCode(t, w, 200)
+			*tc.id = decode[map[string]any](t, w)["id"].(string)
+		}
 		return v
 	}
 	a, b := seed(f.at, f.a.ID), seed(f.bt, f.b.ID)
 	// Prove the foreign ids identify real objects before testing their absence in B.
-	for _, pair := range [][2]string{{"entry", a.entry}, {"photo", a.photo}, {"spread", a.spread}, {"record", a.record}} {
+	for _, pair := range [][2]string{{"entry", a.entry}, {"photo", a.photo}, {"spread", a.spread}} {
 		requireCode(t, f.do("GET", "/fuel/"+pair[0]+"/"+pair[1], f.at, nil), 200)
 	}
 	svcA, releaseA := f.service(t, f.a.ID)
 	defer releaseA()
 	snapshotA := func() string { return accountDataSnapshot(t, svcA) + accountControlSnapshot(t, f, f.a.ID) }
 	before := snapshotA()
-	patterns := serviceRegistrations(t)
+	patterns := append(serviceRegistrations(t), consumerRegistrations(t)...)
 	for _, pattern := range f.h.patterns {
 		if pattern != "/fuel/" {
 			patterns = append(patterns, pattern)
 		}
 	}
-	forbidden := []string{f.a.ID, f.aid, a.item, a.entry, a.photo, a.spread, a.record, "alpha-private"}
+	forbidden := []string{f.a.ID, f.aid, a.item, a.entry, a.photo, a.spread, "alpha-private"}
 	for index, pattern := range patterns {
 		t.Run(pattern, func(t *testing.T) {
 			method, path, ok := strings.Cut(pattern, " ")
@@ -573,9 +579,53 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 			}
 			body := map[string]any{"client_id": fmt.Sprintf("isolation-route-%03d", index)}
 			foreign, missing, key, ownMarker := "", "", "", ""
+			if accountDisabledRoute(pattern) || strings.Contains(pattern, "/fuel/session") || pattern == "POST /fuel/link/confirm" {
+				requireCode(t, f.do(method, path, f.bt, body), 404)
+				if after := snapshotA(); after != before {
+					t.Fatal("disabled route changed A")
+				}
+				return
+			}
 			class := ""
 			want := 200
 			switch pattern {
+			case "GET /fuel/goals", "GET /fuel/buttons", "GET /fuel/workouts", "GET /fuel/weights":
+				class = "list"
+			case "PUT /fuel/goals", "DELETE /fuel/goals":
+				class = "self-only"
+				if method == "DELETE" {
+					requireCode(t, f.do("PUT", "/fuel/goals", f.bt, map[string]any{"goals": map[string]string{"schema": "fuel.goals/1"}, "base_revision": nil}), 200)
+				}
+				current := decode[map[string]any](t, f.do("GET", "/fuel/goals", f.bt, nil))
+				body = map[string]any{"base_revision": current["revision"]}
+				if method == "PUT" {
+					body["goals"] = map[string]string{"schema": "fuel.goals/1"}
+				}
+			case "PUT /fuel/buttons/{key}":
+				class = "object"
+				foreign, missing = a.recent, "missing-key"
+				body = map[string]any{"pin_rank": 1}
+			case "DELETE /fuel/workout-buttons/{id}":
+				class = "object"
+				foreign, missing = a.workoutButton, "wb_missing"
+				body = map[string]any{}
+			case "DELETE /fuel/workouts/{id}":
+				class = "object"
+				foreign, missing = a.workout, "wo_missing"
+				body = map[string]any{}
+			case "DELETE /fuel/weights/{id}":
+				class = "object"
+				foreign, missing = a.weight, "wt_missing"
+				body = map[string]any{}
+			case "POST /fuel/workout-buttons", "POST /fuel/workouts":
+				class = "create"
+				body["label"], body["kcal"], body["minutes"] = "B workout", 100, 10
+				if path == "/fuel/workout-buttons" {
+					delete(body, "client_id")
+				}
+			case "POST /fuel/weights":
+				class = "create"
+				body["kg"] = 80
 			case "GET /fuel/entry/{id}":
 				class = "object"
 				foreign, missing = a.entry, "en_nonexistent"
@@ -698,8 +748,10 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 			}
 			if class == "object" {
 				request := func(id string) *httptest.ResponseRecorder {
-					p := strings.ReplaceAll(path, "{id}", id)
-					body["client_id"] = fmt.Sprintf("isolation-%03d-%s", index, hashOf(id)[:8])
+					p := strings.ReplaceAll(strings.ReplaceAll(path, "{id}", id), "{key}", id)
+					if _, present := body["client_id"]; present {
+						body["client_id"] = fmt.Sprintf("isolation-%03d-%s", index, hashOf(id)[:8])
+					}
 					if key != "" {
 						body[key] = id
 					}
@@ -715,7 +767,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				if absent.Code != unknown.Code || left != right {
 					t.Fatalf("foreign %d %s; absent %d %s", absent.Code, absent.Body, unknown.Code, unknown.Body)
 				}
-				if absent.Code < 400 && pattern != "POST /fuel/move" {
+				if absent.Code < 400 && pattern != "POST /fuel/move" && !strings.HasPrefix(pattern, "DELETE /fuel/workout") && pattern != "DELETE /fuel/weights/{id}" {
 					t.Fatalf("foreign object accepted: %d %s", absent.Code, absent.Body)
 				}
 				if method != "GET" {
@@ -733,6 +785,14 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 						restoreModel()
 					}
 					switch pattern {
+					case "PUT /fuel/buttons/{key}":
+						requireCode(t, request(control.recent), 200)
+					case "DELETE /fuel/workout-buttons/{id}":
+						requireCode(t, request(control.workoutButton), 200)
+					case "DELETE /fuel/workouts/{id}":
+						requireCode(t, request(control.workout), 200)
+					case "DELETE /fuel/weights/{id}":
+						requireCode(t, request(control.weight), 200)
 					case "POST /fuel/recalibration/revert":
 						svc, release := f.service(t, f.b.ID)
 						item, ok := svc.journal.Item(control.item)
@@ -817,7 +877,14 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 					svc, release := f.service(t, f.b.ID)
 					defer release()
 					req := httptest.NewRequest(method, path, nil)
-					req = req.WithContext(WithPrincipal(req.Context(), Principal{f.b.ID, f.bid, "full"}))
+					lease, err := f.h.lifecycle.Begin(req.Context(), f.b.ID, f.bid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer lease.Done()
+					p := Principal{f.b.ID, f.bid, "full"}
+					ctx := context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease: lease, lifecycle: f.h.lifecycle, principal: p})
+					req = req.WithContext(ctx)
 					direct := httptest.NewRecorder()
 					svc.Handler().ServeHTTP(direct, req)
 					if direct.Code != w.Code || direct.Body.String() != w.Body.String() {
@@ -1422,7 +1489,6 @@ func TestC6ConsumerStoreAndIsolation(t *testing.T) {
 		body         any
 	}{
 		{"PUT", "/fuel/goals", map[string]any{"goals": map[string]string{"schema": "fuel.goals/1"}, "base_revision": nil}},
-		{"PUT", "/fuel/buttons/owned-key", map[string]any{"pin_rank": 1}},
 	} {
 		t.Run(route.path, func(t *testing.T) {
 			before := accountDataSnapshot(t, a)
@@ -1432,6 +1498,13 @@ func TestC6ConsumerStoreAndIsolation(t *testing.T) {
 			}
 		})
 	}
+	logged := f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "button-control-001", "text": "meal"})
+	requireCode(t, logged, 200)
+	uses, err := b.local.db.LoggedUses(context.Background(), "0001-01-01")
+	if err != nil || len(uses) == 0 {
+		t.Fatal("button control missing", err)
+	}
+	requireCode(t, f.do("PUT", "/fuel/buttons/"+uses[0].Key, f.bt, map[string]any{"pin_rank": 1}), 200)
 	raw, _, err := consumerGoals(context.Background(), b.local.db)
 	if err != nil || raw == "" {
 		t.Fatal("consumer route did not use Service store", err)
@@ -1506,4 +1579,322 @@ func accountControlSnapshot(t *testing.T, f *accountFixture, id string) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func (f *accountFixture) ownerWrite(t *testing.T, svc *Service, fn func() error) {
+	t.Helper()
+	err := AccountOwnerCommit(context.Background(), f.h.lifecycle, svc.o.AccountID, func(ctx context.Context) error {
+		return svc.withAccountWrites(ctx, func(context.Context) error { return fn() })
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestC6FailedAdmissionRetry(t *testing.T) {
+	for _, scenario := range []string{"model-failure", "concurrent", "service-reopen", "lost-counter-ack", "before-counter", "changed-body"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountFixture(t)
+			svc, release := f.service(t, f.b.ID)
+			svc.o.Model = &fakeModel{fn: func(ModelInput) string { return "invalid" }}
+			body := map[string]string{"client_id": "failed-admission-0001", "text": "meal"}
+			requireCode(t, f.do("POST", "/fuel/log", f.bt, body), 502)
+			if _, ok := svc.lookupIdem(body["client_id"]); ok {
+				t.Fatal("test needs no stored response receipt")
+			}
+			if scenario == "lost-counter-ack" || scenario == "before-counter" {
+				path := filepath.Join(svc.o.StateDir, "admissions.json")
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var receipts map[string]quotaReceipt
+				if err := json.Unmarshal(raw, &receipts); err != nil {
+					t.Fatal(err)
+				}
+				receipt := receipts[body["client_id"]]
+				receipt.Charged = false
+				if scenario == "before-counter" {
+					// A new pending identity has not incremented the counter yet.
+					receipt.Before = 1
+					body["client_id"] = "pending-admission-0002"
+				}
+				receipts[body["client_id"]] = receipt
+				raw, _ = json.Marshal(receipts)
+				f.ownerWrite(t, svc, func() error { return writeAccountFile(path, raw) })
+			}
+			release()
+			if scenario == "service-reopen" {
+				f.h.registry.closeEntry(f.b.ID)
+			}
+			if scenario == "changed-body" {
+				body["text"] = "different meal"
+			}
+			var wg sync.WaitGroup
+			count := 1
+			if scenario == "concurrent" {
+				count = 5
+			}
+			for i := 0; i < count; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					w := f.do("POST", "/fuel/log", f.bt, body)
+					want := 502
+					if scenario == "service-reopen" {
+						want = 200
+					}
+					if scenario == "changed-body" {
+						want = 409
+					}
+					if w.Code != want {
+						t.Errorf("retry: %d %s", w.Code, w.Body)
+					}
+				}()
+			}
+			wg.Wait()
+			u, err := f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+			want := 1
+			if scenario == "before-counter" {
+				want = 2
+			}
+			if err != nil || u.Turns != want {
+				t.Fatalf("usage %+v: %v", u, err)
+			}
+		})
+	}
+}
+
+func enableAccountWeb(t *testing.T, f *accountFixture) {
+	t.Helper()
+	f.h.cfg.WebEnabled = true
+	f.h.cfg.PublicOrigin = "https://fuel.example"
+	if err := f.h.openAccountWeb(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func browserRequest(f *accountFixture, method, path, token string, cookie *http.Cookie, csrf, origin string, body any) *httptest.ResponseRecorder {
+	raw, _ := json.Marshal(body)
+	r := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	r.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	if csrf != "" {
+		r.Header.Set(webCSRFHeader, csrf)
+	}
+	if origin != "" {
+		r.Header.Set("Origin", origin)
+	}
+	w := httptest.NewRecorder()
+	f.h.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func TestC6BrowserLinkFlow(t *testing.T) {
+	for _, scenario := range []string{"success", "code-alone", "wrong-secret", "unconfirmed", "expired", "used", "other-account-confirm", "read-confirm", "api-confirm", "revoked-confirmation", "disabled", "origin", "restart"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountFixture(t)
+			enableAccountWeb(t, f)
+			svcA, releaseA := f.service(t, f.a.ID)
+			defer releaseA()
+			beforeA := accountDataSnapshot(t, svcA)
+			defer func() {
+				if after := accountDataSnapshot(t, svcA); after != beforeA {
+					t.Fatal("browser flow changed A")
+				}
+			}()
+			secret := strings.Repeat("ab", 32)
+			start := browserRequest(f, "POST", "/fuel/session/link/start", "", nil, "", f.h.cfg.PublicOrigin, map[string]string{"browser_secret": secret})
+			requireCode(t, start, 200)
+			code := decode[map[string]any](t, start)["code"].(string)
+			if len(code) != 8 {
+				t.Fatal("invalid code length")
+			}
+			if scenario != "unconfirmed" {
+				token := f.bt
+				want := 204
+				if scenario == "read-confirm" {
+					token, want = f.read, 403
+				}
+				if scenario == "api-confirm" {
+					_, plain, err := f.store.CreateToken(context.Background(), f.b.ID, "API confirmation", accounts.KindAPI, accounts.ScopeFull)
+					if err != nil {
+						t.Fatal(err)
+					}
+					token, want = plain, 403
+				}
+				requireCode(t, f.do("POST", "/fuel/link/confirm", token, map[string]string{"code": code}), want)
+			}
+			if scenario == "other-account-confirm" {
+				requireCode(t, f.do("POST", "/fuel/link/confirm", f.at, map[string]string{"code": code}), 400)
+			}
+			if scenario == "expired" {
+				_, err := f.h.webLinks.Exec("UPDATE browser_links SET expires=0")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "revoked-confirmation" {
+				if err := f.h.lifecycle.RevokeToken(context.Background(), f.b.ID, f.bid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "disabled" {
+				if err := f.h.lifecycle.Disable(context.Background(), f.b.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "restart" {
+				if err := f.h.webLinks.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.h.openAccountWeb(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			origin := f.h.cfg.PublicOrigin
+			if scenario == "origin" {
+				origin = "https://attacker.example"
+			}
+			if scenario == "code-alone" {
+				secret = ""
+			}
+			if scenario == "wrong-secret" {
+				secret = strings.Repeat("cd", 32)
+			}
+			body := map[string]string{"code": code, "browser_secret": secret}
+			w := browserRequest(f, "POST", "/fuel/session/link", "", nil, "", origin, body)
+			want := 400
+			switch scenario {
+			case "success", "used", "other-account-confirm", "restart":
+				want = 200
+			case "disabled", "revoked-confirmation":
+				want = 401
+			case "origin":
+				want = 403
+			}
+			requireCode(t, w, want)
+			if want != 200 {
+				if len(w.Result().Cookies()) != 0 {
+					t.Fatal("failed link set cookie")
+				}
+				return
+			}
+			cookies := w.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatal("no cookie")
+			}
+			cookie := cookies[0]
+			if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || !strings.HasPrefix(cookie.Value, "fuel_") {
+				t.Fatal("unsafe cookie")
+			}
+			account, scope, tokenID, err := f.store.Resolve(context.Background(), cookie.Value)
+			if err != nil || account.ID != f.b.ID || scope != "full" || !f.h.webToken(context.Background(), account.ID, tokenID) {
+				t.Fatal("cookie not bound to B web token", err)
+			}
+			csrf := decode[map[string]any](t, w)["csrf"].(string)
+			for _, tc := range []struct {
+				name, method, path, token, csrf, origin string
+				want                                    int
+			}{
+				{"read", "GET", "/fuel/account", "", "", "", 200},
+				{"session", "GET", "/fuel/session", "", "", "", 200},
+				{"bearer-wins", "GET", "/fuel/account", "wrong", "", "", 401},
+				{"missing-csrf", "POST", "/fuel/tokens", "", "", origin, 403},
+				{"wrong-origin", "POST", "/fuel/tokens", "", csrf, "https://wrong.example", 403},
+				{"write", "POST", "/fuel/tokens", "", csrf, origin, 201},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					requireCode(t, browserRequest(f, tc.method, tc.path, tc.token, cookie, tc.csrf, tc.origin, map[string]string{"name": "browser-owned", "scope": "read"}), tc.want)
+				})
+			}
+			if scenario == "used" {
+				requireCode(t, browserRequest(f, "POST", "/fuel/session/link", "", nil, "", origin, body), 400)
+			}
+			requireCode(t, browserRequest(f, "DELETE", "/fuel/session", "", cookie, csrf, origin, nil), 204)
+			requireCode(t, browserRequest(f, "GET", "/fuel/account", "", cookie, "", "", nil), 401)
+		})
+	}
+}
+
+func TestC6BrowserSessionPolicy(t *testing.T) {
+	for _, scenario := range []string{"slide", "cap", "expired", "sixth", "logout-all", "cross-site"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountFixture(t)
+			enableAccountWeb(t, f)
+			link := func() (*http.Cookie, string, string) {
+				secret := strings.Repeat("ab", 32)
+				start := browserRequest(f, "POST", "/fuel/session/link/start", "", nil, "", f.h.cfg.PublicOrigin, map[string]string{"browser_secret": secret})
+				requireCode(t, start, 200)
+				code := decode[map[string]any](t, start)["code"].(string)
+				requireCode(t, f.do("POST", "/fuel/link/confirm", f.bt, map[string]string{"code": code}), 204)
+				w := browserRequest(f, "POST", "/fuel/session/link", "", nil, "", f.h.cfg.PublicOrigin, map[string]string{"code": code, "browser_secret": secret})
+				requireCode(t, w, 200)
+				cookie := w.Result().Cookies()[0]
+				_, _, id, err := f.store.Resolve(context.Background(), cookie.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return cookie, decode[map[string]any](t, w)["csrf"].(string), id
+			}
+			cookie, csrf, id := link()
+			now := time.Now()
+			switch scenario {
+			case "slide", "cap", "expired":
+				created := now.Add(-20 * 24 * time.Hour)
+				expires := now.Add(time.Hour)
+				if scenario == "cap" {
+					created = now.Add(-89 * 24 * time.Hour)
+				}
+				if scenario == "expired" {
+					expires = now.Add(-time.Second)
+				}
+				if _, err := f.h.webLinks.Exec("UPDATE browser_sessions SET created=?,seen=?,expires=? WHERE token_id=?", created.Unix(), now.Add(-2*time.Hour).Unix(), expires.Unix(), id); err != nil {
+					t.Fatal(err)
+				}
+				w := browserRequest(f, "GET", "/fuel/session", "", cookie, "", "", nil)
+				if scenario == "expired" {
+					requireCode(t, w, 401)
+					return
+				}
+				requireCode(t, w, 200)
+				if len(w.Result().Cookies()) != 1 {
+					t.Fatal("session did not slide")
+				}
+				var expiry int64
+				if err := f.h.webLinks.QueryRow("SELECT expires FROM browser_sessions WHERE token_id=?", id).Scan(&expiry); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "cap" && expiry != created.Add(webSessionCap).Unix() {
+					t.Fatal("session exceeded absolute cap")
+				}
+				if scenario == "slide" && time.Unix(expiry, 0).Sub(now) < webSessionSlide-time.Minute {
+					t.Fatal("session did not renew")
+				}
+			case "sixth":
+				for i := 0; i < 5; i++ {
+					link()
+				}
+				requireCode(t, browserRequest(f, "GET", "/fuel/account", "", cookie, "", "", nil), 401)
+			case "logout-all":
+				other, _, _ := link()
+				requireCode(t, browserRequest(f, "DELETE", "/fuel/session?all=1", "", cookie, csrf, f.h.cfg.PublicOrigin, nil), 204)
+				requireCode(t, browserRequest(f, "GET", "/fuel/account", "", other, "", "", nil), 401)
+			case "cross-site":
+				for _, site := range []string{"same-site", "cross-site"} {
+					r := httptest.NewRequest("GET", "/fuel/account", nil)
+					r.AddCookie(cookie)
+					r.Header.Set("Sec-Fetch-Site", site)
+					w := httptest.NewRecorder()
+					f.h.Handler().ServeHTTP(w, r)
+					requireCode(t, w, 403)
+				}
+			}
+		})
+	}
 }

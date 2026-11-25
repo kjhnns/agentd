@@ -337,3 +337,14 @@ func acquireDaemonState(cfg fuel.DaemonConfig) (*accounts.Owner, error) {
 	}
 	return owner, nil
 }
+
+func newAccountsBot(cfg fuel.DaemonConfig, handler *fuel.AccountHandler) (*fuel.TelegramAccountsBot, error) {
+	token := fuel.ResolveSecret(cfg.TelegramToken)
+	if token == "" {
+		return nil, errors.New("telegram_token resolves to empty")
+	}
+	return fuel.NewTelegramAccountsBot(fuel.TelegramOptions{
+		DisableGauges: !cfg.TelegramGauges, Token: token,
+		API: strings.TrimRight(cfg.TelegramAPI, "/"), StateDir: cfg.AccountsRoot,
+	}, handler.TelegramOptions())
+}

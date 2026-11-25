@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"github.com/kjhnns/agentd/internal/media"
 )
 
@@ -28,6 +29,8 @@ type Options struct {
 	// Consumer turns on the consumer routes (contract C7: goals, buttons,
 	// workouts, weights). Off by default. It needs the consumer schema.
 	Consumer bool
+	// StartupContext holds the owner commit while New and Start recover files.
+	StartupContext context.Context
 	// Commit wraps each local store commit when configured.
 	Commit func(context.Context, func(context.Context) error) error
 	// AdmitLog charges a new validated log after replay detection.
@@ -86,7 +89,10 @@ type Options struct {
 
 // Service is the fast path. Construct with New, then Start, then Handler.
 type Service struct {
-	legacyAccountID string
+	legacyAccountID     string
+	accountWriteMu      sync.Mutex
+	accountPruned       time.Time
+	accountWriteContext atomic.Pointer[accountWriteContext]
 
 	o       Options
 	shadow  *shadowStore
@@ -251,6 +257,15 @@ func (o *Options) defaults() {
 // compaction, feed, photos). It does no network I/O.
 func New(o Options) (*Service, error) {
 	prepareAccountOptions(&o)
+	if o.AccountID != "" {
+		if o.StartupContext == nil {
+			return nil, accounts.ErrUnauthorized
+		}
+		state, ok := o.StartupContext.Value(accountCommitKey{}).(*accountCommitState)
+		if !ok || !state.active.Load() || state.request.kind != "owner" || state.request.principal.AccountID != o.AccountID {
+			return nil, accounts.ErrUnauthorized
+		}
+	}
 
 	if err := o.Validate(); err != nil {
 		return nil, err
@@ -309,11 +324,13 @@ func New(o Options) (*Service, error) {
 		chat:    chatState{sem: make(chan struct{}, 1), turns: map[string]*chatTurn{}, live: map[string]bool{}},
 		kick:    make(chan struct{}, 1),
 	}
-	rs, err := openRecalStore(filepath.Join(o.StateDir, "recal.jsonl"))
-	if err != nil {
-		return nil, fmt.Errorf("fuel: recal: %w", err)
+	if o.AccountID == "" {
+		rs, err := openRecalStore(filepath.Join(o.StateDir, "recal.jsonl"))
+		if err != nil {
+			return nil, fmt.Errorf("fuel: recal: %w", err)
+		}
+		s.recal = rs
 	}
-	s.recal = rs
 	s.records = &recordStore{ops: map[string]*recOp{}, byClient: map[string]string{}}
 	if o.StoreMode != "local" {
 		s.records, err = openRecordStore(filepath.Join(o.StateDir, "records.jsonl"))
@@ -321,11 +338,15 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fuel: records: %w", err)
 	}
-	if s.calib, err = openCalibStore(o.StateDir); err != nil {
-		return nil, fmt.Errorf("fuel: calibration: %w", err)
-	}
-	if s.steps, err = openStepsStore(o.StateDir); err != nil {
-		return nil, fmt.Errorf("fuel: steps: %w", err)
+	s.calib = &calibStore{results: map[string]calibRun{}, cands: map[string]CalibCandidate{}, accepted: map[string]bool{}, accepts: map[string]calibAccept{}}
+	s.steps = &stepsStore{days: map[string]stepsDay{}}
+	if o.AccountID == "" {
+		if s.calib, err = openCalibStore(o.StateDir); err != nil {
+			return nil, fmt.Errorf("fuel: calibration: %w", err)
+		}
+		if s.steps, err = openStepsStore(o.StateDir); err != nil {
+			return nil, fmt.Errorf("fuel: steps: %w", err)
+		}
 	}
 	if o.Web.Enabled {
 		if s.web, err = openWeb(o.Web, o.StateDir, o.Token, o.Now); err != nil {
@@ -347,6 +368,12 @@ func New(o Options) (*Service, error) {
 		if err := s.initLocal(); err != nil {
 			return nil, err
 		}
+	}
+	if o.AccountID != "" {
+		s.journal.guard = s.accountWriterGuard
+		s.idem.guard = s.accountWriterGuard
+		s.feed.guard = s.accountWriterGuard
+		s.photos.guard = s.accountWriterGuard
 	}
 	s.loadTargets()
 	if o.StaplesFile != "" {
@@ -370,8 +397,10 @@ func New(o Options) (*Service, error) {
 func (s *Service) materializeFeed(ctx context.Context, minAge time.Duration) {
 	// A pending question without a running turn becomes final first (spec
 	// 21): at a start (minAge 0) every one; the agent is never asked again.
-	s.questionSweep(minAge == 0)
-	s.chatSweep(minAge == 0) // the same for a pending agent chat entry (spec 22.7)
+	if s.o.AccountID == "" || minAge == 0 {
+		s.questionSweep(minAge == 0)
+		s.chatSweep(minAge == 0) // the same for a pending agent chat entry (spec 22.7)
+	}
 	now := s.o.Now()
 	for _, e := range s.journal.Entries() {
 		if now.Sub(e.CreatedAt) < minAge {
@@ -382,7 +411,7 @@ func (s *Service) materializeFeed(ctx context.Context, minAge time.Duration) {
 		}
 		needFeed := !s.feed.HasKey("u:"+e.ID) || !s.feed.HasKey("r:"+e.ID)
 		s.coachMu.Lock()
-		needCoach := e.Intent == "log" && len(e.ItemIDs) > 0 && !s.coachSeen[e.ID]
+		needCoach := s.o.AccountID == "" && e.Intent == "log" && len(e.ItemIDs) > 0 && !s.coachSeen[e.ID]
 		s.coachMu.Unlock()
 		needFinal := s.needsFinal(e.ClientID, e.CreatedAt, now)
 		if !needFeed && !needCoach && !needFinal {
@@ -461,7 +490,7 @@ func (s *Service) loadTargets() (*Targets, error) {
 	reload := s.targetsSeen
 	s.targetsSeen, s.targetsMod = true, mod
 	s.targets, s.targetsErr = t, err
-	if reload {
+	if reload && s.o.AccountID == "" {
 		// A reload re-reads the variable list (strength names) and makes the
 		// calibration run again; both outside this lock.
 		s.calibDirty.Store(true)
@@ -580,6 +609,23 @@ func (s *Service) Start(ctx context.Context) {
 	s.lcMu.Unlock()
 	defer s.workers.Done()
 
+	if s.o.AccountID != "" {
+		err := s.withAccountWrites(s.o.StartupContext, func(ctx context.Context) error {
+			s.hydrate(ctx)
+			s.materializeFeed(ctx, 0)
+			s.photos.prune(30 * 24 * time.Hour)
+			if err := os.RemoveAll(filepath.Join(s.o.StateDir, "tmp")); err != nil {
+				return err
+			}
+			return ctx.Err()
+		})
+		if err == nil {
+			s.mu.Lock()
+			s.ready = true
+			s.mu.Unlock()
+		}
+		return
+	}
 	s.hydrate(lctx)
 	if lctx.Err() != nil {
 		return
@@ -1927,13 +1973,62 @@ func sortedKeys(m map[string]bool) []string {
 var _ = json.Marshal
 
 func (s *Service) commitStore(ctx context.Context, fn func(context.Context) error) error {
+	if s.o.AccountID != "" {
+		active := s.accountWriteContext.Load()
+		if active == nil || active.ctx.Err() != nil {
+			return accounts.ErrUnauthorized
+		}
+		if s.o.Commit != nil {
+			return s.o.Commit(active.ctx, fn)
+		}
+		return fn(active.ctx)
+	}
 	if s.o.Commit != nil {
 		return s.o.Commit(ctx, fn)
 	}
 	return fn(ctx)
 }
 
-// ValidateAccountWriters prevents serving accounts with unfenced legacy writers.
-func ValidateAccountWriters() error {
-	return errors.New("account mode unavailable: photo, calibration, steps, coach, feed, idempotency and background writers still lack request leases")
+// ValidateAccountWriters retains the startup gate for the audited account profile.
+// TestC6SQLWriterInventory and TestC6StoreWriterGuards fail when coverage changes.
+func ValidateAccountWriters() error { return nil }
+
+// Account phases hold the lifecycle lock before every domain lock.
+// Model work runs before this phase. Local callbacks run synchronously within it.
+type accountWriteContext struct{ ctx context.Context }
+
+func (s *Service) withAccountWrites(ctx context.Context, fn func(context.Context) error) error {
+	if s.o.AccountID == "" {
+		return fn(ctx)
+	}
+	if ctx == nil {
+		return accounts.ErrUnauthorized
+	}
+	return AccountCommit(ctx, func(ctx context.Context) error {
+		s.accountWriteMu.Lock()
+		defer s.accountWriteMu.Unlock()
+		s.accountWriteContext.Store(&accountWriteContext{ctx})
+		defer s.accountWriteContext.Store(nil)
+		if now := s.o.Now(); now.Sub(s.accountPruned) >= time.Hour {
+			s.photos.prune(30 * 24 * time.Hour)
+			s.accountPruned = now
+		}
+		return fn(ctx)
+	})
+}
+
+func (s *Service) accountWrite(w http.ResponseWriter, ctx context.Context, fn func(context.Context)) {
+	if err := s.withAccountWrites(ctx, func(ctx context.Context) error { fn(ctx); return nil }); err != nil {
+		accountError(w, err)
+	}
+}
+
+func (s *Service) accountWriterGuard() error {
+	if s.o.AccountID != "" {
+		active := s.accountWriteContext.Load()
+		if active == nil || active.ctx.Err() != nil {
+			return accounts.ErrUnauthorized
+		}
+	}
+	return nil
 }

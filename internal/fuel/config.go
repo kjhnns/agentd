@@ -315,7 +315,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		if c.TelegramToken == "" {
 			return c, errors.New("telegram_enabled needs telegram_token")
 		}
-		if n, err := strconv.ParseInt(c.TelegramAllowUser, 10, 64); err != nil || n <= 0 {
+		if n, err := strconv.ParseInt(c.TelegramAllowUser, 10, 64); !c.AccountsEnabled && (err != nil || n <= 0) {
 			return c, errors.New("telegram_enabled needs telegram_allow_user (a Telegram user id)")
 		}
 		if c.TelegramToken == c.Token {

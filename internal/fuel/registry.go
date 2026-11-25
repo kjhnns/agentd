@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,19 +33,20 @@ type registryEntry struct {
 
 // Registry retains entries while opening or closing so those operations cannot overlap.
 type Registry struct {
-	mu      sync.Mutex
-	entries map[string]*registryEntry
-	blocked map[string]bool
-	changed chan struct{}
-	root    string
-	max     int
-	idle    time.Duration
-	slots   chan struct{}
-	factory ServiceFactory
-	state   func(context.Context, string) (accounts.LifecycleState, error)
-	closed  bool
-	stop    chan struct{}
-	done    chan struct{}
+	mu        sync.Mutex
+	entries   map[string]*registryEntry
+	blocked   map[string]bool
+	changed   chan struct{}
+	root      string
+	max       int
+	idle      time.Duration
+	slots     chan struct{}
+	factory   ServiceFactory
+	state     func(context.Context, string) (accounts.LifecycleState, error)
+	lifecycle *accounts.Lifecycle
+	closed    bool
+	stop      chan struct{}
+	done      chan struct{}
 }
 
 func NewRegistry(root string, max int, idle time.Duration, slots int, factory ServiceFactory) (*Registry, error) {
@@ -123,7 +127,15 @@ func (r *Registry) Acquire(ctx context.Context, id string) (AccountService, func
 			}
 		}
 		if err == nil {
-			svc, err = r.factory(ctx, id, dir, r.slots)
+			if r.lifecycle != nil {
+				err = AccountOwnerCommit(ctx, r.lifecycle, id, func(ctx context.Context) error {
+					var openErr error
+					svc, openErr = r.factory(ctx, id, dir, r.slots)
+					return openErr
+				})
+			} else {
+				svc, err = r.factory(ctx, id, dir, r.slots)
+			}
 		}
 		r.mu.Lock()
 		if err != nil {
@@ -254,6 +266,13 @@ func (r *Registry) Close() {
 }
 
 func prepareAccountOptions(o *Options) {
+	if o.AccountID != "" {
+		o.DisableRemote = true
+		o.Recal = RecalOptions{}
+		o.Question = QuestionOptions{}
+		o.Chat = ChatOptions{}
+		o.Web = WebOptions{}
+	}
 	if o.DisableRemote {
 		o.StoreMode = "local"
 		o.Vars = nil
@@ -319,4 +338,84 @@ func (m slotTranscriber) Transcribe(ctx context.Context, path string) (media.Tra
 	}
 	defer release()
 	return m.Transcriber.Transcribe(ctx, path)
+}
+
+func (s *Service) accountTranscribe(ctx context.Context, audio []byte, ext string) (string, *apiError) {
+	if s.o.ASR == nil {
+		return "", errf(http.StatusServiceUnavailable, "busy", false, "voice transcription is not configured")
+	}
+	var path string
+	create := func(context.Context) error {
+		dir := filepath.Join(s.o.StateDir, "tmp")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(dir, "audio-*"+ext)
+		if err != nil {
+			return err
+		}
+		path = f.Name()
+		_, err = f.Write(audio)
+		return errors.Join(err, f.Close())
+	}
+	guard := func(fn func(context.Context) error) error {
+		if s.o.AccountID != "" {
+			return AccountCommit(ctx, fn)
+		}
+		return fn(ctx)
+	}
+	defer func() {
+		if path != "" {
+			_ = guard(func(context.Context) error { return os.Remove(path) })
+		}
+	}()
+	if err := guard(create); err != nil {
+		return "", errf(500, "internal", true, "tmp write")
+	}
+	actx, cancel := context.WithTimeout(ctx, s.o.ASRTimeout)
+	defer cancel()
+	tr, err := s.o.ASR.Transcribe(actx, path)
+	if err != nil && ctx.Err() != nil {
+		return "", errf(http.StatusGatewayTimeout, "timeout", true, "took too long; nothing was written, retry")
+	}
+	if err != nil {
+		log.Printf("fuel: transcription failed (%s)", errClass(err))
+		return "", errf(http.StatusBadGateway, "upstream_failed", true, "transcription failed")
+	}
+	return strings.TrimSpace(tr.Text), nil
+}
+
+// New preferences must name food or workout buttons owned by this account.
+func (s *Service) accountButtonKey(ctx context.Context, key string) error {
+	prefs, err := s.local.db.ListButtons(ctx)
+	if err != nil {
+		return err
+	}
+	for _, pref := range prefs {
+		if pref.Key == key {
+			return nil
+		}
+	}
+	if strings.HasPrefix(key, "workout:") {
+		buttons, err := s.local.db.ListWorkoutButtons(ctx)
+		if err != nil {
+			return err
+		}
+		for _, button := range buttons {
+			if "workout:"+button.ID == key {
+				return nil
+			}
+		}
+	} else {
+		uses, err := s.local.db.LoggedUses(ctx, "0001-01-01")
+		if err != nil {
+			return err
+		}
+		for _, use := range uses {
+			if use.Key == key {
+				return nil
+			}
+		}
+	}
+	return accounts.ErrNotFound
 }

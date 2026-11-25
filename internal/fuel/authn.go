@@ -10,8 +10,11 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/accounts"
@@ -25,6 +28,9 @@ func WithPrincipal(ctx context.Context, p Principal) context.Context {
 }
 func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	p, ok := ctx.Value(principalKey{}).(Principal)
+	if telegram, valid := TelegramPrincipalFromContext(ctx); valid && p.AccountID == telegram.AccountID && p.TokenID == "" && p.Scope == telegram.Scope {
+		return p, true
+	}
 	return p, ok && p.AccountID != "" && p.TokenID != "" && (p.Scope == accounts.ScopeRead || p.Scope == accounts.ScopeFull)
 }
 
@@ -78,7 +84,10 @@ func (l *publicLimiter) allow(r *http.Request) bool {
 }
 
 func accountError(w http.ResponseWriter, err error) {
+	var api *apiError
 	switch {
+	case errors.As(err, &api):
+		writeErr(w, api)
 	case errors.Is(err, accounts.ErrUnauthorized), errors.Is(err, accounts.ErrInactive):
 		writeErr(w, errf(401, "unauthorized", false, "missing or wrong token"))
 	case errors.Is(err, accounts.ErrNotFound):
@@ -98,9 +107,13 @@ func (a *AccountHandler) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.URL.Path == "/fuel/session" || strings.HasPrefix(r.URL.Path, "/fuel/session/") || r.URL.Path == "/fuel/link/confirm" {
+		webRoute := r.URL.Path == "/fuel/session" || strings.HasPrefix(r.URL.Path, "/fuel/session/") || r.URL.Path == "/fuel/link/confirm"
+		if webRoute && (a.web == nil || (r.Method == "POST" && r.URL.Path == "/fuel/session")) {
 			writeErr(w, errf(404, "not_found", false, "no such route"))
 			return
+		}
+		if a.web != nil {
+			a.web.headers(w)
 		}
 		if r.URL.Path == "/fuel/web" || strings.HasPrefix(r.URL.Path, "/fuel/web/") {
 			if !a.cfg.WebEnabled {
@@ -110,7 +123,7 @@ func (a *AccountHandler) authenticate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.Method == "POST" && r.URL.Path == "/fuel/account/apple" {
+		if r.Method == "POST" && (r.URL.Path == "/fuel/account/apple" || r.URL.Path == "/fuel/session/link/start" || r.URL.Path == "/fuel/session/link") {
 			if !a.public.allow(r) {
 				accountError(w, accounts.ErrQuota)
 				return
@@ -118,15 +131,21 @@ func (a *AccountHandler) authenticate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		h := r.Header.Get("Authorization")
-		if !strings.HasPrefix(h, "Bearer ") {
-			accountError(w, accounts.ErrUnauthorized)
-			return
-		}
-		account, scope, tokenID, err := a.store.Resolve(r.Context(), strings.TrimPrefix(h, "Bearer "))
+		plain := a.requestToken(r)
+		account, scope, tokenID, err := a.store.Resolve(r.Context(), plain)
 		if err != nil {
 			accountError(w, accounts.ErrUnauthorized)
 			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			if !a.webToken(r.Context(), account.ID, tokenID) {
+				accountError(w, accounts.ErrUnauthorized)
+				return
+			}
+			if !a.web.csrfOK(r, plain) {
+				writeErr(w, errf(403, "csrf", false, "cross-origin or unsigned request refused"))
+				return
+			}
 		}
 		p := Principal{account.ID, tokenID, scope}
 		if !principalAllows(p, r) {
@@ -140,7 +159,13 @@ func (a *AccountHandler) authenticate(next http.Handler) http.Handler {
 		}
 		defer lease.Done()
 		ctx := WithPrincipal(lease.Context(), p)
-		ctx = context.WithValue(ctx, accountLeaseKey{}, &requestLease{lease, a.lifecycle, p})
+		ctx = context.WithValue(ctx, accountLeaseKey{}, &requestLease{lease: lease, lifecycle: a.lifecycle, principal: p})
+		if r.Header.Get("Authorization") == "" && a.web != nil {
+			if err := a.renewAccountSession(ctx, p, plain, w); err != nil {
+				accountError(w, err)
+				return
+			}
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -157,7 +182,7 @@ func (a *AccountHandler) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	// Recheck after a wait for capacity or a concurrent deletion.
-	account, _, token, err := a.store.Resolve(r.Context(), strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	account, _, token, err := a.store.Resolve(r.Context(), a.requestToken(r))
 	if err != nil || account.ID != p.AccountID || token != p.TokenID {
 		accountError(w, accounts.ErrUnauthorized)
 		return
@@ -217,6 +242,7 @@ type requestLease struct {
 	lease     *accounts.Lease
 	lifecycle *accounts.Lifecycle
 	principal Principal
+	kind      string
 }
 
 // AccountCommit checks the original credential and generation for each commit.
@@ -225,12 +251,21 @@ func AccountCommit(ctx context.Context, fn func(context.Context) error) error {
 	if !ok {
 		return accounts.ErrUnauthorized
 	}
-	lease, err := request.lifecycle.BeginGeneration(ctx, request.principal.AccountID, request.principal.TokenID, request.lease.Generation())
+	if active, ok := ctx.Value(accountCommitKey{}).(*accountCommitState); ok && active.request == request && active.active.Load() {
+		return fn(ctx)
+	}
+	var lease *accounts.Lease
+	var err error
+	if request.kind != "" {
+		lease, err = request.lifecycle.BeginPrincipal(ctx, request.principal.AccountID, request.kind, request.lease.Generation())
+	} else {
+		lease, err = request.lifecycle.BeginGeneration(ctx, request.principal.AccountID, request.principal.TokenID, request.lease.Generation())
+	}
 	if err != nil {
 		return accounts.ErrUnauthorized
 	}
 	defer lease.Done()
-	return lease.Commit(fn)
+	return lease.Commit(func(ctx context.Context) error { return withinAccountCommit(ctx, request, fn) })
 }
 
 func proxyClientIP(r *http.Request, trusted []string) string {
@@ -278,7 +313,7 @@ func (a *AccountHandler) AdmitTurn(ctx context.Context, photo bool) error {
 		return accounts.ErrUnauthorized
 	}
 	return AccountCommit(ctx, func(ctx context.Context) error {
-		return a.store.AddUsageWithinQuota(ctx, p.AccountID, time.Now().UTC().Format("2006-01-02"), photo, accounts.Limits{Turns: a.cfg.QuotaTurnsDay, PhotoTurns: a.cfg.QuotaPhotoTurnsDay})
+		return a.admitOnce(ctx, p.AccountID, photo)
 	})
 }
 
@@ -312,3 +347,154 @@ func (w *accountResponse) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 func (w *accountResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+type accountCommitKey struct{}
+
+// AccountOwnerCommit fences startup and recovery before opening account files.
+func AccountOwnerCommit(ctx context.Context, lifecycle *accounts.Lifecycle, id string, fn func(context.Context) error) error {
+	lease, err := lifecycle.BeginPrincipal(ctx, id, "owner", 0)
+	if err != nil {
+		return err
+	}
+	defer lease.Done()
+	req := &requestLease{lease: lease, lifecycle: lifecycle, principal: Principal{AccountID: id, Scope: accounts.ScopeFull}, kind: "owner"}
+	return lease.Commit(func(ctx context.Context) error {
+		ctx = context.WithValue(ctx, accountLeaseKey{}, req)
+		return withinAccountCommit(ctx, req, fn)
+	})
+}
+
+type admissionKey struct{}
+type admissionIdentity struct{ ClientID, Hash string }
+type quotaReceipt struct {
+	Limits  accounts.Limits
+	Hash    string
+	At      time.Time
+	Day     string
+	Photo   bool
+	Before  int
+	Charged bool
+}
+
+// The pending receipt precedes the counter write and survives a lost acknowledgement.
+// Lifecycle serialization settles it before admitting another identity for this account.
+func (a *AccountHandler) admitOnce(ctx context.Context, id string, photo bool) error {
+	identity, hasIdentity := ctx.Value(admissionKey{}).(admissionIdentity)
+	limits := accounts.Limits{Turns: a.cfg.QuotaTurnsDay, PhotoTurns: a.cfg.QuotaPhotoTurnsDay}
+	day := time.Now().UTC().Format("2006-01-02")
+	if !hasIdentity {
+		return a.store.AddUsageWithinQuota(ctx, id, day, photo, limits)
+	}
+	dir, err := accounts.AccountDir(a.cfg.AccountsRoot, id)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "admissions.json")
+	receipts := map[string]quotaReceipt{}
+	if raw, err := os.ReadFile(path); err == nil {
+		if err = json.Unmarshal(raw, &receipts); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	save := func() error {
+		raw, err := json.Marshal(receipts)
+		if err != nil {
+			return err
+		}
+		if err = writeAccountFile(path, raw); err != nil {
+			return err
+		}
+		d, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		return errors.Join(d.Sync(), d.Close())
+	}
+	for key, receipt := range receipts {
+		if receipt.Charged {
+			if !receipt.At.IsZero() && time.Since(receipt.At) > idemRetention {
+				delete(receipts, key)
+			}
+			continue
+		}
+		u, err := a.store.GetUsage(ctx, id, receipt.Day)
+		if err != nil {
+			return err
+		}
+		if u.Turns == receipt.Before {
+			if err = a.store.AddUsageWithinQuota(ctx, id, receipt.Day, receipt.Photo, receipt.Limits); err != nil {
+				return err
+			}
+		} else if u.Turns != receipt.Before+1 {
+			return errors.New("quota admission counter diverged")
+		}
+		receipt.Charged = true
+		receipts[key] = receipt
+		if err := save(); err != nil {
+			return err
+		}
+	}
+	if receipt, ok := receipts[identity.ClientID]; ok {
+		if receipt.Hash != identity.Hash {
+			return errf(409, "idempotency_conflict", false, "client_id was used for a different request")
+		}
+		return nil
+	}
+	u, err := a.store.GetUsage(ctx, id, day)
+	if err != nil {
+		return err
+	}
+	check := limits
+	if !photo {
+		check.PhotoTurns = 0
+	}
+	if err := a.store.CheckQuota(ctx, id, day, check); err != nil {
+		return err
+	}
+	receipt := quotaReceipt{Limits: limits, Hash: identity.Hash, At: time.Now(), Day: day, Photo: photo, Before: u.Turns}
+	receipts[identity.ClientID] = receipt
+	if err := save(); err != nil {
+		return err
+	}
+	if err := a.store.AddUsageWithinQuota(ctx, id, day, photo, limits); err != nil {
+		return err
+	}
+	receipt.Charged = true
+	receipts[identity.ClientID] = receipt
+	return save()
+}
+
+type accountCommitState struct {
+	request *requestLease
+	active  atomic.Bool
+}
+
+func withinAccountCommit(ctx context.Context, req *requestLease, fn func(context.Context) error) error {
+	state := &accountCommitState{request: req}
+	state.active.Store(true)
+	defer state.active.Store(false)
+	return fn(context.WithValue(ctx, accountCommitKey{}, state))
+}
+
+func writeAccountFile(path string, raw []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".account-write-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(raw)
+	err = errors.Join(err, f.Sync(), f.Close())
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}

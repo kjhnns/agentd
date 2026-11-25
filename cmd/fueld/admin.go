@@ -170,18 +170,26 @@ func runAdmin(ctx context.Context, cfg fuel.DaemonConfig, args []string, out io.
 			return err
 		}
 		dir, _ := accounts.AccountDir(cfg.AccountsRoot, account.ID)
-		if err = os.MkdirAll(filepath.Dir(dir), 0700); err == nil {
-			if *source == "" {
-				err = os.Mkdir(dir, 0700)
-			} else {
-				err = os.Rename(*source, dir)
+		err = fuel.AccountOwnerCommit(ctx, lifecycle, account.ID, func(context.Context) error {
+			if err = os.MkdirAll(filepath.Dir(dir), 0700); err == nil {
+				if *source == "" {
+					err = os.Mkdir(dir, 0700)
+				} else {
+					err = os.Rename(*source, dir)
+				}
 			}
-		}
+			return err
+		})
 		if err != nil {
 			_ = lifecycle.Disable(ctx, account.ID)
 			return fmt.Errorf("account %s disabled after import failure: %w", account.ID, err)
 		}
-		_, token, err := store.CreateToken(ctx, account.ID, "admin bootstrap", accounts.KindApp, accounts.ScopeFull)
+		var token string
+		err = fuel.AccountOwnerCommit(ctx, lifecycle, account.ID, func(ctx context.Context) error {
+			var err error
+			_, token, err = store.CreateToken(ctx, account.ID, "admin bootstrap", accounts.KindApp, accounts.ScopeFull)
+			return err
+		})
 		if err != nil {
 			return err
 		}
@@ -314,6 +322,7 @@ func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store
 		local.WebInsecureTestCookie = false
 		local.QuestionBackend, local.ChatBackend, local.AgentOpToken = "model", "estimator", ""
 		svc, err := build(local, func(o *fuel.Options) {
+			o.StartupContext = ctx
 			o.DisableRemote = true
 			o.AccountID = id
 			o.ModelSlots = slots
@@ -360,7 +369,26 @@ func runAccountDaemon(cfg fuel.DaemonConfig) error {
 	}
 	defer store.Close()
 	defer handler.Close()
-	log.Printf("fueld: accounts enabled; Telegram poller and web session routes are off (404)")
+	botCtx, botCancel := context.WithCancel(context.Background())
+	botDone := make(chan struct{})
+	if cfg.TelegramEnabled {
+		bot, err := newAccountsBot(cfg, handler)
+		if err != nil {
+			botCancel()
+			return err
+		}
+		go func() {
+			defer close(botDone)
+			defer bot.Close()
+			if err := bot.Run(botCtx); err != nil && botCtx.Err() == nil {
+				log.Printf("fueld: telegram: %v", err)
+			}
+		}()
+	} else {
+		close(botDone)
+	}
+	defer func() { botCancel(); <-botDone }()
+	log.Printf("fueld: accounts enabled")
 	srv := &http.Server{Addr: cfg.Listen, Handler: Handler(handler.Handler()), ReadHeaderTimeout: 15 * time.Second, WriteTimeout: 5 * time.Minute, IdleTimeout: 120 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
@@ -565,7 +593,8 @@ func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, ou
 		return err
 	}
 	defer store.Close()
-	if _, err := accounts.NewLifecycle(ctx, store, owner, 5*time.Second); err != nil {
+	lifecycle, err := accounts.NewLifecycle(ctx, store, owner, 5*time.Second)
+	if err != nil {
 		return err
 	}
 	// The public provisioning API generates IDs. Import must preserve the legacy ID.
@@ -601,38 +630,40 @@ func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, ou
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	account, err := store.GetAccount(ctx, record.AccountID)
-	if err != nil {
-		return err
-	}
-	if account.Status != accounts.StatusActive || account.AppleSub != "" {
-		return errors.New("migration account is no longer unbound and active")
-	}
-	if _, err := os.Stat(source); err == nil {
-		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-			return errors.New("migration destination already exists")
-		}
-		if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+	return fuel.AccountOwnerCommit(ctx, lifecycle, record.AccountID, func(ctx context.Context) error {
+		account, err := store.GetAccount(ctx, record.AccountID)
+		if err != nil {
 			return err
 		}
-		if err := syncDirectory(cfg.AccountsRoot); err != nil {
+		if account.Status != accounts.StatusActive || account.AppleSub != "" {
+			return errors.New("migration account is no longer unbound and active")
+		}
+		if _, err := os.Stat(source); err == nil {
+			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("migration destination already exists")
+			}
+			if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+				return err
+			}
+			if err := syncDirectory(cfg.AccountsRoot); err != nil {
+				return err
+			}
+			if err := os.Rename(source, dir); err != nil {
+				return err
+			}
+			if err := syncDirectory(filepath.Dir(source)); err != nil {
+				return err
+			}
+			if err := syncDirectory(filepath.Dir(dir)); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := os.Rename(source, dir); err != nil {
+		_, token, err := store.CreateToken(ctx, record.AccountID, "admin import", accounts.KindApp, accounts.ScopeFull)
+		if err != nil {
 			return err
 		}
-		if err := syncDirectory(filepath.Dir(source)); err != nil {
-			return err
-		}
-		if err := syncDirectory(filepath.Dir(dir)); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	_, token, err := store.CreateToken(ctx, record.AccountID, "admin import", accounts.KindApp, accounts.ScopeFull)
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(map[string]string{"account_id": record.AccountID, "token": token})
+		return json.NewEncoder(out).Encode(map[string]string{"account_id": record.AccountID, "token": token})
+	})
 }

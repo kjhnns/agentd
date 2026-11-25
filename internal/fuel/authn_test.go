@@ -5,17 +5,23 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
 )
 
 // serviceRegistrations reads the mux registration itself. Dynamic patterns fail closed.
@@ -117,7 +123,10 @@ func TestC6DisabledRoutesAndGate(t *testing.T) {
 }
 
 func TestC6PrincipalGateAndScopes(t *testing.T) {
-	h := newHarnessMode(t, true, func(o *Options) { o.AccountID = "ac_00000000000000000001"; o.DisableRemote = true })
+	f := newAccountFixture(t)
+	svc, release := f.service(t, f.b.ID)
+	defer release()
+	h := struct{ svc *Service }{svc}
 	for _, tc := range []struct {
 		method, path, account, scope, token string
 		want                                int
@@ -137,7 +146,14 @@ func TestC6PrincipalGateAndScopes(t *testing.T) {
 		t.Run(tc.method+tc.path+tc.scope+tc.account, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, tc.path, nil)
 			r.Header.Set("Authorization", "Bearer "+tc.token)
-			r = r.WithContext(WithPrincipal(r.Context(), Principal{tc.account, "token-id", tc.scope}))
+			lease, err := f.h.lifecycle.Begin(r.Context(), f.b.ID, f.bid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Done()
+			p := Principal{tc.account, "token-id", tc.scope}
+			ctx := context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease: lease, lifecycle: f.h.lifecycle, principal: Principal{f.b.ID, f.bid, "full"}})
+			r = r.WithContext(ctx)
 			w := httptest.NewRecorder()
 			h.svc.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })).ServeHTTP(w, r)
 			if w.Code != tc.want {
@@ -298,5 +314,557 @@ func TestC6LegacyStableIdentity(t *testing.T) {
 				t.Fatal("identity not persisted", err)
 			}
 		})
+	}
+}
+
+func accountDisabledRoute(pattern string) bool {
+	switch pattern {
+	case "POST /fuel/spreads", "POST /fuel/recalibration/revert", "POST /fuel/calibration/run", "POST /fuel/calibration/accept",
+		"POST /fuel/steps", "POST /fuel/record", "POST /fuel/record/void", "GET /fuel/record/{id}", "GET /fuel/records":
+		return true
+	}
+	return false
+}
+
+func TestC6TokenlessLeases(t *testing.T) {
+	for _, kind := range []string{"owner", "telegram", "app", "", "api"} {
+		for _, transition := range []string{"none", "disable", "disable-enable", "delete"} {
+			t.Run(kind+"/"+transition, func(t *testing.T) {
+				f := newAccountFixture(t)
+				state, err := f.h.lifecycle.State(context.Background(), f.b.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lease, err := f.h.lifecycle.BeginPrincipal(context.Background(), f.b.ID, kind, state.Generation)
+				if kind != "owner" && kind != "telegram" {
+					if err == nil {
+						lease.Done()
+						t.Fatal("untrusted principal accepted")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Done()
+				transitionDone := make(chan error, 1)
+				if transition != "none" {
+					go func() {
+						if transition == "delete" {
+							_, err := f.h.lifecycle.Delete(context.Background(), f.b.ID)
+							transitionDone <- err
+						} else {
+							transitionDone <- f.h.lifecycle.Disable(context.Background(), f.b.ID)
+						}
+					}()
+					select {
+					case <-lease.Context().Done():
+					case <-time.After(time.Second):
+						t.Fatal("transition did not cancel lease")
+					}
+				}
+				wrote := false
+				err = lease.Commit(func(context.Context) error { wrote = true; return nil })
+				if (err == nil) != (transition == "none") || wrote != (transition == "none") {
+					t.Fatalf("commit: %v, wrote=%v", err, wrote)
+				}
+				if transition != "none" {
+					if err := <-transitionDone; err != nil {
+						t.Fatal(err)
+					}
+					if transition == "disable-enable" {
+						if err := f.h.lifecycle.Enable(context.Background(), f.b.ID); err != nil {
+							t.Fatal(err)
+						}
+					}
+					late, err := f.h.lifecycle.BeginPrincipal(context.Background(), f.b.ID, kind, state.Generation)
+					if err == nil {
+						late.Done()
+						t.Fatal("old generation admitted")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestC6AccountProfileRouteTable(t *testing.T) {
+	f := newAccountFixture(t, func(o *Options) {
+		o.Consumer = true
+		o.Recal.Enabled = true
+		o.Chat.Backend = "agent"
+		o.Question.Backend = "agent"
+		o.Web.Enabled = true
+	})
+	svc, release := f.service(t, f.b.ID)
+	defer release()
+	if svc.recal != nil || svc.web != nil || svc.recalOn() || svc.chatAgentOn() || svc.questionAgentOn() {
+		t.Fatal("owner subsystem enabled")
+	}
+	if svc.local.remote != nil || svc.local.export {
+		t.Fatal("remote writer enabled")
+	}
+	var got []string
+	for _, pattern := range serviceRegistrations(t) {
+		if accountDisabledRoute(pattern) {
+			method, path, _ := strings.Cut(pattern, " ")
+			t.Run(pattern, func(t *testing.T) {
+				requireCode(t, f.do(method, strings.ReplaceAll(path, "{id}", "missing"), f.bt, map[string]any{}), 404)
+			})
+			continue
+		}
+		if pattern != "GET /fuel/account" {
+			got = append(got, pattern)
+		}
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "consumer_routes.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "HandleFunc" {
+			return true
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok {
+			t.Fatal("dynamic consumer route")
+		}
+		pattern, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, pattern)
+		return true
+	})
+	want := strings.Split(strings.TrimSpace(`
+/fuel/
+GET /fuel/spreads
+GET /fuel/spread/{id}
+POST /fuel/spread/{id}/tap
+POST /fuel/spread/{id}/apply
+POST /fuel/log
+POST /fuel/undo
+POST /fuel/fraction
+POST /fuel/fix
+GET /fuel/entry/{id}
+GET /fuel/feed
+GET /fuel/photo/{id}
+GET /fuel/snapshot
+GET /fuel/gauges.png
+GET /fuel/recent
+GET /fuel/frequent
+POST /fuel/relog
+GET /fuel/day
+GET /fuel/admin/store-status
+GET /fuel/week
+POST /fuel/items
+POST /fuel/move
+POST /fuel/preview
+GET /fuel/goals
+PUT /fuel/goals
+DELETE /fuel/goals
+GET /fuel/buttons
+PUT /fuel/buttons/{key}
+POST /fuel/workout-buttons
+DELETE /fuel/workout-buttons/{id}
+POST /fuel/workouts
+GET /fuel/workouts
+DELETE /fuel/workouts/{id}
+POST /fuel/weights
+GET /fuel/weights
+DELETE /fuel/weights/{id}`), "\n")
+	sort.Strings(want)
+	sort.Strings(got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("route table:\n%v\nwant:\n%v", got, want)
+	}
+	for _, path := range []string{"recal.jsonl", "calibration.json", "steps.json", "coach-events.jsonl", "web-sessions.json"} {
+		if _, err := os.Stat(filepath.Join(svc.o.StateDir, path)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("owner file %s: %v", path, err)
+		}
+	}
+}
+
+func TestC6AccountPendingRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, chat, state, want string
+	}{
+		{"question", "", agentPending, agentFallback},
+		{"chat", chatAgent, agentPending, agentFailed},
+		{"finished question", "", agentDone, agentDone},
+		{"finished chat", chatAgent, agentDone, agentDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountFixture(t)
+			svc, release := f.service(t, f.b.ID)
+			defer release()
+			entry := Entry{ID: "en_recovery", Chat: tc.chat, Agent: tc.state, CreatedAt: svc.o.Now()}
+			f.ownerWrite(t, svc, func() error {
+				return svc.journal.Append(journalRec{T: "txn", Entry: &entry})
+			})
+			f.ownerWrite(t, svc, func() error {
+				svc.materializeFeed(context.Background(), 0)
+				return nil
+			})
+			got, ok := svc.journal.Entry(entry.ID)
+			if !ok || got.Agent != tc.want {
+				t.Fatalf("recovered state %q, want %q", got.Agent, tc.want)
+			}
+			if !svc.feed.HasKey("u:" + entry.ID) {
+				t.Fatal("recovery did not materialize the feed")
+			}
+		})
+	}
+}
+
+func TestC6StoreWriterGuards(t *testing.T) {
+	for _, name := range []string{"journal", "journal-context", "idem", "idem-final", "feed", "photo", "photo-index", "photo-remove", "photo-prune", "consumer"} {
+		t.Run(name, func(t *testing.T) {
+			f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
+			svc, release := f.service(t, f.b.ID)
+			defer release()
+			var photo string
+			f.ownerWrite(t, svc, func() error { var err error; photo, err = svc.photos.save([]byte("private")); return err })
+			before := accountDataSnapshot(t, svc)
+			write := func() error {
+				switch name {
+				case "journal":
+					return svc.journal.Append(journalRec{T: "txn", Entry: &Entry{ID: "en_guard"}})
+				case "journal-context":
+					return svc.journal.AppendCtx(context.Background(), journalRec{T: "txn", Entry: &Entry{ID: "en_guard"}})
+				case "idem":
+					return svc.idem.Put(idemRec{ClientID: "guard-idem-0001"})
+				case "idem-final":
+					_, ok := svc.idem.PutIfNoResponse(idemRec{ClientID: "guard-idem-0001"})
+					if !ok {
+						return accounts.ErrUnauthorized
+					}
+					return nil
+				case "feed":
+					_, err := svc.feed.Append(FeedItem{Key: "guard-feed"})
+					return err
+				case "photo":
+					_, err := svc.photos.save([]byte("new"))
+					return err
+				case "photo-index":
+					return svc.photos.appendIdx(photoMeta{ID: "ph_new"})
+				case "photo-remove":
+					svc.photos.remove([]string{photo})
+					return nil
+				case "photo-prune":
+					svc.photos.prune(-time.Hour)
+					return nil
+				case "consumer":
+					return svc.consumerWrite(context.Background(), func() error { return svc.local.db.SetLocalMeta(context.Background(), "guard-key", "value") })
+				}
+				panic("unlisted writer")
+			}
+			err := write()
+			if name != "photo-remove" && name != "photo-prune" && err == nil {
+				t.Fatal("writer accepted no guard")
+			}
+			if after := accountDataSnapshot(t, svc); before != after {
+				t.Fatal("unguarded write changed account")
+			}
+			f.ownerWrite(t, svc, write)
+			if after := accountDataSnapshot(t, svc); before == after {
+				t.Fatal("guarded control wrote nothing")
+			}
+		})
+	}
+}
+
+// Inventory every exported SQL entry point, including the unreachable writers.
+// A new entry point must be classified before account startup can be approved.
+func TestC6SQLWriterInventory(t *testing.T) {
+	classes := map[string]string{}
+	for class, names := range map[string]string{
+		"account phase":                  "CommitLocal SetLocalMeta RegisterMetric UpsertButton UpsertWorkoutButton UpsertWorkout UpsertWeight DeleteWorkoutButton DeleteWorkout DeleteWeight",
+		"startup owner":                  "Close",
+		"export request lease":           "Backup",
+		"disabled remote or shadow":      "ImportLocal BeginLocalExport UncertainLocalExport RejectLocalExport ConflictLocalExport FailLocalExport AckLocalExport RecordExportAttempt InsertRowWithOutbox UpsertImportedRow MarkExportDone PutIdem RemoveUnconfirmedShadowRow PutShadowRow MirrorLegacy NoteShadowWrite Import",
+		"not wired into account profile": "AdmitTurn CommitTurn FailTurn CompleteTurnProjection CreatePlan ConsumePlan DeleteButton",
+		"read":                           "GetTurn ListAcceptedTurns GetTurnReceipt PendingTurnProjections ListButtons ListWorkoutButtons ListWorkouts WorkoutsOfDate ListWeights NewestWeight PendingExports ListMetricDefinitions ListRows GetIdem LocalEvents LocalValues LocalMeta LocalExports LocalExportMayRetry LocalStatus Status RowCounts GetPlan ListPlans SelectPlan LoggedUses IntegrityCheck",
+	} {
+		for _, name := range strings.Fields(names) {
+			classes[name] = class
+		}
+	}
+	paths, err := filepath.Glob("sqlstore/*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || !fn.Name.IsExported() {
+				continue
+			}
+			recv, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			typ, ok := recv.X.(*ast.Ident)
+			if !ok || typ.Name != "Store" {
+				continue
+			}
+			if classes[fn.Name.Name] == "" {
+				t.Errorf("unlisted SQL entry point %s in %s", fn.Name, path)
+			}
+			seen[fn.Name.Name] = true
+		}
+	}
+	for name := range classes {
+		if !seen[name] {
+			t.Errorf("stale writer inventory entry %s", name)
+		}
+	}
+}
+
+func consumerRegistrations(t *testing.T) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "consumer_routes.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patterns []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "HandleFunc" {
+			return true
+		}
+		lit, ok := call.Args[0].(*ast.BasicLit)
+		if !ok {
+			t.Fatal("dynamic consumer route")
+		}
+		pattern, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patterns = append(patterns, pattern)
+		return true
+	})
+	sort.Strings(patterns)
+	return patterns
+}
+
+func TestC6SQLWriterCallSites(t *testing.T) {
+	allowed := map[string]string{
+		"CommitLocal":    "initLocal",
+		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals",
+		"RegisterMetric": "consumerPutGoals", "UpsertButton": "consumerPutButton",
+		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",
+		"UpsertWeight": "consumerPostWeight", "DeleteWorkoutButton": "consumerDeleteWorkoutButton",
+		"DeleteWorkout": "consumerDeleteWorkout", "DeleteWeight": "consumerDeleteWeight",
+	}
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				callers, tracked := allowed[sel.Sel.Name]
+				if !tracked {
+					return true
+				}
+				for _, caller := range strings.Fields(callers) {
+					if caller == fn.Name.Name {
+						return true
+					}
+				}
+				t.Errorf("unreviewed SQL writer call: %s calls %s in %s", fn.Name, sel.Sel, path)
+				return true
+			})
+		}
+	}
+}
+
+func TestC6FileWriterCallSites(t *testing.T) {
+	// Every caller either runs in an account phase or belongs to the disabled owner profile.
+	allowed := map[string]string{
+		"feed.Append":          "appendEntryFeed appendMutationFeed appendUserFeed failureNotice recalCoachLine",
+		"idem.Put":             "applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog",
+		"idem.PutIfNoResponse": "storeFinalOnce",
+		"journal.Append":       "Start chatFinish chatSweep compensate failOp markDone postOp questionFinish questionSweep reconcileOp repairMoves",
+		"journal.AppendCtx":    "applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog handleSpreadCreate recalApplyItem turnItems turnMove turnRelog",
+		"photos.save":          "chatAccept handleLog", "photos.remove": "chatAccept handleLog", "photos.prune": "Start loop withAccountWrites",
+		"photos.appendIdx": "",
+	}
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				store, ok := sel.X.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				key := store.Sel.Name + "." + sel.Sel.Name
+				callers, tracked := allowed[key]
+				if !tracked {
+					return true
+				}
+				for _, caller := range strings.Fields(callers) {
+					if caller == fn.Name.Name {
+						return true
+					}
+				}
+				t.Errorf("unreviewed writer call: %s calls %s in %s", fn.Name, key, path)
+				return true
+			})
+		}
+	}
+}
+
+func TestC6OwnerContextCannotOutliveCommit(t *testing.T) {
+	f := newAccountFixture(t)
+	var expired context.Context
+	err := AccountOwnerCommit(context.Background(), f.h.lifecycle, f.b.ID, func(ctx context.Context) error { expired = ctx; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ctx := range []context.Context{context.Background(), expired} {
+		wrote := false
+		if err := AccountCommit(ctx, func(context.Context) error { wrote = true; return nil }); err == nil || wrote {
+			t.Fatal("expired or absent owner guard accepted")
+		}
+		_, err := New(Options{AccountID: f.b.ID, StartupContext: ctx})
+		if !errors.Is(err, accounts.ErrUnauthorized) {
+			t.Fatal("unguarded initialization", err)
+		}
+	}
+	for _, kind := range []string{"owner", "telegram"} {
+		if lease, err := f.h.lifecycle.Begin(context.Background(), f.b.ID, "principal:"+kind); err == nil {
+			lease.Done()
+			t.Fatal("token API accepted principal sentinel")
+		}
+	}
+	if lease, err := f.h.lifecycle.BeginPrincipal(context.Background(), f.b.ID, "telegram", 0); err == nil {
+		lease.Done()
+		t.Fatal("Telegram accepted without stored generation")
+	}
+}
+
+func TestC6LocalWriterInventory(t *testing.T) {
+	inventory := map[string]string{
+		"Journal":    "apply write Append AppendCtx Ident Close Entry Item Op ItemOps Revision NonTerminal DoneRowsFor Entries Ops FailedEntries anyFailedOriginalLocked PairUndo OriginalFailed Fraction Fractions Spread Spreads",
+		"Idem":       "Get Put PutIfNoResponse Close",
+		"Feed":       "index Append Page HasKey HasEntry HasNotice Close",
+		"photoStore": "save appendIdx path prune remove",
+	}
+	guarded := map[string]bool{"Journal.AppendCtx": true, "Idem.Put": true, "Idem.PutIfNoResponse": true, "Feed.Append": true,
+		"photoStore.save": true, "photoStore.appendIdx": true, "photoStore.prune": true, "photoStore.remove": true}
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil {
+				continue
+			}
+			ptr, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			typ, ok := ptr.X.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			methods, tracked := inventory[typ.Name]
+			if !tracked {
+				continue
+			}
+			found := false
+			for _, name := range strings.Fields(methods) {
+				found = found || name == fn.Name.Name
+			}
+			if !found {
+				t.Errorf("unlisted local store entry point %s.%s", typ.Name, fn.Name)
+			}
+			if guarded[typ.Name+"."+fn.Name.Name] {
+				hasGuard := false
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if ok && sel.Sel.Name == "guard" {
+						hasGuard = true
+					}
+					return true
+				})
+				if !hasGuard {
+					t.Errorf("writer lost its guard: %s.%s", typ.Name, fn.Name)
+				}
+			}
+		}
 	}
 }

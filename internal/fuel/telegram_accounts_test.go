@@ -945,3 +945,71 @@ func TestTelegramAccountsDuplicateGuardIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestTelegramAccountsRealServiceLease(t *testing.T) {
+	for _, scenario := range []string{"linked", "relinked", "disabled", "disable-enable"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAccountFixture(t)
+			ctx := context.Background()
+			code, err := f.store.CreateLinkCode(ctx, f.a.ID, accounts.PurposeTelegram)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.RedeemTelegramCode(ctx, code, tgJoe); err != nil {
+				t.Fatal(err)
+			}
+			api := newFakeTG(t)
+			b, err := NewTelegramAccountsBot(TelegramOptions{Token: tgTok, StateDir: f.cfg.AccountsRoot, API: "http://telegram.test", Client: api.client, DisableGauges: true, Now: func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) }}, f.h.TelegramOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			message := telegramMessage(tgJoe, 1, "meal")
+			message.Date = time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC).Unix()
+			telegramAccept(t, b, 1, message)
+			jobs, err := b.pending(ctx)
+			if err != nil || len(jobs) != 1 {
+				t.Fatal("job missing", err)
+			}
+			if scenario == "relinked" {
+				code, err := f.store.CreateLinkCode(ctx, f.b.ID, accounts.PurposeTelegram)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.RedeemTelegramCode(ctx, code, tgJoe); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "disabled" || scenario == "disable-enable" {
+				if err := f.h.lifecycle.Disable(ctx, f.a.ID); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "disable-enable" {
+					if err := f.h.lifecycle.Enable(ctx, f.a.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if !b.execute(ctx, jobs[0]) {
+				t.Fatal("job did not finish")
+			}
+			if scenario == "disabled" || scenario == "disable-enable" {
+				return
+			}
+			svc, release := f.service(t, f.a.ID)
+			defer release()
+			if len(svc.journal.Entries()) != 1 {
+				t.Fatal("accepted job did not stay with A")
+			}
+			other, releaseOther := f.service(t, f.b.ID)
+			defer releaseOther()
+			if len(other.journal.Entries()) != 0 {
+				t.Fatal("job moved to B after relink")
+			}
+			u, err := f.store.GetUsage(ctx, f.a.ID, time.Now().UTC().Format("2006-01-02"))
+			if err != nil || u.Turns != 1 {
+				t.Fatalf("Telegram quota: %+v %v", u, err)
+			}
+		})
+	}
+}

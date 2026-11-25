@@ -208,6 +208,7 @@ type journalRec struct {
 // Everything else (entry status, fraction state, idempotency) is derived from
 // it on startup replay.
 type Journal struct {
+	guard        func() error
 	publishLocal func(journalRec)
 	local        func(context.Context, *journalRec) error
 	shadow       func(int64, []byte)
@@ -462,6 +463,11 @@ func (j *Journal) Append(r journalRec) error { return j.AppendCtx(context.Backgr
 // AppendCtx is Append with the request deadline checked AFTER the lock is
 // held, immediately before the write: an expired request writes nothing.
 func (j *Journal) AppendCtx(ctx context.Context, r journalRec) error {
+	if j.guard != nil {
+		if err := j.guard(); err != nil {
+			return err
+		}
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.broken != nil {
@@ -706,6 +712,7 @@ const idemRetention = 7 * 24 * time.Hour
 
 // Idem is the idempotency store (spec section 6).
 type Idem struct {
+	guard  func() error
 	local  func([]byte) error
 	shadow func([]byte)
 	putMu  sync.Mutex // serializes PutIfNoResponse
@@ -773,6 +780,11 @@ func (s *Idem) Get(clientID string) (idemRec, bool) {
 }
 
 func (s *Idem) Put(r idemRec) error {
+	if s.guard != nil {
+		if err := s.guard(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, err := json.Marshal(r)
@@ -810,6 +822,11 @@ func sameRequest(a, b idemRec) bool {
 // PutIfNoResponse stores rec unless the client_id already has a final
 // response (atomic check and write); it returns the record that holds.
 func (s *Idem) PutIfNoResponse(rec idemRec) (idemRec, bool) {
+	if s.guard != nil {
+		if s.guard() != nil {
+			return idemRec{}, false
+		}
+	}
 	s.mu.Lock()
 	if cur, ok := s.recs[rec.ClientID]; ok && len(cur.Response) > 0 && sameRequest(*cur, rec) {
 		out := *cur
@@ -871,6 +888,7 @@ type FeedItem struct {
 
 // Feed is the append-only conversation store.
 type Feed struct {
+	guard  func() error
 	local  func([]byte) error
 	shadow func([]byte)
 	mu     sync.Mutex
@@ -919,6 +937,11 @@ func OpenFeed(path string) (*Feed, error) {
 }
 
 func (fd *Feed) Append(it FeedItem) (FeedItem, error) {
+	if fd.guard != nil {
+		if err := fd.guard(); err != nil {
+			return it, err
+		}
+	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if fd.broken {

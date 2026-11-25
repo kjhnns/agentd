@@ -189,6 +189,16 @@ func (l *Lifecycle) State(ctx context.Context, accountID string) (LifecycleState
 
 func (l *Lifecycle) authorize(ctx context.Context, accountID, tokenID string) (int64, error) {
 	var generation int64
+	if tokenID == "principal:telegram" || tokenID == "principal:owner" {
+		err := l.store.read.QueryRowContext(ctx, `SELECT coalesce(c.generation, 1)
+			FROM accounts a LEFT JOIN account_lifecycle c ON c.account_id = a.id
+			JOIN lifecycle_owner o ON o.id = 1
+			WHERE a.id = ? AND a.status = 'active' AND coalesce(c.cleanup_pending, 0) = 0 AND o.epoch = ?`, accountID, l.epoch).Scan(&generation)
+		if err != nil {
+			return 0, ErrUnauthorized
+		}
+		return generation, nil
+	}
 	err := l.store.read.QueryRowContext(ctx, `SELECT coalesce(c.generation, 1)
 		FROM accounts a JOIN tokens t ON t.account_id = a.id
 		LEFT JOIN account_lifecycle c ON c.account_id = a.id
@@ -218,13 +228,25 @@ type Lease struct {
 // Begin rechecks the original token under the account lock.
 // The lease retains no lock during model work. Commit takes the lock again.
 func (l *Lifecycle) Begin(ctx context.Context, accountID, tokenID string) (*Lease, error) {
+	if tokenID == "principal:owner" || tokenID == "principal:telegram" {
+		return nil, ErrUnauthorized
+	}
 	return l.begin(ctx, accountID, tokenID, 0)
+}
+
+// BeginPrincipal admits trusted owner or Telegram work without a token.
+// Telegram recovery must pass the generation stored when the job was accepted.
+func (l *Lifecycle) BeginPrincipal(ctx context.Context, accountID, kind string, generation int64) (*Lease, error) {
+	if (kind != "owner" && kind != "telegram") || generation < 0 || (kind == "telegram" && generation == 0) {
+		return nil, ErrUnauthorized
+	}
+	return l.begin(ctx, accountID, "principal:"+kind, generation)
 }
 
 // BeginGeneration rejects durable work accepted in a different generation.
 // Use the stored generation on recovery; never substitute the current value.
 func (l *Lifecycle) BeginGeneration(ctx context.Context, accountID, tokenID string, generation int64) (*Lease, error) {
-	if generation <= 0 {
+	if generation <= 0 || tokenID == "principal:owner" || tokenID == "principal:telegram" {
 		return nil, ErrUnauthorized
 	}
 	return l.begin(ctx, accountID, tokenID, generation)
