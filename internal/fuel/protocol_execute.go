@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -454,10 +455,8 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		return turnproto.Context{}, err
 	}
 	v := turnproto.Context{ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: c.Turn.ReceivedAt.In(loc).Format("2006-01-02"), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Selectors: map[string]turnproto.Selector{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}, MoreTargets: map[string]bool{}}
-	if c.Goals.Document != nil {
-		for _, m := range c.Goals.Document.Metrics {
-			v.Metrics[m.ID] = turnproto.Metric{Unit: m.Unit, Describe: m.Describe, Active: true}
-		}
+	for _, m := range c.Goals.Metrics {
+		v.Metrics[m.ID] = turnproto.Metric{Unit: m.Unit, Describe: m.Describe, Active: m.Active}
 	}
 	entryIDs := map[string]string{}
 	for _, day := range c.Days.Items {
@@ -484,7 +483,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 				}
 				_ = protocolCopyJSON(base, &pi.Base.Levers)
 				bm, _, _ := groupBase(g)
-				pi.Share = shareOf(g, g.c.effective(), bm)
+				pi.Share = protocolGroupShare(g, bm)
 			}
 			v.Items[it.ItemID] = pi
 			entryIDs[it.ItemID] = it.EntryID
@@ -573,7 +572,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		addDuplicate(d)
 	}
 	for _, t := range c.Duplicates.Telegram.Items {
-		if len(t.Items) == 0 && (t.Outcome == "pending" || t.Outcome == StatusPending || strings.TrimSpace(t.Text) == "") {
+		if t.Outcome == "pending" || t.Outcome == StatusPending || len(t.Items) == 0 && strings.TrimSpace(t.Text) == "" {
 			v.DuplicateSets = append(v.DuplicateSets, turnproto.DuplicateSet{Complete: true, Unresolved: true})
 		}
 		for _, d := range t.Items {
@@ -595,29 +594,64 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 	return v, nil
 }
 
-func protocolFloat(v float64) *float64 { return &v }
-
-func protocolRejectUnstoredMetrics(f turnproto.Food) error {
-	// Refuse values until local_values.raw and food_rows.data retain the
-	// additive keys sugar_g (number or null) and custom (ID to number or null).
-	// Original rows store absolutes. Fix, undo and revision rows store deltas.
-	// Revision rows also need absolute sugar_g and custom inside both
-	// recalibrated.from and recalibrated.to to preserve the new revision base.
-	// Move and relog originals copy effective values. Journal items need the
-	// same sugar_g and custom keys. Saved spread dishes need per_unit.sugar_g
-	// and custom in their journal payload. Frozen plans already retain them.
-	// Legacy macrosFromData, groupBase, reduceLevers, dayItems, recentScan and
-	// viewItem must ignore these keys. Consumer readers must retain unknowns,
-	// sum deltas and use revision bases before this refusal can be removed.
-	if f.SugarG != nil {
-		return errors.New("protocol: sugar needs a consumer metric row projection")
+// protocolGroupShare retains shares for items with only custom metric amounts.
+func protocolGroupShare(g *group, base Macros) float64 {
+	share := shareOf(g, g.c.effective(), base)
+	_, portion, volume := groupBase(g)
+	if !hasItemMetrics(g.rows) || portion != nil || volume != nil {
+		return share
 	}
-	for _, v := range f.Custom {
-		if v != nil {
-			return errors.New("protocol: custom values need a consumer metric row projection")
+	for _, key := range []string{"kcal", "protein_g", "carbs_g", "fat_g", "volume_ml"} {
+		if value := base.Get(key); value.OK && value.V > 0 {
+			return share
 		}
 	}
+	for i := len(g.rows) - 1; i >= 0; i-- {
+		if value, ok := ItemMetricValue(g.rows[i].Data, "share_after"); ok && value > 0 && value <= 4 {
+			return value
+		}
+	}
+	return share
+}
+
+func protocolFloat(v float64) *float64 { return &v }
+
+// protocolRejectUnstoredMetrics limits writers without metric integration.
+// Saved dish templates lack per-unit metric storage. Moves lack metric copying.
+// Full revisions and recalibrations lack metric revision metadata in their writers.
+// Protocol proportional fixes add metric deltas to the supported row reducer.
+// Adds, relogs, undo and frozen plans retain metrics, including custom precision.
+func protocolRejectUnstoredMetrics(f turnproto.Food, operation ...string) error {
+	if len(operation) == 0 || !protocolOneOf(operation[0], "save_dishes", "move", "revised", "recalibrate") {
+		return nil
+	}
+	known := f.SugarG != nil
+	for _, v := range f.Custom {
+		known = known || v != nil
+	}
+	if known {
+		return fmt.Errorf("protocol: %s metric writer is not integrated", operation[0])
+	}
 	return nil
+}
+
+func protocolFoodMetrics(f turnproto.Food) ItemMetrics {
+	return ItemMetrics{SugarG: f.SugarG, Custom: f.Custom}
+}
+
+// protocolMetricDelta preserves unknowns and does not round custom values.
+func protocolMetricDelta(before, after ItemMetrics) ItemMetrics {
+	out := ItemMetrics{Custom: map[string]*float64{}}
+	if before.SugarG != nil && after.SugarG != nil {
+		out.SugarG = protocolFloat(*after.SugarG - *before.SugarG)
+	}
+	for id, value := range after.Custom {
+		out.Custom[id] = nil
+		if old := before.Custom[id]; old != nil && value != nil {
+			out.Custom[id] = protocolFloat(*value - *old)
+		}
+	}
+	return out
 }
 
 func protocolAddAt(w turnproto.When, t ProtocolTurn) (time.Time, error) {
@@ -661,6 +695,8 @@ func protocolEffectiveFood(g *group, want turnproto.Food) turnproto.Food {
 	base, _, _ := groupBase(g)
 	got.PortionG, got.VolumeML = amountsAfter(g, m, base)
 	_ = protocolCopyJSON(protocolNutrients(m), &got.Nutrients)
+	metrics := itemMetricsForGroup(g)
+	got.SugarG, got.Custom = metrics.SugarG, metrics.Custom
 	ls := reduceLevers(g)
 	l := Levers{}
 	for i, p := range l.ptrs() {
@@ -674,7 +710,7 @@ func protocolEffectiveFood(g *group, want turnproto.Food) turnproto.Food {
 }
 
 func protocolSameFood(a, b turnproto.Food) bool {
-	// Row format does not retain estimation evidence, food class or custom nulls.
+	// Row format does not retain estimation evidence or food class.
 	a.ScaleG = nil
 	b.ScaleG = nil
 	a.StapleKey = nil
@@ -685,8 +721,25 @@ func protocolSameFood(a, b turnproto.Food) bool {
 	b.FoodClass = ""
 	a.Assumption = ""
 	b.Assumption = ""
+	// Missing custom values and explicit nulls both mean unknown.
+	custom := map[string]bool{}
+	for id := range a.Custom {
+		custom[id] = true
+	}
+	for id := range b.Custom {
+		custom[id] = true
+	}
+	for id := range custom {
+		if !protocolSameMetric(a.Custom[id], b.Custom[id]) {
+			return false
+		}
+	}
 	a.Custom = nil
 	b.Custom = nil
+	if !protocolSameMetric(a.SugarG, b.SugarG) {
+		return false
+	}
+	a.SugarG, b.SugarG = nil, nil
 	empty := func(l *turnproto.LegacyLevers) bool {
 		return l == nil || reflect.DeepEqual(*l, turnproto.LegacyLevers{})
 	}
@@ -697,6 +750,20 @@ func protocolSameFood(a, b turnproto.Food) bool {
 		b.Levers = nil
 	}
 	return reflect.DeepEqual(a, b)
+}
+
+// protocolSameMetric allows floating-point roundoff from adding correction deltas.
+// It never quantizes stored values or equates unknown with zero.
+func protocolSameMetric(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if *a == *b {
+		return true
+	}
+	largest := math.Max(math.Abs(*a), math.Abs(*b))
+	ulp := math.Nextafter(largest, math.Inf(1)) - largest
+	return math.Abs(*a-*b) <= 8*ulp
 }
 
 func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b ProtocolContextResult, n *turnproto.Normalized, r turnproto.Result, answer turnproto.Answer) (sqlstore.TurnCommit, ProtocolReceipt, journalRec, error) {
@@ -811,7 +878,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			sp := Spread{ID: "sp_" + randHex(8), CreatedAt: at, Title: intent.Spread.Title, PhotoIDs: intent.Spread.PhotoIDs, EntryID: &entry.ID}
 			for _, dish := range intent.Spread.Dishes {
 				f := turnproto.Food{Nutrients: dish.Dish.PerUnit, Custom: dish.Dish.Custom}
-				if err := protocolRejectUnstoredMetrics(f); err != nil {
+				if err := protocolRejectUnstoredMetrics(f, "save_dishes"); err != nil {
 					return fail(err)
 				}
 				var d Dish
@@ -858,6 +925,10 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					return fail(err)
 				}
 				it = Item{SpreadItem: mi.spread, ID: newID("it_"), EntryID: entry.ID, Date: localEntry.Date, Name: mi.Item, PortionG: mi.PortionG, Basis: mi.PortionBasis, Kind: mi.Kind, Orig: macrosFromData(data), EatenAt: localEntry.EatenAt, levers: mi.Levers.vals(), brew: mi.Levers.brew()}
+			}
+			it.ItemMetrics = protocolFoodMetrics(ni.Item.Food)
+			if err := it.ItemMetrics.validate(ni.Item.Food.CarbsG); err != nil {
+				return fail(err)
 			}
 			photoRef := strings.Join(ni.Item.PhotoIDs, ",")
 			if intent.Kind == turnproto.RelogKind && ni.Source.Kind != "plan" {
@@ -918,10 +989,13 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			var op *Op
 			switch intent.Kind {
 			case turnproto.FixKind:
-				if err := protocolRejectUnstoredMetrics(m.After.Food); err != nil {
+				if err := protocolRejectUnstoredMetrics(m.After.Food, m.Change.Form); err != nil {
 					return fail(err)
 				}
 				if m.Change.Form == "revised" {
+					if err := protocolRejectUnstoredMetrics(m.Before.Food, "revised"); err != nil {
+						return fail(err)
+					}
 					var revised ModelRevised
 					if err := protocolCopyJSON(m.After.Food, &revised); err != nil {
 						return fail(err)
@@ -933,6 +1007,24 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					op, ae = s.absoluteCorrection(it, days[it.Date], tgt, "fix", nil)
 					if ae != nil {
 						return fail(fmt.Errorf("protocol: legacy fix rejected: %v", ae))
+					}
+				}
+				if m.Change.Form != "revised" {
+					beforeMetrics, afterMetrics := protocolFoodMetrics(before), protocolFoodMetrics(m.After.Food)
+					if op == nil && !reflect.DeepEqual(beforeMetrics, afterMetrics) {
+						zero := g.c.effective()
+						for _, value := range zero.fields() {
+							if value.OK {
+								*value = known(0)
+							}
+						}
+						created := s.newCorrectionOp(it, requiredKnown(zero), "fix", nil)
+						leverScaleDeltas(reduceLevers(g), m.After.Share).putInto(created.Data)
+						created.Data["share_after"] = math.Round(m.After.Share*1000) / 1000
+						op = &created
+					}
+					if op != nil {
+						protocolMetricDelta(beforeMetrics, afterMetrics).putInto(op.Data)
 					}
 				}
 				if op != nil {
@@ -956,11 +1048,15 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 				change.After = &got
 			case turnproto.RemoveKind, turnproto.MoveKind:
 				undo := s.newCorrectionOp(it, requiredKnown(g.c.cancel()), "undo", nil)
+				itemMetricsForGroup(g).scale(-1).putInto(undo.Data)
 				leverCancel(reduceLevers(g)).putInto(undo.Data)
 				if isExternalKey(it.ID) {
 					s.deterministicOp(&undo, "op_undo_"+strings.TrimPrefix(it.ID, "v:"))
 				}
 				if intent.Kind == turnproto.MoveKind {
+					if err := protocolRejectUnstoredMetrics(before, "move"); err != nil {
+						return fail(err)
+					}
 					if m.After.When.Date == it.Date {
 						if !reflect.DeepEqual(m.After.When.Time, m.Before.When.Time) {
 							return fail(errors.New("protocol: legacy move cannot change the time within the same day"))
@@ -1135,6 +1231,9 @@ func protocolGroupName(g *group) string {
 type protocolLockedGoals struct{ reader *ProtocolServiceReader }
 
 func (r protocolLockedGoals) ProtocolGoals(ctx context.Context, date string) (ProtocolGoalsData, error) {
+	if r.reader.Service.o.Consumer {
+		return r.reader.ProtocolGoals(ctx, date)
+	}
 	if _, err := os.Stat(filepath.Join(r.reader.Service.o.StateDir, "goals.json")); !errors.Is(err, os.ErrNotExist) {
 		return r.reader.ProtocolGoals(ctx, date)
 	}

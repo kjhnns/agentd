@@ -538,25 +538,45 @@ func TestProtocolRecoveryPreservesOtherRequest(t *testing.T) {
 }
 
 func TestProtocolFailedReplyProjectionResumes(t *testing.T) {
-	for _, interrupted := range []bool{false, true} {
-		t.Run(fmt.Sprint(interrupted), func(t *testing.T) {
+	for _, stream := range []string{"", "journal", "feed", "idem"} {
+		t.Run(stream, func(t *testing.T) {
 			h := newConsumerHarness(t)
+			interrupted := stream != ""
+			db, err := sql.Open("sqlite", h.svc.o.StorePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
 			calls := 0
 			req := ProtocolTurnRequest{Request: executorRequest(h, "failed-projection", "meal")}
 			req.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
 				calls++
-				h.svc.feed.mu.Lock()
-				h.svc.feed.broken = interrupted
-				h.svc.feed.mu.Unlock()
+				if interrupted {
+					_, err := db.Exec("CREATE TRIGGER fail_projection BEFORE INSERT ON local_events WHEN NEW.stream = '" + stream + "' BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END")
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				return json.RawMessage(`{`), TransportUsage{}, nil
 			})
 			first, err := RunProtocolTurn(context.Background(), h.svc, req)
 			if (err != nil) != interrupted {
 				t.Fatalf("first error %v", err)
 			}
-			h.svc.feed.mu.Lock()
-			h.svc.feed.broken = false
-			h.svc.feed.mu.Unlock()
+			if interrupted {
+				if _, ok := h.svc.journal.Entry(first.TurnID); ok || len(h.svc.feed.items) != 1 {
+					t.Fatal("failed projection partially published")
+				}
+				for _, name := range []string{"journal", "idem"} {
+					events, err := h.svc.local.db.LocalEvents(context.Background(), name)
+					if err != nil || len(events) != 0 {
+						t.Fatalf("failed projection wrote %s: %d %v", name, len(events), err)
+					}
+				}
+				if _, err := db.Exec("DROP TRIGGER fail_projection"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			h.clk.Add(time.Minute)
 			out, err := RunProtocolTurn(context.Background(), h.svc, req)
 			if err != nil || out.State != sqlstore.TurnFailed || calls != 1 || len(h.svc.journal.Ops()) != 0 {
@@ -567,6 +587,48 @@ func TestProtocolFailedReplyProjectionResumes(t *testing.T) {
 			}
 			if len(h.svc.feed.items) != 2 || !h.svc.feed.HasKey("r:"+out.TurnID) {
 				t.Fatal("failed reply missing or duplicated")
+			}
+		})
+	}
+}
+
+func TestProtocolFailureProjectionGuard(t *testing.T) {
+	for _, allowed := range []bool{false, true} {
+		t.Run(fmt.Sprint(allowed), func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation { return nil }, &calls)
+			result, err := e.Execute(context.Background(), executorRequest(h, "guard-failure", "meal"))
+			if err != nil || result.State != sqlstore.TurnFailed {
+				t.Fatalf("%+v %v", result, err)
+			}
+			out := ProtocolTurnResponse{TurnID: result.TurnID, Log: LogResponse{EntryID: result.TurnID, Status: StatusFailed, Snapshot: Snapshot{Date: h.svc.today()}}}
+			out.LogJSON, _ = json.Marshal(out.Log)
+			denied := errors.New("revoked lease")
+			guardCalls := 0
+			e.Guard = func(ctx context.Context, fn func() error) error {
+				guardCalls++
+				if !allowed {
+					return denied
+				}
+				return fn()
+			}
+			err = e.projectProtocolFailure(context.Background(), &out)
+			if guardCalls != 1 || (!allowed && !errors.Is(err, denied)) || allowed && err != nil {
+				t.Fatal("guard", guardCalls, err)
+			}
+			for _, stream := range []string{"journal", "feed", "idem"} {
+				events, err := h.svc.local.db.LocalEvents(context.Background(), stream)
+				want := 0
+				if stream == "feed" {
+					want++
+				}
+				if allowed {
+					want++
+				}
+				if err != nil || len(events) != want {
+					t.Fatalf("%s events %d want %d: %v", stream, len(events), want, err)
+				}
 			}
 		})
 	}
