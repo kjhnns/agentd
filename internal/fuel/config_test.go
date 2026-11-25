@@ -44,3 +44,51 @@ func TestDaemonConfig(t *testing.T) {
 		t.Fatal("ResolveSecret")
 	}
 }
+
+func TestTurnProtocolConfigGate(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw      string
+		enabled, valid bool
+	}{
+		{"default", "", false, true},
+		{"explicit off", "turn_protocol_enabled = false", false, true},
+		{"no consumer", "turn_protocol_enabled = true", true, false},
+		{"local alone", "turn_protocol_enabled = true\nstore_mode = \"local\"", true, true},
+		{"account", "turn_protocol_enabled = true\naccounts_enabled = true\naccounts_root = \"/tmp/fuel-account-test\"\napple_audience = \"fuel\"\napple_team_id = \"team\"\napple_key_id = \"key\"\napple_private_key = \"secret\"", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseDaemonConfig([]byte(tc.raw))
+			if (err == nil) != tc.valid {
+				t.Fatal(err)
+			}
+			if err == nil && cfg.TurnProtocolEnabled != tc.enabled {
+				t.Fatal(cfg.TurnProtocolEnabled)
+			}
+		})
+	}
+}
+
+func TestTurnProtocolOptionsGate(t *testing.T) {
+	for _, mode := range []string{"valid", "consumer", "local", "transport", "provider", "model", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			opts := Options{Token: "test", DisableRemote: true, Model: &fakeModel{}, FoodVar: "Food", BodyVar: "Body", StateDir: t.TempDir(), Consumer: true, StoreMode: "local", TurnProtocolEnabled: true, ProtocolProvider: "fake", ProtocolModel: "test", ProtocolTransport: protocolTransportFunc(nil)}
+			switch mode {
+			case "consumer":
+				opts.Consumer = false
+			case "local":
+				opts.StoreMode = "off"
+			case "transport":
+				opts.ProtocolTransport = nil
+			case "provider":
+				opts.ProtocolProvider = ""
+			case "model":
+				opts.ProtocolModel = ""
+			case "disabled":
+				opts.TurnProtocolEnabled, opts.Consumer, opts.ProtocolTransport = false, false, nil
+			}
+			if err := opts.Validate(); (err == nil) != (mode == "valid" || mode == "disabled") {
+				t.Fatal(err)
+			}
+		})
+	}
+}

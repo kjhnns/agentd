@@ -3,12 +3,18 @@ package fuel
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/accounts"
 )
 
-// ErrTelegramLinkTransactions keeps startup closed until the accounts API is atomic.
+// ErrTelegramLinkTransactions rejects an adapter without command transactions.
 var ErrTelegramLinkTransactions = errors.New("accounts Lifecycle lacks ExecuteTelegramCommand(ctx, updateID, userID, name, code, accountID, version) (string, error): link changes and command receipts need one transaction under user and account locks")
 
 // The coordinator must replay receipts before checking expired codes or old links.
@@ -18,27 +24,24 @@ type telegramCommandTransactions interface {
 }
 
 type accountTelegramLinks struct {
-	reads    *sql.DB
-	commands telegramCommandTransactions
+	lifecycle *accounts.Lifecycle
+	commands  telegramCommandTransactions
 }
 
-// TelegramLinks refuses an accounts implementation without atomic command receipts.
+// TelegramLinks uses the owner's atomic command receipts and link checks.
 func (a *AccountHandler) TelegramLinks() (TelegramLinkStore, error) {
-	commands, ok := any(a.lifecycle).(telegramCommandTransactions)
-	if !ok {
-		return nil, ErrTelegramLinkTransactions
-	}
-	return &accountTelegramLinks{reads: a.reads, commands: commands}, nil
+	return &accountTelegramLinks{lifecycle: a.lifecycle, commands: a.lifecycle}, nil
 }
 
 func (s *accountTelegramLinks) ResolveTelegramLink(ctx context.Context, userID int64) (TelegramLink, error) {
-	var link TelegramLink
-	err := s.reads.QueryRowContext(ctx, `SELECT l.account_id, l.linked_at FROM telegram_links l
- JOIN accounts a ON a.id = l.account_id WHERE l.telegram_user_id = ? AND a.status = 'active'`, userID).Scan(&link.AccountID, &link.Version)
-	if err != nil || link.Version == "" {
-		return TelegramLink{}, accounts.ErrUnauthorized
+	account, version, err := s.lifecycle.LinkVersion(ctx, userID)
+	if err != nil {
+		return TelegramLink{}, err
 	}
-	return link, nil
+	if err := s.lifecycle.CheckTelegramLink(ctx, userID, account, version); err != nil {
+		return TelegramLink{}, err
+	}
+	return TelegramLink{AccountID: account, Version: version}, nil
 }
 
 func (s *accountTelegramLinks) ExecuteTelegramCommand(ctx context.Context, command TelegramCommand) (string, error) {
@@ -46,4 +49,92 @@ func (s *accountTelegramLinks) ExecuteTelegramCommand(ctx context.Context, comma
 		return "", ErrTelegramLinkTransactions
 	}
 	return s.commands.ExecuteTelegramCommand(ctx, command.UpdateID, command.UserID, command.Name, command.Code, command.Link.AccountID, command.Link.Version)
+}
+
+// ProtocolPendingTelegram reads unfinished food jobs without taking the queue writer.
+func (a *AccountHandler) ProtocolPendingTelegram(ctx context.Context, accountID string) (ProtocolCollection[ProtocolTelegramTurn], error) {
+	out := protocolCollection([]ProtocolTelegramTurn{})
+	queuePath := filepath.Join(a.cfg.AccountsRoot, "telegram-accounts.sqlite")
+	if _, err := os.Stat(queuePath); errors.Is(err, os.ErrNotExist) && !a.cfg.TelegramEnabled {
+		return out, nil
+	} else if err != nil {
+		return out, err
+	}
+	if _, err := accounts.AccountDir(a.cfg.AccountsRoot, accountID); err != nil {
+		return out, err
+	}
+	svc, release, err := a.registry.Acquire(ctx, accountID)
+	if err != nil {
+		return out, err
+	}
+	defer release()
+	s, ok := svc.(*Service)
+	if !ok {
+		return out, accounts.ErrInvalid
+	}
+	loc := time.UTC
+	if targets, err := s.loadTargets(); err != nil {
+		return out, err
+	} else {
+		loc = targets.loc
+	}
+	if doc, _, err := s.consumerGoals(ctx); err != nil {
+		return out, err
+	} else if doc != nil && doc.TZ != "" {
+		loc, err = time.LoadLocation(doc.TZ)
+		if err != nil {
+			return out, err
+		}
+	}
+	u := url.URL{Scheme: "file", Path: queuePath}
+	u.RawQuery = "mode=ro"
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return out, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT job_key,messages,accepted_at,retry_at,attempts FROM telegram_jobs
+ WHERE done=0 AND terminal_at=0 AND work_done=0 AND kind='food' AND json_extract(principal,'$.account_id')=? ORDER BY id`, accountID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, accepted, retry string
+		var raw []byte
+		var attempts int
+		if err := rows.Scan(&id, &raw, &accepted, &retry, &attempts); err != nil {
+			return out, err
+		}
+		var messages []*tgMessage
+		if err := json.Unmarshal(raw, &messages); err != nil {
+			return out, err
+		}
+		at, err := time.Parse(time.RFC3339Nano, accepted)
+		if err != nil {
+			return out, err
+		}
+		effective := at
+		text := []string{}
+		for i, m := range messages {
+			if m == nil {
+				return out, accounts.ErrInvalid
+			}
+			if i == 0 && m.Date > 0 {
+				effective = time.Unix(m.Date, 0)
+			}
+			if m.Text != "" {
+				text = append(text, m.Text)
+			}
+			if m.Caption != "" {
+				text = append(text, m.Caption)
+			}
+		}
+		state := "accepted"
+		if retry != "" || attempts > 0 {
+			state = "retrying"
+		}
+		out.Items = append(out.Items, ProtocolTelegramTurn{EntryID: "telegram:" + id, MessageTime: at, EffectiveAt: effective, Date: effective.In(loc).Format("2006-01-02"), Text: strings.Join(text, "\n"), State: state, Outcome: "pending", Items: []ProtocolDuplicateItem{}})
+	}
+	return out, rows.Err()
 }

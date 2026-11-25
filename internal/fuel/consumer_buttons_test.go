@@ -198,13 +198,31 @@ func TestC7LeavesExistingResponsesUnchanged(t *testing.T) {
 	c7Request(t, h, "POST", "/fuel/workouts", `{"client_id":"unchanged","label":"Run","kcal":300,"minutes":30}`, 200)
 	c7Request(t, h, "POST", "/fuel/weights", `{"client_id":"unchanged","kg":90}`, 200)
 	for _, path := range paths {
-		t.Run(path, func(t *testing.T) {
-			var after any
-			json.Unmarshal(c7Request(t, h, "GET", path, "", 200).Body.Bytes(), &after)
-			if !reflect.DeepEqual(before[path], after) {
-				t.Fatalf("existing response changed: %v vs %v", before[path], after)
-			}
-		})
+		for _, consumer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/consumer=%v", path, consumer), func(t *testing.T) {
+				h.svc.o.Consumer = consumer
+				defer func() { h.svc.o.Consumer = true }()
+				var after any
+				json.Unmarshal(c7Request(t, h, "GET", path, "", 200).Body.Bytes(), &after)
+				if consumer && (path == "/fuel/snapshot" || path == "/fuel/day") {
+					snapshot := after.(map[string]any)
+					if path == "/fuel/day" {
+						snapshot = snapshot["snapshot"].(map[string]any)
+					}
+					if snapshot["energy"].(map[string]any)["target"] != float64(3000) {
+						t.Fatal("consumer goals missing", snapshot["energy"])
+					}
+					// Consumer snapshots now project goals; other route fields stay unchanged.
+					if path == "/fuel/snapshot" {
+						return
+					}
+					after.(map[string]any)["snapshot"] = before[path].(map[string]any)["snapshot"]
+				}
+				if !reflect.DeepEqual(before[path], after) {
+					t.Fatalf("existing response changed: %v vs %v", before[path], after)
+				}
+			})
+		}
 	}
 }
 

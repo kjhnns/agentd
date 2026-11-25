@@ -11,7 +11,6 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,7 +257,13 @@ func AccountCommit(ctx context.Context, fn func(context.Context) error) error {
 	}
 	var lease *accounts.Lease
 	var err error
-	if request.kind != "" {
+	if request.kind == "telegram" {
+		tp, ok := TelegramPrincipalFromContext(ctx)
+		if !ok {
+			return accounts.ErrUnauthorized
+		}
+		lease, err = request.lifecycle.BeginTelegram(ctx, tp.UserID, tp.AccountID, tp.LinkVersion, request.lease.Generation())
+	} else if request.kind != "" {
 		lease, err = request.lifecycle.BeginPrincipal(ctx, request.principal.AccountID, request.kind, request.lease.Generation())
 	} else {
 		lease, err = request.lifecycle.BeginGeneration(ctx, request.principal.AccountID, request.principal.TokenID, request.lease.Generation())
@@ -389,81 +394,88 @@ func (a *AccountHandler) admitOnce(ctx context.Context, id string, photo bool) e
 	if identity.ClientID == "" || identity.Hash == "" {
 		return accounts.ErrInvalid
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(a.cfg.AccountsRoot, "accounts.sqlite"))}
-	u.RawQuery = url.Values{"mode": {"rw"}, "_pragma": {"foreign_keys(ON)", "busy_timeout(5000)", "synchronous(FULL)"}, "_txlock": {"immediate"}}.Encode()
-	db, err := sql.Open("sqlite", u.String())
+	// Older receipts stay readable so switching writers never charges a replay.
+	if replay, err := a.legacyAdmission(ctx, id, identity); err != nil || replay {
+		return err
+	}
+	result, err := a.store.AdmitWithQuota(ctx, id, identity.ClientID, identity.Hash, photo, limits, day)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	switch result {
+	case accounts.New, accounts.Replay:
+		return nil
+	case accounts.Conflict:
+		return errf(409, "idempotency_conflict", false, "client_id was used for a different request")
+	case accounts.OverQuota:
+		return accounts.ErrQuota
+	default:
+		return accounts.ErrInvalid
 	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fuel_admissions (
- account_id TEXT NOT NULL REFERENCES accounts(id), client_id TEXT NOT NULL,
- request_hash TEXT NOT NULL, day TEXT NOT NULL, photo INTEGER NOT NULL, created_at TEXT NOT NULL,
- PRIMARY KEY(account_id, client_id))`); err != nil {
-		return err
+}
+
+// Legacy receipts are immutable after switching to the accounts writer.
+func (a *AccountHandler) legacyAdmission(ctx context.Context, id string, identity admissionIdentity) (bool, error) {
+	var current int
+	if err := a.reads.QueryRowContext(ctx, "SELECT count(*) FROM admissions WHERE account_id=? AND client_id=?", id, identity.ClientID).Scan(&current); err != nil {
+		return false, err
 	}
-	// Settle receipts from the earlier file format before using the SQL identity.
-	dir, err := accounts.AccountDir(a.cfg.AccountsRoot, id)
-	if err != nil {
-		return err
+	if current != 0 {
+		return false, nil
 	}
-	if raw, err := os.ReadFile(filepath.Join(dir, "admissions.json")); err == nil {
-		var receipts map[string]quotaReceipt
-		if err := json.Unmarshal(raw, &receipts); err != nil {
-			return err
+	var exists int
+	if err := a.reads.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='fuel_admissions'").Scan(&exists); err != nil {
+		return false, err
+	}
+	hash := ""
+	if exists != 0 {
+		err := a.reads.QueryRowContext(ctx, "SELECT request_hash FROM fuel_admissions WHERE account_id=? AND client_id=?", id, identity.ClientID).Scan(&hash)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
 		}
-		for client, receipt := range receipts {
-			var exists int
-			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM fuel_admissions WHERE account_id = ? AND client_id = ?", id, client).Scan(&exists); err != nil {
-				return err
+	}
+	if hash == "" {
+		dir, err := accounts.AccountDir(a.cfg.AccountsRoot, id)
+		if err != nil {
+			return false, err
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "admissions.json"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		if err == nil {
+			var receipts map[string]quotaReceipt
+			if err := json.Unmarshal(raw, &receipts); err != nil {
+				return false, err
 			}
-			if exists != 0 {
-				continue
-			}
-			if !receipt.Charged {
-				var turns int
-				if err := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT turns FROM usage WHERE account_id = ? AND day = ?), 0)", id, receipt.Day).Scan(&turns); err != nil {
-					return err
-				}
-				if turns == receipt.Before {
-					if err := chargeAdmission(ctx, tx, id, receipt.Day, receipt.Photo, receipt.Limits); err != nil {
-						return err
+			if receipt, ok := receipts[identity.ClientID]; ok {
+				if !receipt.Charged {
+					usage, err := a.store.GetUsage(ctx, id, receipt.Day)
+					if err != nil {
+						return false, err
 					}
-				} else if turns != receipt.Before+1 {
-					return errors.New("quota admission counter diverged")
+					if receipt.Hash != identity.Hash {
+						return false, errf(409, "idempotency_conflict", false, "client_id was used for a different request")
+					}
+					if usage.Turns == receipt.Before {
+						return false, nil
+					}
+					// An ambiguous old reservation needs operator reconciliation.
+					if usage.Turns != receipt.Before+1 {
+						return false, errors.New("unsettled legacy quota admission")
+					}
 				}
-			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admissions VALUES (?, ?, ?, ?, ?, ?)", id, client, receipt.Hash, receipt.Day, receipt.Photo, receipt.At.UTC().Format(time.RFC3339Nano)); err != nil {
-				return err
+				hash = receipt.Hash
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
-	var hash string
-	err = tx.QueryRowContext(ctx, "SELECT request_hash FROM fuel_admissions WHERE account_id = ? AND client_id = ?", id, identity.ClientID).Scan(&hash)
-	if err == nil {
-		if hash != identity.Hash {
-			return errf(409, "idempotency_conflict", false, "client_id was used for a different request")
-		}
-		return tx.Commit()
+	if hash == "" {
+		return false, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
+	if hash != identity.Hash {
+		return false, errf(409, "idempotency_conflict", false, "client_id was used for a different request")
 	}
-	if err := chargeAdmission(ctx, tx, id, day, photo, limits); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admissions VALUES (?, ?, ?, ?, ?, ?)", id, identity.ClientID, identity.Hash, day, photo, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return true, nil
 }
 
 func chargeAdmission(ctx context.Context, tx *sql.Tx, id, day string, photo bool, limits accounts.Limits) error {
@@ -522,4 +534,29 @@ func writeAccountFile(path string, raw []byte) error {
 		return err
 	}
 	return errors.Join(d.Sync(), d.Close())
+}
+
+// protocolJobLease survives a client disconnect and retains lifecycle cancellation.
+func protocolJobLease(ctx context.Context) (context.Context, func(), error) {
+	request, ok := ctx.Value(accountLeaseKey{}).(*requestLease)
+	if !ok {
+		return ctx, func() {}, nil
+	}
+	var lease *accounts.Lease
+	var err error
+	if request.kind == "telegram" {
+		p, ok := TelegramPrincipalFromContext(ctx)
+		if !ok {
+			return ctx, nil, accounts.ErrUnauthorized
+		}
+		lease, err = request.lifecycle.BeginTelegram(ctx, p.UserID, p.AccountID, p.LinkVersion, request.lease.Generation())
+	} else {
+		lease, err = request.lifecycle.BeginGeneration(ctx, request.principal.AccountID, request.principal.TokenID, request.lease.Generation())
+	}
+	if err != nil {
+		return ctx, nil, err
+	}
+	job := *request
+	job.lease = lease
+	return context.WithValue(lease.Context(), accountLeaseKey{}, &job), lease.Done, nil
 }

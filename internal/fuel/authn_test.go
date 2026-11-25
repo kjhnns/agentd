@@ -588,9 +588,10 @@ func TestC6SQLWriterInventory(t *testing.T) {
 		"consumer transaction":           "ConsumerTransaction.SetLocalMeta ConsumerTransaction.RegisterMetric ConsumerTransaction.UpsertWorkout ConsumerTransaction.UpsertWeight",
 		"consumer transaction read":      "ConsumerTransaction.LocalMeta ConsumerTransaction.ListMetricDefinitions ConsumerTransaction.ListWorkoutButtons",
 		"startup owner":                  "Close",
-		"export request lease":           "Backup",
+		"export commit guard":            "Backup",
 		"disabled remote or shadow":      "ImportLocal BeginLocalExport UncertainLocalExport RejectLocalExport ConflictLocalExport FailLocalExport AckLocalExport RecordExportAttempt InsertRowWithOutbox UpsertImportedRow MarkExportDone PutIdem RemoveUnconfirmedShadowRow PutShadowRow MirrorLegacy NoteShadowWrite Import",
-		"not wired into account profile": "AdmitTurn CommitTurn FailTurn CompleteTurnProjection CreatePlan ConsumePlan DeleteButton",
+		"protocol commit guard":          "AdmitTurn CommitTurn FailTurn CompleteTurnProjection",
+		"not wired into account profile": "CreatePlan ConsumePlan DeleteButton",
 		"read":                           "GetTurn ListAcceptedTurns GetTurnReceipt PendingTurnProjections ListButtons ListWorkoutButtons ListWorkouts WorkoutsOfDate ListWeights NewestWeight PendingExports ListMetricDefinitions ListRows GetIdem LocalEvents LocalValues LocalMeta LocalExports LocalExportMayRetry LocalStatus Status RowCounts GetPlan ListPlans SelectPlan LoggedUses IntegrityCheck HasLoggedButtonKey",
 	} {
 		for _, name := range strings.Fields(names) {
@@ -673,6 +674,7 @@ func consumerRegistrations(t *testing.T) []string {
 
 func TestC6SQLWriterCallSites(t *testing.T) {
 	allowed := map[string]string{
+		"Backup":           "export protocolSnapshot",
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight",
 		"CommitLocal":      "initLocal",
 		"SetLocalMeta":     "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals",
@@ -726,12 +728,12 @@ func TestC6SQLWriterCallSites(t *testing.T) {
 func TestC6FileWriterCallSites(t *testing.T) {
 	// Every caller either runs in an account phase or belongs to the disabled owner profile.
 	allowed := map[string]string{
-		"feed.Append":          "appendEntryFeed appendMutationFeed appendUserFeed failureNotice recalCoachLine",
-		"idem.Put":             "applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog",
+		"feed.Append":          "projectProtocolFailure appendEntryFeed appendMutationFeed appendUserFeed failureNotice recalCoachLine",
+		"idem.Put":             "projectProtocolFailure applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog",
 		"idem.PutIfNoResponse": "storeFinalOnce",
 		"journal.Append":       "Start chatFinish chatSweep compensate failOp markDone postOp questionFinish questionSweep reconcileOp repairMoves",
-		"journal.AppendCtx":    "applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog handleSpreadCreate recalApplyItem turnItems turnMove turnRelog",
-		"photos.save":          "chatAccept handleLog", "photos.remove": "chatAccept handleLog", "photos.prune": "Start loop withAccountWrites",
+		"journal.AppendCtx":    "projectProtocolFailure applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog handleSpreadCreate recalApplyItem turnItems turnMove turnRelog",
+		"photos.save":          "chatAccept handleLog runHTTPProtocol", "photos.remove": "chatAccept handleLog runHTTPProtocol", "photos.prune": "Start loop withAccountWrites",
 		"photos.appendIdx": "",
 	}
 	paths, err := filepath.Glob("*.go")
@@ -937,10 +939,10 @@ func TestC6TelegramLinksAdapter(t *testing.T) {
 			f := newAccountFixture(t)
 			ctx := context.Background()
 			if mode == "missing-transaction" {
-				if _, err := f.h.TelegramLinks(); !errors.Is(err, ErrTelegramLinkTransactions) {
+				if _, err := f.h.TelegramLinks(); err != nil {
 					t.Fatal(err)
 				}
-				adapter := &accountTelegramLinks{reads: f.h.reads}
+				adapter := &accountTelegramLinks{lifecycle: f.h.lifecycle}
 				if _, err := adapter.ExecuteTelegramCommand(ctx, TelegramCommand{}); !errors.Is(err, ErrTelegramLinkTransactions) {
 					t.Fatal(err)
 				}
@@ -963,7 +965,7 @@ func TestC6TelegramLinksAdapter(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			adapter := &accountTelegramLinks{reads: f.h.reads}
+			adapter := &accountTelegramLinks{lifecycle: f.h.lifecycle}
 			link, err := adapter.ResolveTelegramLink(ctx, 12)
 			if mode == "linked" {
 				if err != nil || link.AccountID != f.b.ID || link.Version == "" {
@@ -994,6 +996,120 @@ func TestC6LegacyStartupSkipsProtocolEntries(t *testing.T) {
 			}
 			if h.svc.feed.HasKey("r:"+entry.ID) != (chat == "") {
 				t.Fatal("unexpected legacy reply")
+			}
+		})
+	}
+}
+
+// Export creates the backup and archive under the same account commit.
+func TestC6ExportFileWriterInventory(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "account_routes.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var export *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "export" {
+			export = fn
+		}
+	}
+	if export == nil {
+		t.Fatal("missing export")
+	}
+	var guard *ast.FuncLit
+	ast.Inspect(export, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		fn, ok := call.Fun.(*ast.Ident)
+		if ok && fn.Name == "AccountCommit" {
+			guard, _ = call.Args[1].(*ast.FuncLit)
+		}
+		return true
+	})
+	if guard == nil {
+		t.Fatal("export has no commit guard")
+	}
+	writers := map[string]bool{"MkdirTemp": false, "CreateTemp": false, "Backup": false, "NewWriter": false, "zipAccountFile": false}
+	ast.Inspect(export, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var name string
+		switch fn := call.Fun.(type) {
+		case *ast.Ident:
+			name = fn.Name
+		case *ast.SelectorExpr:
+			name = fn.Sel.Name
+		}
+		if _, tracked := writers[name]; tracked {
+			if call.Pos() < guard.Pos() || call.End() > guard.End() {
+				t.Errorf("export writer %s outside commit", name)
+			}
+			writers[name] = true
+		}
+		return true
+	})
+	for name, seen := range writers {
+		if !seen {
+			t.Errorf("stale export writer inventory %s", name)
+		}
+	}
+}
+
+func TestC6TelegramCommandReceipts(t *testing.T) {
+	for _, mode := range []string{"start", "replay", "unlink", "stale"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t)
+			ctx := context.Background()
+			links, err := f.h.TelegramLinks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, err := f.store.CreateLinkCode(ctx, f.b.ID, accounts.PurposeTelegram)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := TelegramCommand{UpdateID: 1, UserID: 12, Name: "start", Code: code}
+			result, err := links.ExecuteTelegramCommand(ctx, start)
+			if err != nil || result != "linked" {
+				t.Fatal(result, err)
+			}
+			old, err := links.ResolveTelegramLink(ctx, 12)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "replay" {
+				start.Code = "expired-code"
+				result, err = links.ExecuteTelegramCommand(ctx, start)
+				if err != nil || result != "linked" {
+					t.Fatal(result, err)
+				}
+			}
+			if mode == "stale" {
+				next, err := f.store.CreateLinkCode(ctx, f.b.ID, accounts.PurposeTelegram)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := links.ExecuteTelegramCommand(ctx, TelegramCommand{UpdateID: 2, UserID: 12, Name: "start", Code: next}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "unlink" || mode == "stale" {
+				result, err = links.ExecuteTelegramCommand(ctx, TelegramCommand{UpdateID: 3, UserID: 12, Name: "unlink", Link: old})
+				want := "unlinked"
+				if mode == "stale" {
+					want = "stale"
+				}
+				if err != nil || result != want {
+					t.Fatal(result, err)
+				}
+			}
+			_, err = links.ResolveTelegramLink(ctx, 12)
+			if (err == nil) != (mode != "unlink") {
+				t.Fatal(err)
 			}
 		})
 	}

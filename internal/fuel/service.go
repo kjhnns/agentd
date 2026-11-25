@@ -29,6 +29,12 @@ type Options struct {
 	// Consumer turns on the consumer routes (contract C7: goals, buttons,
 	// workouts, weights). Off by default. It needs the consumer schema.
 	Consumer bool
+
+	TurnProtocolEnabled                             bool
+	ProtocolTransport                               Transport
+	ProtocolProvider, ProtocolModel, ProtocolEffort string
+	PendingTelegram                                 ProtocolPendingTelegramReader
+
 	// StartupContext holds the owner commit while New and Start recover files.
 	StartupContext context.Context
 	// Commit wraps each local store commit when configured.
@@ -158,6 +164,8 @@ type Service struct {
 	varList        []VarInfo
 	strengthLogged string // the missing-variables line that was logged last
 
+	protocolRouteMu sync.Mutex
+
 	q questionState // the question agent: its session and its turn lock
 
 	chat chatState // the agent chat broker: its session, its queue, its open turns
@@ -175,6 +183,9 @@ type inflightReq struct {
 
 // Validate checks the static configuration (spec 1 and 2).
 func (o Options) Validate() error {
+	if o.TurnProtocolEnabled && (!o.Consumer || o.StoreMode != "local" || o.ProtocolTransport == nil || o.ProtocolProvider == "" || o.ProtocolModel == "") {
+		return errors.New("fuel: turn_protocol_enabled requires Consumer, local store and configured protocol transport")
+	}
 	if o.StoreMode != "" && o.StoreMode != "off" && o.StoreMode != "shadow" && o.StoreMode != "local" {
 		return errors.New("fuel: store_mode must be off, shadow or local")
 	}
@@ -581,6 +592,9 @@ func (s *Service) Resolve(ctx context.Context) error {
 		}
 	}
 	s.mu.Unlock()
+	if s.o.TurnProtocolEnabled {
+		return s.recoverProtocolStartup(ctx)
+	}
 	return nil
 }
 
@@ -1738,6 +1752,9 @@ func (s *Service) snapInputFor(date string) (snapInput, error) {
 		},
 	}
 	in.calib, in.drift = s.calibFor(t, asOf.In(t.loc).Format("2006-01-02"))
+	if err := s.loadSnapshotGoals(&in); err != nil {
+		return snapInput{}, err
+	}
 	return in, nil
 }
 
@@ -1999,9 +2016,9 @@ func (s *Service) commitStore(ctx context.Context, fn func(context.Context) erro
 		return fn(active.ctx)
 	}
 	if s.o.Commit != nil {
-		return s.o.Commit(ctx, fn)
+		return s.o.Commit(ctx, func(ctx context.Context) error { return s.protocolAdmissionCommit(ctx, fn) })
 	}
-	return fn(ctx)
+	return s.protocolAdmissionCommit(ctx, fn)
 }
 
 // ValidateAccountWriters retains the startup gate for the audited account profile.
@@ -2019,6 +2036,13 @@ func (s *Service) withAccountWrites(ctx context.Context, fn func(context.Context
 	if ctx == nil {
 		return accounts.ErrUnauthorized
 	}
+	// A polling route can already hold this Service's synchronous write phase.
+	if active := s.accountWriteContext.Load(); active != nil {
+		state, ok := ctx.Value(accountCommitKey{}).(*accountCommitState)
+		if ok && state.active.Load() && active.ctx.Value(accountCommitKey{}) == state {
+			return fn(ctx)
+		}
+	}
 	return AccountCommit(ctx, func(ctx context.Context) error {
 		s.accountWriteMu.Lock()
 		defer s.accountWriteMu.Unlock()
@@ -2028,7 +2052,7 @@ func (s *Service) withAccountWrites(ctx context.Context, fn func(context.Context
 			s.photos.prune(30 * 24 * time.Hour)
 			s.accountPruned = now
 		}
-		return fn(ctx)
+		return s.protocolAdmissionCommit(ctx, fn)
 	})
 }
 

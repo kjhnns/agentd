@@ -250,11 +250,25 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 			return nil, err
 		}
 	}
+	var transport fuel.Transport
+	if cfg.TurnProtocolEnabled {
+		transport = &fuel.OpenAITransport{Key: modelKey, Model: cfg.Model, BaseURL: cfg.ModelBaseURL, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}}
+		if cfg.ModelProvider == "codex" {
+			var err error
+			transport, err = fuel.NewCodexTransport(context.Background(), cfg)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	var asr media.Transcriber
 	if key := cfg.ResolvedWhisperKey(); key != "" {
 		asr = media.NewWhisper(key, cfg.WhisperModel, "")
 	}
 	opts := fuel.Options{
+		TurnProtocolEnabled: cfg.TurnProtocolEnabled,
+		ProtocolTransport:   transport, ProtocolProvider: cfg.ModelProvider,
+		ProtocolModel: cfg.Model, ProtocolEffort: cfg.ModelEffort,
 		Recal:           recal,
 		Question:        question,
 		Chat:            chatOpts,

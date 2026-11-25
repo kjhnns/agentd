@@ -34,6 +34,8 @@ type DaemonConfig struct {
 	ServicesMaxOpen    int
 	ServiceIdle        string
 
+	TurnProtocolEnabled bool
+
 	Listen       string
 	Token        string // literal or "env:VAR"
 	VariablesURL string
@@ -200,7 +202,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		}
 		key := strings.TrimSpace(line[:eq])
 		raw := stripTOMLComment(strings.TrimSpace(line[eq+1:]))
-		if b := map[string]*bool{"accounts_enabled": &c.AccountsEnabled, "codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
+		if b := map[string]*bool{"accounts_enabled": &c.AccountsEnabled, "turn_protocol_enabled": &c.TurnProtocolEnabled, "codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
 			"web_enabled": &c.WebEnabled, "web_insecure_test_cookie": &c.WebInsecureTestCookie,
 			"telegram_enabled": &c.TelegramEnabled, "telegram_gauges": &c.TelegramGauges}[key]; b != nil {
 			v, err := strconv.ParseBool(raw)
@@ -277,6 +279,9 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 	}
 	if c.StoreMode != "off" && c.StoreMode != "shadow" && c.StoreMode != "local" {
 		return c, errors.New("store_mode must be off, shadow or local")
+	}
+	if c.TurnProtocolEnabled && !c.AccountsEnabled && c.StoreMode != "local" {
+		return c, errors.New("turn_protocol_enabled requires a consumer local store")
 	}
 	if c.StorePath == "" {
 		c.StorePath = filepath.Join(c.StateDir, "fuel.sqlite")

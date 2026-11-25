@@ -4,8 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +28,7 @@ import (
 
 	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 type noAppleKeys struct{}
@@ -83,7 +88,7 @@ func newAccountFixture(t *testing.T, options ...func(*Options)) *accountFixture 
 		model := &fakeModel{fn: func(ModelInput) string {
 			return strings.ReplaceAll(strings.ReplaceAll(skyrWalnuts, "skyr", prefix+"-skyr"), "walnuts", prefix+"-walnuts")
 		}}
-		opts := Options{StartupContext: ctx, AdmitLog: func(ctx context.Context, photo bool) error { return f.h.AdmitTurn(ctx, photo) }, AccountID: id, DisableRemote: true, ModelSlots: slots, Model: model, StateDir: dir,
+		opts := Options{PendingTelegram: f.h, StartupContext: ctx, AdmitLog: func(ctx context.Context, photo bool) error { return f.h.AdmitTurn(ctx, photo) }, AccountID: id, DisableRemote: true, ModelSlots: slots, Model: model, StateDir: dir,
 			FoodVar: "Food", BodyVar: "Body", BPVar: "BP", SymptomVar: "Symptom", Now: func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) },
 			Vars: &VariablesHTTP{Base: "https://no-outbound.invalid", Client: &http.Client{Transport: failOutbound{t}}}}
 		for _, option := range options {
@@ -1608,7 +1613,7 @@ func TestC6FailedAdmissionRetry(t *testing.T) {
 				path := filepath.Join(svc.o.StateDir, "admissions.json")
 				var receipt quotaReceipt
 				var at string
-				err := f.h.reads.QueryRow("SELECT request_hash, day, photo, created_at FROM fuel_admissions WHERE account_id = ? AND client_id = ?", f.b.ID, body["client_id"]).Scan(&receipt.Hash, &receipt.Day, &receipt.Photo, &at)
+				err := f.h.reads.QueryRow("SELECT request_hash, day, created_at FROM admissions WHERE account_id = ? AND client_id = ?", f.b.ID, body["client_id"]).Scan(&receipt.Hash, &receipt.Day, &at)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1619,7 +1624,7 @@ func TestC6FailedAdmissionRetry(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					_, err = db.Exec("DELETE FROM fuel_admissions WHERE account_id = ? AND client_id = ?", f.b.ID, body["client_id"])
+					_, err = db.Exec("DELETE FROM admissions WHERE account_id = ? AND client_id = ?", f.b.ID, body["client_id"])
 					db.Close()
 					if err != nil {
 						t.Fatal(err)
@@ -1927,7 +1932,7 @@ func TestC6AtomicQuotaAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			trigger := `CREATE TRIGGER admission_failure BEFORE INSERT ON fuel_admissions BEGIN SELECT RAISE(FAIL, 'identity failure'); END`
+			trigger := `CREATE TRIGGER admission_failure BEFORE INSERT ON admissions BEGIN SELECT RAISE(FAIL, 'identity failure'); END`
 			if fail == "counter" {
 				trigger = `CREATE TRIGGER admission_failure BEFORE UPDATE ON usage BEGIN SELECT RAISE(FAIL, 'counter failure'); END`
 			}
@@ -1941,7 +1946,7 @@ func TestC6AtomicQuotaAdmission(t *testing.T) {
 				t.Fatal("counter escaped rollback", usage, err)
 			}
 			var count int
-			if err := db.QueryRow("SELECT count(*) FROM fuel_admissions WHERE account_id = ?", f.b.ID).Scan(&count); err != nil || count != 1 {
+			if err := db.QueryRow("SELECT count(*) FROM admissions WHERE account_id = ?", f.b.ID).Scan(&count); err != nil || count != 1 {
 				t.Fatal("identity escaped rollback", count, err)
 			}
 			if _, err := db.Exec("DROP TRIGGER admission_failure"); err != nil {
@@ -1953,6 +1958,459 @@ func TestC6AtomicQuotaAdmission(t *testing.T) {
 			usage, err = f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
 			if err != nil || usage.Turns != 2 {
 				t.Fatal("retry charged twice", usage, err)
+			}
+		})
+	}
+}
+
+func TestC6ExportScratchCleanup(t *testing.T) {
+	for _, mode := range []string{"success", "nonregular", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t)
+			s, release := f.service(t, f.b.ID)
+			defer release()
+			if mode == "nonregular" {
+				if err := os.Symlink("missing", filepath.Join(s.photos.dir, "invalid")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "revoked" {
+				if err := f.store.RevokeToken(context.Background(), f.b.ID, f.bid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 200
+			if mode == "nonregular" {
+				want = 503
+			}
+			if mode == "revoked" {
+				want = 401
+			}
+			requireCode(t, f.do("GET", "/fuel/export", f.bt, nil), want)
+			paths, err := filepath.Glob(filepath.Join(f.cfg.AccountsRoot, ".fuel-export-*"))
+			if err != nil || len(paths) != 0 {
+				t.Fatal("export scratch survived", paths, err)
+			}
+		})
+	}
+}
+
+func TestC6HistoricalButtonOwnership(t *testing.T) {
+	for _, mode := range []string{"fix", "undo", "foreign", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
+			w := f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "history-button-01", "text": "meal"})
+			requireCode(t, w, 200)
+			logged := decode[LogResponse](t, w)
+			s, release := f.service(t, f.b.ID)
+			uses, err := s.local.db.LoggedUses(context.Background(), "0001-01-01")
+			defer release()
+			if err != nil || len(uses) == 0 {
+				t.Fatal(uses, err)
+			}
+			key := ""
+			for _, use := range uses {
+				if use.Name == logged.Items[0].Item {
+					key = use.Key
+				}
+			}
+			if key == "" {
+				t.Fatal("missing original key")
+			}
+			if mode == "fix" || mode == "undo" {
+				body := map[string]any{"client_id": "history-change-01", "item_id": logged.Items[0].ItemID}
+				if mode == "fix" {
+					body["portion_g"] = 50
+				}
+				requireCode(t, f.do("POST", "/fuel/"+mode, f.bt, body), 200)
+				current, err := s.local.db.LoggedUses(context.Background(), "0001-01-01")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, use := range current {
+					if use.Key == key {
+						t.Fatal("test key is still active")
+					}
+				}
+			}
+			tok, want := f.bt, 200
+			if mode == "foreign" {
+				tok, want = f.at, 404
+			}
+			if mode == "unknown" {
+				key, want = "unknown-key", 404
+			}
+			requireCode(t, f.do("PUT", "/fuel/buttons/"+key, tok, map[string]any{"pin_rank": 1}), want)
+		})
+	}
+}
+
+func TestC6ProtocolRouteGate(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			calls := 0
+			f := newAccountFixture(t, func(o *Options) {
+				o.Consumer, o.TurnProtocolEnabled = true, enabled
+				o.ProtocolProvider, o.ProtocolModel = "fake", "route-test"
+				o.ProtocolTransport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+					return []turnproto.Operation{{OpID: "ask", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "clarify", Missing: []string{"item"}, Choices: []turnproto.Choice{}}}}
+				}, &calls)
+			})
+			body := map[string]string{"client_id": "protocol-gate-001", "text": "meal"}
+			w := f.do("POST", "/fuel/log", f.bt, body)
+			requireCode(t, w, 200)
+			out := decode[LogResponse](t, w)
+			if enabled {
+				if calls != 1 {
+					t.Fatal("protocol not called", calls)
+				}
+			} else if calls != 0 || len(out.Items) != 2 {
+				t.Fatal("legacy route changed", calls, out)
+			}
+			before := append([]byte{}, w.Body.Bytes()...)
+			requireCode(t, f.do("GET", "/fuel/entry/"+out.EntryID, f.bt, nil), 200)
+			s, release := f.service(t, f.b.ID)
+			s.o.TurnProtocolEnabled = false
+			s.o.ProtocolProvider, s.o.ProtocolModel = "changed", "changed"
+			release()
+			w = f.do("POST", "/fuel/log", f.bt, body)
+			requireCode(t, w, 200)
+			if !bytes.Equal(before, w.Body.Bytes()) {
+				t.Fatal("replay changed")
+			}
+			body["text"] = "different"
+			requireCode(t, f.do("POST", "/fuel/log", f.bt, body), 409)
+			usage, err := f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+			if err != nil || usage.Turns != 1 {
+				t.Fatal("replay quota", usage, err)
+			}
+		})
+	}
+}
+
+type accountTestKeys struct{ key *rsa.PublicKey }
+
+func (k accountTestKeys) Key(context.Context, string) (*rsa.PublicKey, error) { return k.key, nil }
+
+func TestC6ProtocolPhotoGoalsIsolation(t *testing.T) {
+	calls := 0
+	f := newAccountFixture(t, func(o *Options) {
+		o.Consumer, o.TurnProtocolEnabled = true, true
+		o.ProtocolProvider, o.ProtocolModel = "fake", "e2e"
+		o.ProtocolTransport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+			if strings.Contains(c.Message.Text, "50 g") {
+				return []turnproto.Operation{executorFix(c, executorTarget(t, c, "Rice"), "portion_g", 50, nil)}
+			}
+			if len(c.Photos.Items) != 1 {
+				t.Fatalf("photo context: %+v", c.Photos)
+			}
+			food := executorFood("Rice")
+			add := executorAdd(c, food, "add")
+			payload := add.Payload.(turnproto.Add)
+			payload.Dish = &turnproto.DishRef{SaveOpID: "save", DishIndex: 0, UnitCount: 1}
+			add.Payload = payload
+			dish := turnproto.Dish{Name: food.Item, Kind: food.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients, Custom: map[string]*float64{}}
+			return []turnproto.Operation{{OpID: "save", Kind: turnproto.SaveDishesKind, Payload: turnproto.SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{dish}}}, add}
+		}, &calls)
+	})
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h.cfg.Signup = "open"
+	f.h.verify = func(ctx context.Context, token, nonce string) (string, string, error) {
+		return accounts.VerifyAppleIdentityToken(ctx, token, f.cfg.AppleAudience, accountTestKeys{&key.PublicKey}, time.Now(), nonce)
+	}
+	signIn := func(sub string) (string, string) {
+		header, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "test"})
+		claims, _ := json.Marshal(map[string]any{"iss": "https://appleid.apple.com", "aud": f.cfg.AppleAudience, "sub": sub, "nonce": "nonce", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
+		input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+		sum := sha256.Sum256([]byte(input))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := f.do("POST", "/fuel/account/apple", "", map[string]string{"identity_token": input + "." + base64.RawURLEncoding.EncodeToString(sig), "nonce": "nonce"})
+		requireCode(t, w, 200)
+		out := decode[map[string]string](t, w)
+		return out["account_id"], out["token"]
+	}
+	idA, tokenA := signIn("photo-account-a")
+	_, tokenB := signIn("photo-account-b")
+	goals := map[string]any{"schema": "fuel.goals/1", "tz": "Europe/Zurich", "energy": map[string]any{"mode": "fixed", "baseline_kcal": 2200}, "targets": []any{map[string]any{"metric": "kcal", "kind": "range", "value": map[string]any{"of_energy": 1}}}}
+	requireCode(t, f.do("PUT", "/fuel/goals", tokenA, map[string]any{"goals": goals, "base_revision": nil}), 200)
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	_ = form.WriteField("client_id", "photo-protocol-001")
+	_ = form.WriteField("text", "Rice")
+	part, err := form.CreateFormFile("image", "meal.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write(testJPEG(100, 100))
+	_ = form.Close()
+	req := httptest.NewRequest("POST", "/fuel/log", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+tokenA)
+	w := httptest.NewRecorder()
+	f.h.Handler().ServeHTTP(w, req)
+	requireCode(t, w, 200)
+	logged := decode[LogResponse](t, w)
+	if logged.Status != StatusDone || len(logged.Items) != 1 || len(logged.PhotoIDs) != 1 {
+		svc, release := f.service(t, idA)
+		turn, err := svc.local.db.GetTurn(context.Background(), logged.EntryID)
+		release()
+		t.Fatalf("photo log status=%s failure=%s err=%v; protocol facade must attach Options.PendingTelegram", logged.Status, turn.Failure, err)
+	}
+	if macroByKey(logged.Snapshot, "kcal").Target == nil || *macroByKey(logged.Snapshot, "kcal").Target != 2200 {
+		t.Fatal("embedded goals missing", macroByKey(logged.Snapshot, "kcal"))
+	}
+	corrected := f.do("POST", "/fuel/log", tokenA, map[string]string{"client_id": "photo-correct-002", "text": "The Rice was 50 g"})
+	requireCode(t, corrected, 200)
+	if decode[LogResponse](t, corrected).Status != StatusDone {
+		t.Fatal(corrected.Body)
+	}
+	snap := f.do("GET", "/fuel/snapshot", tokenA, nil)
+	requireCode(t, snap, 200)
+	snapshot := decode[Snapshot](t, snap)
+	if macroByKey(snapshot, "kcal").Target == nil || *macroByKey(snapshot, "kcal").Target != 2200 || macroByKey(snapshot, "kcal").Consumed != 50 {
+		t.Fatalf("goals/correction: %+v", macroByKey(snapshot, "kcal"))
+	}
+	for _, path := range []string{"/fuel/entry/" + logged.EntryID, "/fuel/photo/" + logged.PhotoIDs[0]} {
+		requireCode(t, f.do("GET", path, tokenB, nil), 404)
+	}
+	for _, path := range []string{"/fuel/day", "/fuel/feed", "/fuel/spreads", "/fuel/goals"} {
+		w := f.do("GET", path, tokenB, nil)
+		requireCode(t, w, 200)
+		if strings.Contains(w.Body.String(), "Rice") || strings.Contains(w.Body.String(), logged.EntryID) || strings.Contains(w.Body.String(), "2200") {
+			t.Fatalf("account leak %s: %s", path, w.Body)
+		}
+	}
+	if calls != 2 {
+		t.Fatal("model calls", calls)
+	}
+}
+
+func TestC6PendingTelegramReader(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		done, terminal, work, attempts int
+		kind, retry                    string
+		foreign, want                  bool
+	}{
+		{name: "accepted", kind: "food", want: true},
+		{name: "running", kind: "food", attempts: 1, want: true},
+		{name: "future retry", kind: "food", retry: "2099-01-01T00:00:00Z", want: true},
+		{name: "done", kind: "food", done: 1},
+		{name: "terminal", kind: "food", terminal: 1},
+		{name: "delivery only", kind: "food", work: 1},
+		{name: "command", kind: "start"},
+		{name: "foreign", kind: "food", foreign: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
+			f.h.cfg.TelegramEnabled = true
+			links, err := f.h.TelegramLinks()
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := f.h.TelegramOptions()
+			options.Links, options.LinkCommits = links, true
+			bot, err := NewTelegramAccountsBot(TelegramOptions{Token: "fake", StateDir: f.cfg.AccountsRoot}, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bot.Close()
+			requireCode(t, f.do("PUT", "/fuel/goals", f.bt, map[string]any{"base_revision": nil, "goals": map[string]string{"schema": "fuel.goals/1", "tz": "Pacific/Auckland"}}), 200)
+			id := f.b.ID
+			if tc.foreign {
+				id = f.a.ID
+			}
+			principal, _ := json.Marshal(TelegramPrincipal{AccountID: id})
+			messages, _ := json.Marshal([]*tgMessage{{Date: time.Date(2026, 10, 1, 22, 0, 0, 0, time.UTC).Unix(), Text: "rice", Caption: "dinner"}})
+			_, err = bot.db.Exec(`INSERT INTO telegram_jobs(job_key,principal,messages,accepted_at,done,terminal_at,work_done,attempts,kind,retry_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, "job-1", principal, messages, "2026-10-01T22:00:01Z", tc.done, tc.terminal, tc.work, tc.attempts, tc.kind, tc.retry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, release := f.service(t, f.b.ID)
+			defer release()
+			reader := &ProtocolServiceReader{Service: s, PendingTelegram: f.h}
+			out, err := reader.protocolPendingTelegram(context.Background())
+			if err != nil || !out.Complete || out.Unavailable {
+				t.Fatal(out, err)
+			}
+			if (len(out.Items) == 1) != tc.want {
+				t.Fatalf("jobs %+v", out.Items)
+			}
+			if tc.want {
+				item := out.Items[0]
+				if item.Date != "2026-10-02" || item.Text != "rice\ndinner" || item.EntryID != "telegram:job-1" || item.State == "" {
+					t.Fatal(item)
+				}
+			}
+		})
+	}
+}
+
+func macroByKey(s Snapshot, key string) MacroState {
+	for _, m := range s.Macros {
+		if m.Key == key {
+			return m
+		}
+	}
+	return MacroState{}
+}
+
+func TestC6SnapshotGoalsHook(t *testing.T) {
+	for _, mode := range []string{"absent", "set", "deleted"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
+			if mode != "absent" {
+				w := f.do("PUT", "/fuel/goals", f.bt, map[string]any{"base_revision": nil, "goals": map[string]any{"schema": "fuel.goals/1", "targets": []any{map[string]any{"metric": "protein_g", "kind": "floor", "value": map[string]any{"abs": 123}}}}})
+				requireCode(t, w, 200)
+				if mode == "deleted" {
+					revision := decode[map[string]any](t, w)["revision"]
+					requireCode(t, f.do("DELETE", "/fuel/goals", f.bt, map[string]any{"base_revision": revision}), 200)
+				}
+			}
+			w := f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "goals-snapshot-01", "text": "meal"})
+			requireCode(t, w, 200)
+			embedded := decode[LogResponse](t, w).Snapshot
+			get := f.do("GET", "/fuel/snapshot", f.bt, nil)
+			requireCode(t, get, 200)
+			for _, snapshot := range []Snapshot{embedded, decode[Snapshot](t, get)} {
+				protein := macroByKey(snapshot, "protein_g")
+				if protein.Target == nil || (*protein.Target == 123) != (mode == "set") {
+					t.Fatal(mode, protein)
+				}
+			}
+		})
+	}
+}
+
+func TestC6ProtocolAdmissionRules(t *testing.T) {
+	for _, mode := range []string{"concurrent", "restart", "invalid_output", "transport_error", "revoked", "disconnect", "quota", "invalid_input", "reservation_failure"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := 0
+			var f *accountFixture
+			var cancel context.CancelFunc
+			f = newAccountFixture(t, func(o *Options) {
+				o.Consumer, o.TurnProtocolEnabled = true, true
+				o.ProtocolProvider, o.ProtocolModel = "fake", "admission"
+				answer := executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+					return []turnproto.Operation{{OpID: "ask", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "clarify", Missing: []string{"item"}, Choices: []turnproto.Choice{}}}}
+				}, &calls)
+				o.ProtocolTransport = protocolTransportFunc(func(ctx context.Context, in TransportRequest) (json.RawMessage, TransportUsage, error) {
+					switch mode {
+					case "invalid_output":
+						calls++
+						return json.RawMessage(`{"invalid":true}`), TransportUsage{}, nil
+					case "transport_error":
+						calls++
+						return nil, TransportUsage{}, errors.New("provider failed")
+					case "revoked":
+						if err := f.store.RevokeToken(context.Background(), f.b.ID, f.bid); err != nil {
+							t.Fatal(err)
+						}
+					case "disconnect":
+						cancel()
+					}
+					return answer.Call(ctx, in)
+				})
+			})
+			f.h.cfg.QuotaTurnsDay = 1
+			body := map[string]string{"client_id": "protocol-admit-01", "text": "meal"}
+			var admissionDB *sql.DB
+			if mode == "reservation_failure" {
+				svc, release := f.service(t, f.b.ID)
+				var err error
+				admissionDB, err = sql.Open("sqlite", svc.o.StorePath)
+				release()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer admissionDB.Close()
+				if _, err := admissionDB.Exec("CREATE TRIGGER admission_failure BEFORE INSERT ON turns BEGIN SELECT RAISE(FAIL, 'reservation failed'); END"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "invalid_input" {
+				body["local_time"] = "bad"
+			}
+			if mode == "quota" {
+				if err := AccountOwnerCommit(context.Background(), f.h.lifecycle, f.b.ID, func(ctx context.Context) error {
+					return f.store.AddUsage(ctx, f.b.ID, time.Now().UTC().Format("2006-01-02"), false)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var results []*httptest.ResponseRecorder
+			if mode == "concurrent" {
+				results = make([]*httptest.ResponseRecorder, 4)
+				var wg sync.WaitGroup
+				for i := range results {
+					wg.Add(1)
+					go func(i int) { defer wg.Done(); results[i] = f.do("POST", "/fuel/log", f.bt, body) }(i)
+				}
+				wg.Wait()
+			} else if mode == "disconnect" {
+				raw, _ := json.Marshal(body)
+				ctx, c := context.WithCancel(context.Background())
+				cancel = c
+				defer c()
+				r := httptest.NewRequest("POST", "/fuel/log", bytes.NewReader(raw)).WithContext(ctx)
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", "Bearer "+f.bt)
+				w := httptest.NewRecorder()
+				f.h.Handler().ServeHTTP(w, r)
+				results = append(results, w)
+			} else {
+				results = append(results, f.do("POST", "/fuel/log", f.bt, body))
+			}
+			want := 200
+			switch mode {
+			case "quota":
+				want = 429
+			case "invalid_input":
+				want = 400
+			case "revoked":
+				want = 401
+			case "reservation_failure":
+				want = 503
+			}
+			for _, w := range results {
+				requireCode(t, w, want)
+			}
+			if mode == "reservation_failure" {
+				if _, err := admissionDB.Exec("DROP TRIGGER admission_failure"); err != nil {
+					t.Fatal(err)
+				}
+				requireCode(t, f.do("POST", "/fuel/log", f.bt, body), 200)
+			}
+			if mode == "restart" {
+				f.h.registry.closeEntry(f.b.ID)
+			}
+			if want == 200 {
+				replay := f.do("POST", "/fuel/log", f.bt, body)
+				requireCode(t, replay, 200)
+				if !bytes.Equal(results[0].Body.Bytes(), replay.Body.Bytes()) {
+					t.Fatal("changed replay")
+				}
+			}
+			expectedCalls := 1
+			if mode == "quota" || mode == "invalid_input" {
+				expectedCalls = 0
+			}
+			if calls != expectedCalls {
+				t.Fatal("transport calls", calls)
+			}
+			usage, err := f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+			turns := 1
+			if mode == "invalid_input" {
+				turns = 0
+			}
+			if err != nil || usage.Turns != turns {
+				t.Fatal("usage", usage, err)
 			}
 		})
 	}

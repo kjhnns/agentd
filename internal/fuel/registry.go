@@ -281,6 +281,9 @@ func prepareAccountOptions(o *Options) {
 		o.StravaDir = ""
 	}
 	if o.ModelSlots != nil {
+		if o.ProtocolTransport != nil {
+			o.ProtocolTransport = slotTransport{o.ProtocolTransport, o.ModelSlots}
+		}
 		if o.Model != nil {
 			o.Model = slotModel{o.Model, o.ModelSlots}
 		}
@@ -366,7 +369,8 @@ func (s *Service) accountTranscribe(ctx context.Context, audio []byte, ext strin
 	}
 	defer func() {
 		if path != "" {
-			_ = guard(func(context.Context) error { return os.Remove(path) })
+			// Cleanup owns only this request's scratch file and must survive revocation.
+			_ = os.Remove(path)
 		}
 	}()
 	if err := guard(create); err != nil {
@@ -407,15 +411,28 @@ func (s *Service) accountButtonKey(ctx context.Context, key string) error {
 			}
 		}
 	} else {
-		uses, err := s.local.db.LoggedUses(ctx, "0001-01-01")
+		owned, err := s.local.db.HasLoggedButtonKey(ctx, key)
 		if err != nil {
 			return err
 		}
-		for _, use := range uses {
-			if use.Key == key {
-				return nil
-			}
+		if owned {
+			return nil
 		}
 	}
 	return accounts.ErrNotFound
+}
+
+// slotTransport shares the daemon limit with estimation and transcription.
+type slotTransport struct {
+	Transport
+	slots chan struct{}
+}
+
+func (s slotTransport) Call(ctx context.Context, in TransportRequest) (json.RawMessage, TransportUsage, error) {
+	release, err := takeModelSlot(ctx, s.slots)
+	if err != nil {
+		return nil, TransportUsage{}, err
+	}
+	defer release()
+	return s.Transport.Call(ctx, in)
 }

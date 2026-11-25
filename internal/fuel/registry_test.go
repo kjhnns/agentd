@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -303,7 +304,10 @@ func TestC6SharedModelAndTranscriptionSlots(t *testing.T) {
 			entered := make(chan struct{}, 8)
 			model := concurrencyModel{&active, &maximum, entered, finish}
 			a := Options{Model: model, ModelSlots: slots}
-			b := Options{Model: model, ChatModel: model, ASR: concurrencyASR{model}, ModelSlots: slots}
+			b := Options{Model: model, ChatModel: model, ASR: concurrencyASR{model}, ModelSlots: slots, ProtocolTransport: protocolTransportFunc(func(ctx context.Context, _ TransportRequest) (json.RawMessage, TransportUsage, error) {
+				raw, err := model.Estimate(ctx, ModelInput{})
+				return raw, TransportUsage{}, err
+			})}
 			prepareAccountOptions(&a)
 			prepareAccountOptions(&b)
 			var wg sync.WaitGroup
@@ -312,7 +316,7 @@ func TestC6SharedModelAndTranscriptionSlots(t *testing.T) {
 				go func(i int) {
 					defer wg.Done()
 					var err error
-					switch i % 4 {
+					switch i % 5 {
 					case 0:
 						_, err = a.Model.Estimate(context.Background(), ModelInput{})
 					case 1:
@@ -321,6 +325,8 @@ func TestC6SharedModelAndTranscriptionSlots(t *testing.T) {
 						_, err = b.ChatModel.Estimate(context.Background(), ModelInput{})
 					case 3:
 						_, err = b.ASR.Transcribe(context.Background(), "audio")
+					case 4:
+						_, _, err = b.ProtocolTransport.Call(context.Background(), TransportRequest{})
 					}
 					if err != nil {
 						t.Error(err)
@@ -374,6 +380,60 @@ func TestC6RegistryConfiguration(t *testing.T) {
 			if r, err := NewRegistry(tc.root, tc.max, tc.idle, tc.slots, tc.factory); err == nil {
 				r.Close()
 				t.Fatal("invalid registry accepted")
+			}
+		})
+	}
+}
+
+type cleanupASR func(context.Context, string) (media.Transcript, error)
+
+func (f cleanupASR) Transcribe(ctx context.Context, path string) (media.Transcript, error) {
+	return f(ctx, path)
+}
+
+func TestAccountTranscriptionScratchCleanup(t *testing.T) {
+	for _, mode := range []string{"success", "failure", "cancel", "revoke"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t)
+			s, release := f.service(t, f.b.ID)
+			defer release()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			lease, err := f.h.lifecycle.Begin(ctx, f.b.ID, f.bid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Done()
+			p := Principal{f.b.ID, f.bid, accounts.ScopeFull}
+			ctx = context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease: lease, lifecycle: f.h.lifecycle, principal: p})
+			var path string
+			s.o.ASR = cleanupASR(func(_ context.Context, name string) (media.Transcript, error) {
+				path = name
+				if raw, err := os.ReadFile(name); err != nil || string(raw) != "private audio" {
+					t.Fatal("missing scratch audio", err)
+				}
+				switch mode {
+				case "cancel":
+					cancel()
+				case "revoke":
+					if err := f.store.RevokeToken(context.Background(), f.b.ID, f.bid); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode != "success" {
+					return media.Transcript{}, errors.New("ASR failed")
+				}
+				return media.Transcript{Text: "food"}, nil
+			})
+			_, api := s.accountTranscribe(ctx, []byte("private audio"), ".wav")
+			if (api == nil) != (mode == "success") {
+				t.Fatal(api)
+			}
+			if path == "" {
+				t.Fatal("ASR was not called")
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("raw audio survived", err)
 			}
 		})
 	}

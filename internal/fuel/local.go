@@ -2,10 +2,12 @@ package fuel
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -768,6 +770,78 @@ func (c *Cache) refreshLocalLocked(ctx context.Context, date string) error {
 	if c.onChange != nil {
 		for _, d := range changed {
 			c.onChange(d)
+		}
+	}
+	return nil
+}
+
+// protocolIngressIdentity reads permanent admission before legacy replay dispatch.
+func (s *Service) protocolIngressIdentity(ctx context.Context, clientID string) (string, string, error) {
+	u := url.URL{Scheme: "file", Path: s.o.StorePath}
+	u.RawQuery = "mode=ro"
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return "", "", err
+	}
+	defer db.Close()
+	var id string
+	var raw []byte
+	err = db.QueryRowContext(ctx, "SELECT id,metadata FROM turns WHERE client_id=?", clientID).Scan(&id, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	var meta struct {
+		Audit struct {
+			IngressHash string `json:"ingress_hash"`
+		} `json:"audit"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", "", err
+	}
+	return id, meta.Audit.IngressHash, nil
+}
+
+// recoverProtocolStartup never dispatches a model for a durable accepted turn.
+func (s *Service) recoverProtocolStartup(ctx context.Context) error {
+	e, err := protocolTurnExecutor(s)
+	if err != nil {
+		return err
+	}
+	if err := e.RebuildProtocolMemory(ctx); err != nil {
+		return err
+	}
+	u := url.URL{Scheme: "file", Path: s.o.StorePath, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, "SELECT id FROM turns ORDER BY accepted_at,id")
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	err = errors.Join(rows.Err(), rows.Close())
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := e.Recover(ctx, id); err != nil {
+			return err
+		}
+		if _, err := PollProtocolTurn(ctx, s, id); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -329,6 +329,7 @@ func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store
 			o.Consumer = true
 			o.Commit = fuel.AccountCommit
 			o.AdmitLog = handler.AdmitTurn
+			o.PendingTelegram = handler
 		})
 		if err != nil {
 			return nil, err

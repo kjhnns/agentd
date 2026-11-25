@@ -189,13 +189,14 @@ func TestC6AccountDaemonWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	bot, err := newAccountsBot(cfg, h)
-	if !errors.Is(err, fuel.ErrTelegramLinkTransactions) || bot != nil {
+	if err != nil || bot == nil {
 		h.Close()
 		store.Close()
-		t.Fatalf("missing atomic Telegram API must refuse startup: %v", err)
+		t.Fatalf("account Telegram startup: %v", err)
 	}
 	defer store.Close()
 	defer h.Close()
+	defer bot.Close()
 	for _, tc := range []struct {
 		method, path, token string
 		want                int

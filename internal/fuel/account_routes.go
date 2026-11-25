@@ -516,57 +516,58 @@ func (a *AccountHandler) export(w http.ResponseWriter, r *http.Request) {
 		accountError(w, errors.New("no local store"))
 		return
 	}
-	temp, err := os.MkdirTemp(a.cfg.AccountsRoot, ".fuel-export-")
-	if err != nil {
-		accountError(w, err)
-		return
-	}
-	defer os.RemoveAll(temp)
-
-	s.stateMu.RLock()
-	s.photos.mu.Lock()
-	locked := true
-	unlock := func() {
-		if locked {
-			s.photos.mu.Unlock()
-			s.stateMu.RUnlock()
-			locked = false
+	var temp string
+	var file *os.File
+	// Cleanup owns only these scratch files and survives cancellation or revocation.
+	defer func() {
+		if file != nil {
+			_ = file.Close()
 		}
-	}
-	defer unlock()
-	backup := filepath.Join(temp, "fuel.sqlite")
-	if err := s.local.db.Backup(r.Context(), backup); err != nil {
-		accountError(w, err)
-		return
-	}
-	file, err := os.CreateTemp(temp, "export-*.zip")
-	if err != nil {
-		accountError(w, err)
-		return
-	}
-	defer file.Close()
-	zw := zip.NewWriter(file)
-	err = zipAccountFile(zw, backup, "fuel.sqlite")
-	if err == nil {
-		err = filepath.WalkDir(s.photos.dir, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				return nil
-			}
-			rel, err := filepath.Rel(s.photos.dir, path)
-			if err != nil {
-				return err
-			}
-			return zipAccountFile(zw, path, "photos/"+filepath.ToSlash(rel))
-		})
-	}
-	err = errors.Join(err, zw.Close())
-	unlock()
-	if err == nil {
-		_, err = file.Seek(0, io.SeekStart)
-	}
+		if temp != "" {
+			_ = os.RemoveAll(temp)
+		}
+	}()
+	err = AccountCommit(r.Context(), func(ctx context.Context) error {
+		var err error
+		temp, err = os.MkdirTemp(a.cfg.AccountsRoot, ".fuel-export-")
+		if err != nil {
+			return err
+		}
+		s.stateMu.RLock()
+		defer s.stateMu.RUnlock()
+		s.photos.mu.Lock()
+		defer s.photos.mu.Unlock()
+		backup := filepath.Join(temp, "fuel.sqlite")
+		if err := s.local.db.Backup(ctx, backup); err != nil {
+			return err
+		}
+		file, err = os.CreateTemp(temp, "export-*.zip")
+		if err != nil {
+			return err
+		}
+		zw := zip.NewWriter(file)
+		err = zipAccountFile(zw, backup, "fuel.sqlite")
+		if err == nil {
+			err = filepath.WalkDir(s.photos.dir, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.IsDir() {
+					return nil
+				}
+				rel, err := filepath.Rel(s.photos.dir, path)
+				if err != nil {
+					return err
+				}
+				return zipAccountFile(zw, path, "photos/"+filepath.ToSlash(rel))
+			})
+		}
+		err = errors.Join(err, zw.Close())
+		if err == nil {
+			_, err = file.Seek(0, io.SeekStart)
+		}
+		return err
+	})
 	if err != nil {
 		accountError(w, err)
 		return

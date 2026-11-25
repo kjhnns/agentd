@@ -54,3 +54,27 @@ func TestBuildLocalWithoutVariablesCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBuildProtocolTransport(t *testing.T) {
+	for _, base := range []string{"", "https://model.example/v1"} {
+		t.Run(base, func(t *testing.T) {
+			cfg := fuel.DefaultDaemonConfig()
+			cfg.StoreMode, cfg.StateDir, cfg.Token, cfg.ModelKey = "local", t.TempDir(), "token", "model-key"
+			cfg.ModelBaseURL, cfg.ModelEffort, cfg.TurnProtocolEnabled = base, "low", true
+			svc, err := build(cfg, func(o *fuel.Options) {
+				o.Consumer, o.DisableRemote = true, true
+				transport, ok := o.ProtocolTransport.(*fuel.OpenAITransport)
+				if !ok || transport.Key != "model-key" || transport.BaseURL != base || transport.Model != cfg.Model || o.ProtocolEffort != "low" {
+					t.Fatalf("protocol transport: %+v", o.ProtocolTransport)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			if err := svc.Resolve(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

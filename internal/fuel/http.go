@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 )
 
 const (
@@ -648,16 +651,54 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
-	if in.Intent == intentLater && !s.chatAgentOn() {
+	if s.o.TurnProtocolEnabled {
+		s.protocolRouteMu.Lock()
+		defer s.protocolRouteMu.Unlock()
+	}
+	// Durable protocol identity wins even after the configuration changes.
+	if s.o.Consumer && s.local != nil {
+		id, hash, err := s.protocolIngressIdentity(r.Context(), in.ClientID)
+		if err != nil {
+			protocolHTTPError(w, err)
+			return
+		}
+		if id != "" {
+			if hash != in.hash() {
+				protocolHTTPError(w, sqlstore.ErrConflict)
+				return
+			}
+			out, err := PollProtocolTurn(r.Context(), s, id)
+			if err != nil {
+				protocolHTTPError(w, err)
+				return
+			}
+			writeProtocolLog(w, out)
+			return
+		}
+	}
+	if in.Intent == intentLater && !s.chatAgentOn() && !s.o.TurnProtocolEnabled {
 		writeErr(w, errf(409, "later_unavailable", false, "save for later requires the chat agent"))
 		return
 	}
 	in.Via = viaOf(r.Context())
+	if s.o.TurnProtocolEnabled && s.o.AccountID != "" && in.Via == "" && r.Header.Get("Authorization") == "" {
+		in.Via = "web"
+	}
 	upload := time.Since(t0)
 	// The 30 s clock starts after the body is read; the work is detached from
 	// the client connection so a disconnect never strands a started write.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.o.LogBudget)
 	defer cancel()
+	if s.o.TurnProtocolEnabled && s.o.AccountID != "" {
+		var done func()
+		var err error
+		ctx, done, err = protocolJobLease(ctx)
+		if err != nil {
+			accountError(w, err)
+			return
+		}
+		defer done()
+	}
 	now := s.o.Now()
 
 	hash := in.hash()
@@ -724,7 +765,7 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.o.AdmitLog != nil && in.Intent == intentLater && !s.chatAgentOn() {
+	if s.o.AdmitLog != nil && in.Intent == intentLater && !s.chatAgentOn() && !s.o.TurnProtocolEnabled {
 		writeErr(w, errf(409, "later_unavailable", false, "save for later requires the chat agent"))
 		return
 	}
@@ -759,6 +800,12 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		if in.Text != "" {
 			foodText += "\n" + in.Text
 		}
+	}
+
+	if s.o.TurnProtocolEnabled {
+		fresh.Wait()
+		s.runHTTPProtocol(ctx, w, in, imgs, transcript, eatenAt, now, targets.loc)
+		return
 	}
 
 	if s.o.AdmitLog != nil {
@@ -2260,6 +2307,22 @@ func (s *Service) writeEntry(w http.ResponseWriter, e Entry) {
 }
 
 func (s *Service) handleEntry(w http.ResponseWriter, r *http.Request) {
+	if s.o.Consumer && s.local != nil {
+		_, err := s.local.db.GetTurn(r.Context(), r.PathValue("id"))
+		if err == nil {
+			out, err := PollProtocolTurn(r.Context(), s, r.PathValue("id"))
+			if err != nil {
+				protocolHTTPError(w, err)
+				return
+			}
+			writeJSON(w, out.HTTPStatus, out.Entry)
+			return
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			protocolHTTPError(w, err)
+			return
+		}
+	}
 	e, ok := s.journal.Entry(r.PathValue("id"))
 	if !ok {
 		writeErr(w, errf(http.StatusNotFound, "not_found", false, "unknown entry"))
@@ -2421,4 +2484,132 @@ func (s *Service) handlePhoto(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, bytes.NewReader(b))
+}
+
+// protocolAdmissionPhase joins quota reservation to the first executor guard.
+// Its durable quota identity survives an interrupted domain admission.
+type protocolAdmissionKey struct{}
+type protocolAdmissionPhase struct {
+	identity    admissionIdentity
+	photo, done bool
+}
+
+func (s *Service) protocolAdmissionCommit(ctx context.Context, fn func(context.Context) error) error {
+	phase, ok := ctx.Value(protocolAdmissionKey{}).(*protocolAdmissionPhase)
+	if ok && !phase.done {
+		if s.o.AdmitLog != nil {
+			if err := s.o.AdmitLog(context.WithValue(ctx, admissionKey{}, phase.identity), phase.photo); err != nil {
+				return err
+			}
+		}
+		phase.done = true
+	}
+	return fn(ctx)
+}
+
+func protocolHTTPError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrProtocolTurnRequest):
+		writeErr(w, errf(400, "bad_input", false, "invalid turn request"))
+	case errors.Is(err, sqlstore.ErrConflict):
+		writeErr(w, errf(409, "idempotency_conflict", false, "client_id was used for a different request"))
+	case errors.Is(err, sql.ErrNoRows):
+		writeErr(w, errf(404, "not_found", false, "unknown entry"))
+	default:
+		accountError(w, err)
+	}
+}
+
+func writeProtocolLog(w http.ResponseWriter, out ProtocolTurnResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(out.HTTPStatus)
+	_, _ = w.Write(out.LogJSON)
+}
+
+func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in logInput, imgs []*processedImage, transcript *string, eatenAt, now time.Time, loc *time.Location) {
+	if doc, _, err := s.consumerGoals(ctx); err != nil {
+		protocolHTTPError(w, err)
+		return
+	} else if doc != nil && doc.TZ != "" {
+		loc, err = time.LoadLocation(doc.TZ)
+		if err != nil {
+			protocolHTTPError(w, err)
+			return
+		}
+	}
+	mode := in.Intent
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode == intentAsk {
+		mode = "question"
+	}
+	via := in.Via
+	if via == "" {
+		via = "app"
+	}
+	message := ProtocolMessage{Text: in.Text, Spoken: transcript != nil}
+	if transcript != nil {
+		message.Transcript = *transcript
+	}
+	var photos []ProtocolCurrentPhoto
+	cleanupCtx := ctx
+	defer func() {
+		if len(photos) == 0 {
+			return
+		}
+		id, _, err := s.protocolIngressIdentity(context.WithoutCancel(cleanupCtx), in.ClientID)
+		if err == nil && id == "" {
+			_ = s.withAccountWrites(cleanupCtx, func(context.Context) error {
+				for _, photo := range photos {
+					s.photos.remove([]string{photo.ID})
+				}
+				return nil
+			})
+		}
+	}()
+	err := s.withAccountWrites(ctx, func(context.Context) error {
+		for _, img := range imgs {
+			id, err := s.photos.save(img.Stored)
+			if err != nil {
+				return err
+			}
+			photos = append(photos, ProtocolCurrentPhoto{ID: id, Bytes: img.Model})
+		}
+		return nil
+	})
+	if err != nil {
+		protocolHTTPError(w, err)
+		return
+	}
+	auditData := struct {
+		IngressHash    string `json:"ingress_hash"`
+		AccountID      string `json:"account_id,omitempty"`
+		TokenID        string `json:"token_id,omitempty"`
+		Generation     int64  `json:"generation,omitempty"`
+		TelegramUserID int64  `json:"telegram_user_id,omitempty"`
+		LinkVersion    string `json:"link_version,omitempty"`
+	}{IngressHash: in.hash()}
+	if request, ok := ctx.Value(accountLeaseKey{}).(*requestLease); ok {
+		auditData.AccountID, auditData.TokenID, auditData.Generation = request.principal.AccountID, request.principal.TokenID, request.lease.Generation()
+	}
+	if p, ok := TelegramPrincipalFromContext(ctx); ok {
+		auditData.TelegramUserID, auditData.LinkVersion = p.UserID, p.LinkVersion
+	}
+	audit, _ := json.Marshal(auditData)
+	req := ProtocolTurnRequest{
+		Transport: s.o.ProtocolTransport, Effort: s.o.ProtocolEffort,
+		Request: ProtocolExecuteRequest{ClientID: in.ClientID, EffectiveAtExplicit: in.LocalTime != "", Metadata: audit,
+			Context: ProtocolContextRequest{Turn: ProtocolTurn{
+				StateRevision: "admission", ReceivedAt: now, EffectiveAt: eatenAt, TZ: loc.String(), Date: eatenAt.In(loc).Format("2006-01-02"),
+				Mode: mode, Via: via, Provider: s.o.ProtocolProvider, Model: s.o.ProtocolModel,
+			}, Message: message, CurrentPhotos: photos}},
+	}
+	ctx = context.WithValue(ctx, protocolAdmissionKey{}, &protocolAdmissionPhase{identity: admissionIdentity{in.ClientID, in.hash()}, photo: len(imgs) > 0})
+	out, err := RunProtocolTurn(ctx, s, req)
+	if err != nil {
+		protocolHTTPError(w, err)
+		return
+	}
+	writeProtocolLog(w, out)
 }
