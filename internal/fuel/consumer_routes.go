@@ -17,6 +17,7 @@ import (
 )
 
 // consumerWrite is the shared boundary for consumer commits.
+// Account dispatch holds the lifecycle lease before this boundary takes domain locks.
 func (s *Service) consumerWrite(ctx context.Context, fn func() error) error {
 	err := s.commitStore(ctx, func(context.Context) error { return fn() })
 	if errors.Is(err, accounts.ErrUnauthorized) {

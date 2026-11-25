@@ -584,12 +584,14 @@ func TestC6StoreWriterGuards(t *testing.T) {
 func TestC6SQLWriterInventory(t *testing.T) {
 	classes := map[string]string{}
 	for class, names := range map[string]string{
-		"account phase":                  "CommitLocal SetLocalMeta RegisterMetric UpsertButton UpsertWorkoutButton UpsertWorkout UpsertWeight DeleteWorkoutButton DeleteWorkout DeleteWeight",
+		"account phase":                  "CommitLocal SetLocalMeta RegisterMetric UpsertButton UpsertWorkoutButton UpsertWorkout UpsertWeight DeleteWorkoutButton DeleteWorkout DeleteWeight ConsumerTransact",
+		"consumer transaction":           "ConsumerTransaction.SetLocalMeta ConsumerTransaction.RegisterMetric ConsumerTransaction.UpsertWorkout ConsumerTransaction.UpsertWeight",
+		"consumer transaction read":      "ConsumerTransaction.LocalMeta ConsumerTransaction.ListMetricDefinitions ConsumerTransaction.ListWorkoutButtons",
 		"startup owner":                  "Close",
 		"export request lease":           "Backup",
 		"disabled remote or shadow":      "ImportLocal BeginLocalExport UncertainLocalExport RejectLocalExport ConflictLocalExport FailLocalExport AckLocalExport RecordExportAttempt InsertRowWithOutbox UpsertImportedRow MarkExportDone PutIdem RemoveUnconfirmedShadowRow PutShadowRow MirrorLegacy NoteShadowWrite Import",
 		"not wired into account profile": "AdmitTurn CommitTurn FailTurn CompleteTurnProjection CreatePlan ConsumePlan DeleteButton",
-		"read":                           "GetTurn ListAcceptedTurns GetTurnReceipt PendingTurnProjections ListButtons ListWorkoutButtons ListWorkouts WorkoutsOfDate ListWeights NewestWeight PendingExports ListMetricDefinitions ListRows GetIdem LocalEvents LocalValues LocalMeta LocalExports LocalExportMayRetry LocalStatus Status RowCounts GetPlan ListPlans SelectPlan LoggedUses IntegrityCheck",
+		"read":                           "GetTurn ListAcceptedTurns GetTurnReceipt PendingTurnProjections ListButtons ListWorkoutButtons ListWorkouts WorkoutsOfDate ListWeights NewestWeight PendingExports ListMetricDefinitions ListRows GetIdem LocalEvents LocalValues LocalMeta LocalExports LocalExportMayRetry LocalStatus Status RowCounts GetPlan ListPlans SelectPlan LoggedUses IntegrityCheck HasLoggedButtonKey",
 	} {
 		for _, name := range strings.Fields(names) {
 			classes[name] = class
@@ -618,13 +620,17 @@ func TestC6SQLWriterInventory(t *testing.T) {
 				continue
 			}
 			typ, ok := recv.X.(*ast.Ident)
-			if !ok || typ.Name != "Store" {
+			if !ok || (typ.Name != "Store" && typ.Name != "ConsumerTransaction") {
 				continue
 			}
-			if classes[fn.Name.Name] == "" {
-				t.Errorf("unlisted SQL entry point %s in %s", fn.Name, path)
+			name := fn.Name.Name
+			if typ.Name == "ConsumerTransaction" {
+				name = typ.Name + "." + name
 			}
-			seen[fn.Name.Name] = true
+			if classes[name] == "" {
+				t.Errorf("unlisted SQL entry point %s in %s", name, path)
+			}
+			seen[name] = true
 		}
 	}
 	for name := range classes {
@@ -667,9 +673,10 @@ func consumerRegistrations(t *testing.T) []string {
 
 func TestC6SQLWriterCallSites(t *testing.T) {
 	allowed := map[string]string{
-		"CommitLocal":    "initLocal",
-		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals",
-		"RegisterMetric": "consumerPutGoals", "UpsertButton": "consumerPutButton",
+		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight",
+		"CommitLocal":      "initLocal",
+		"SetLocalMeta":     "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals",
+		"RegisterMetric":   "consumerPutGoals", "UpsertButton": "consumerPutButton",
 		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",
 		"UpsertWeight": "consumerPostWeight", "DeleteWorkoutButton": "consumerDeleteWorkoutButton",
 		"DeleteWorkout": "consumerDeleteWorkout", "DeleteWeight": "consumerDeleteWeight",

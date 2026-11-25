@@ -89,7 +89,7 @@ func TestC7RouteTableDisabled(t *testing.T) {
 
 func TestC7RouteAuthorizationAndSize(t *testing.T) {
 	legacy := newConsumerHarness(t)
-	account := newConsumerHarness(t, func(o *Options) { o.AccountID = "ac_00000000000000000001"; o.DisableRemote = true })
+	account := newAccountFixture(t, func(o *Options) { o.Consumer = true; o.Commit = AccountCommit })
 	for _, route := range c7Routes {
 		t.Run(route.method+route.path, func(t *testing.T) {
 			req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
@@ -98,10 +98,7 @@ func TestC7RouteAuthorizationAndSize(t *testing.T) {
 			if rec.Code != 401 {
 				t.Fatalf("unauthenticated: %d %s", rec.Code, rec.Body)
 			}
-			req = httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
-			req = req.WithContext(WithPrincipal(req.Context(), Principal{account.opts.AccountID, "tk_read", "read"}))
-			rec = httptest.NewRecorder()
-			account.h.ServeHTTP(rec, req)
+			rec = account.do(route.method, route.path, account.read, json.RawMessage(route.body))
 			expected := 403
 			if route.method == "GET" {
 				expected = 200
@@ -113,10 +110,7 @@ func TestC7RouteAuthorizationAndSize(t *testing.T) {
 		})
 	}
 	// A full account principal can create account data through the same gate.
-	req := httptest.NewRequest("POST", "/fuel/weights", strings.NewReader(`{"client_id":"full","kg":80}`))
-	req = req.WithContext(WithPrincipal(req.Context(), Principal{account.opts.AccountID, "tk_full", "full"}))
-	rec := httptest.NewRecorder()
-	account.h.ServeHTTP(rec, req)
+	rec := account.do("POST", "/fuel/weights", account.bt, json.RawMessage(`{"client_id":"full","kg":80}`))
 	if rec.Code != 200 {
 		t.Fatalf("full scope: %d %s", rec.Code, rec.Body)
 	}
@@ -218,14 +212,11 @@ func TestC7BodyBoundary(t *testing.T) {
 }
 
 func TestC7AccountStoreIsolation(t *testing.T) {
-	a := newConsumerHarness(t, func(o *Options) { o.AccountID = "ac_00000000000000000001"; o.DisableRemote = true })
-	b := newConsumerHarness(t, func(o *Options) { o.AccountID = "ac_00000000000000000002"; o.DisableRemote = true })
-	request := func(h *harness, method, path, raw string) *httptest.ResponseRecorder {
+	f := newAccountFixture(t, func(o *Options) { o.Consumer = true; o.Commit = AccountCommit })
+	a, b := f.at, f.bt
+	request := func(token, method, path, raw string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(method, path, strings.NewReader(raw))
-		req = req.WithContext(WithPrincipal(req.Context(), Principal{h.opts.AccountID, "full-token", "full"}))
-		rec := httptest.NewRecorder()
-		h.h.ServeHTTP(rec, req)
+		rec := f.do(method, path, token, json.RawMessage(raw))
 		if rec.Code != 200 {
 			t.Fatalf("account request %s %s: %d %s", method, path, rec.Code, rec.Body)
 		}
@@ -260,9 +251,112 @@ func TestC7AccountStoreIsolation(t *testing.T) {
 	if goalsB.Goals != nil {
 		t.Fatal("goals crossed accounts")
 	}
-	request(a, "PUT", "/fuel/buttons/private", `{"pin_rank":1}`)
+	request(a, "POST", "/fuel/log", `{"client_id":"button-isolation-001","text":"meal"}`)
+	svc, release := f.service(t, f.a.ID)
+	defer release()
+	uses, err := svc.local.db.LoggedUses(context.Background(), "0001-01-01")
+	if err != nil || len(uses) == 0 {
+		t.Fatal("button fixture missing", err)
+	}
+	request(a, "PUT", "/fuel/buttons/"+uses[0].Key, `{"pin_rank":1}`)
 	buttonsB := decode[c7ButtonsResponse](t, request(b, "GET", "/fuel/buttons", ""))
 	if len(buttonsB.Pinned) != 0 {
 		t.Fatal("preferences crossed accounts")
+	}
+}
+
+func TestC7ConsumerWriterLeases(t *testing.T) {
+	for _, route := range c7Routes {
+		if route.method == "GET" {
+			continue
+		}
+		t.Run(route.method+route.path, func(t *testing.T) {
+			f := newAccountFixture(t, func(o *Options) { o.Consumer = true; o.Commit = AccountCommit })
+			svc, release := f.service(t, f.b.ID)
+			defer release()
+			path, body := route.path, route.body
+			create := func(path, body string) map[string]any {
+				t.Helper()
+				w := f.do("POST", path, f.bt, json.RawMessage(body))
+				requireCode(t, w, 200)
+				return decode[map[string]any](t, w)
+			}
+			switch {
+			case route.method == "DELETE" && path == "/fuel/goals":
+				w := f.do("PUT", path, f.bt, json.RawMessage(`{"goals":{"schema":"fuel.goals/1"},"base_revision":null}`))
+				requireCode(t, w, 200)
+				revision := decode[map[string]any](t, w)["revision"].(string)
+				body = `{"base_revision":"` + revision + `"}`
+			case route.method == "DELETE":
+				base := strings.TrimSuffix(path, "/missing")
+				input := `{"client_id":"lease-control","label":"Run","kcal":100,"minutes":10}`
+				if base == "/fuel/weights" {
+					input = `{"client_id":"lease-control","kg":80}`
+				} else if base == "/fuel/workout-buttons" {
+					input = `{"label":"Run","kcal":100,"minutes":10}`
+				}
+				path = base + "/" + create(base, input)["id"].(string)
+			case route.method == "PUT" && strings.HasPrefix(path, "/fuel/buttons/"):
+				create("/fuel/log", `{"client_id":"lease-button-control","text":"meal"}`)
+				uses, err := svc.local.db.LoggedUses(context.Background(), "0001-01-01")
+				if err != nil || len(uses) == 0 {
+					t.Fatal("button fixture missing", err)
+				}
+				path = "/fuel/buttons/" + uses[0].Key
+			}
+			request := func() *http.Request {
+				t.Helper()
+				lease, err := f.h.lifecycle.Begin(context.Background(), f.b.ID, f.bid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(lease.Done)
+				p := Principal{f.b.ID, f.bid, "full"}
+				ctx := context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease: lease, lifecycle: f.h.lifecycle, principal: p})
+				return httptest.NewRequest(route.method, path, strings.NewReader(body)).WithContext(ctx)
+			}
+			before := accountDataSnapshot(t, svc)
+			mux := http.NewServeMux()
+			svc.registerConsumerRoutes(mux)
+			w := httptest.NewRecorder()
+			// A request lease alone cannot commit outside the account write phase.
+			mux.ServeHTTP(w, request())
+			requireCode(t, w, 401)
+			if after := accountDataSnapshot(t, svc); before != after {
+				t.Fatal("unguarded consumer writer changed account data")
+			}
+			commits := 0
+			svc.o.Commit = func(ctx context.Context, fn func(context.Context) error) error {
+				commits++
+				lock, _ := svc.itemLocks.LoadOrStore("consumer:routes", &sync.Mutex{})
+				mu := lock.(*sync.Mutex)
+				if !mu.TryLock() {
+					t.Fatal("consumer writer took domain lock before lifecycle commit")
+				}
+				mu.Unlock()
+				return AccountCommit(ctx, fn)
+			}
+			w = httptest.NewRecorder()
+			svc.Handler().ServeHTTP(w, request())
+			requireCode(t, w, 200)
+			if commits == 0 {
+				t.Fatal("consumer writer bypassed consumerWrite")
+			}
+			if after := accountDataSnapshot(t, svc); before == after {
+				t.Fatal("guarded consumer control wrote nothing")
+			}
+			svc.o.Commit = AccountCommit
+			req := request()
+			if err := f.h.lifecycle.RevokeToken(context.Background(), f.b.ID, f.bid); err != nil {
+				t.Fatal(err)
+			}
+			before = accountDataSnapshot(t, svc)
+			w = httptest.NewRecorder()
+			svc.Handler().ServeHTTP(w, req)
+			requireCode(t, w, 401)
+			if after := accountDataSnapshot(t, svc); before != after {
+				t.Fatal("revoked consumer request changed account data")
+			}
+		})
 	}
 }
