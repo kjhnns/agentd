@@ -52,9 +52,13 @@ type DaemonConfig struct {
 	ModelKey      string // literal or "env:VAR"
 	WhisperKey    string // literal or "env:VAR"
 	ModelEffort   string
-	ModelBaseURL  string
-	CodexBin      string
-	CodexHome     string
+	// ProtocolEffortText and ProtocolEffortPhoto set the reasoning effort of the
+	// new chat path for turns without and with photos. Empty means ModelEffort.
+	ProtocolEffortText  string
+	ProtocolEffortPhoto string
+	ModelBaseURL        string
+	CodexBin            string
+	CodexHome           string
 
 	CodexExperimental bool
 	// ModelChat / ModelChatEffort: the model for non-log intents (spec 17
@@ -248,7 +252,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			"variables_key": &c.VariablesKey, "food_log_var": &c.FoodLogVar, "body_var": &c.BodyVar,
 			"bp_var": &c.BPVar, "symptom_var": &c.SymptomVar,
 			"model_provider": &c.ModelProvider, "model": &c.Model, "model_key": &c.ModelKey,
-			"model_effort": &c.ModelEffort, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
+			"model_effort": &c.ModelEffort, "protocol_effort_text": &c.ProtocolEffortText, "protocol_effort_photo": &c.ProtocolEffortPhoto, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
 			"model_base_url": &c.ModelBaseURL, "codex_bin": &c.CodexBin, "codex_home": &c.CodexHome,
 			"log_budget": &c.LogBudget, "model_timeout": &c.ModelTimeout,
 			"whisper_key":   &c.WhisperKey,

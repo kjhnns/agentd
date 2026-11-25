@@ -2593,8 +2593,17 @@ func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in
 		auditData.TelegramUserID, auditData.LinkVersion = p.UserID, p.LinkVersion
 	}
 	audit, _ := json.Marshal(auditData)
+	// Text and photo turns can use different reasoning efforts: a photo log
+	// is the slow path, and its effort is a latency setting of the operator.
+	effort := s.o.ProtocolEffortText
+	if len(photos) > 0 {
+		effort = s.o.ProtocolEffortPhoto
+	}
+	if effort == "" {
+		effort = s.o.ProtocolEffort
+	}
 	req := ProtocolTurnRequest{
-		Transport: s.o.ProtocolTransport, Effort: s.o.ProtocolEffort,
+		Transport: s.o.ProtocolTransport, Effort: effort,
 		Request: ProtocolExecuteRequest{ClientID: in.ClientID, EffectiveAtExplicit: in.LocalTime != "", Metadata: audit,
 			Context: ProtocolContextRequest{Turn: ProtocolTurn{
 				StateRevision: "admission", ReceivedAt: now, EffectiveAt: eatenAt, TZ: loc.String(), Date: accountDate(eatenAt, loc),

@@ -270,6 +270,7 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 		TurnProtocolEnabled: cfg.TurnProtocolEnabled,
 		ProtocolTransport:   transport, ProtocolProvider: cfg.ModelProvider,
 		ProtocolModel: cfg.Model, ProtocolEffort: cfg.ModelEffort,
+		ProtocolEffortText: cfg.ProtocolEffortText, ProtocolEffortPhoto: cfg.ProtocolEffortPhoto,
 		Recal:           recal,
 		Question:        question,
 		Chat:            chatOpts,

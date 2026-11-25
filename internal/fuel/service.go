@@ -33,7 +33,10 @@ type Options struct {
 	TurnProtocolEnabled                             bool
 	ProtocolTransport                               Transport
 	ProtocolProvider, ProtocolModel, ProtocolEffort string
-	PendingTelegram                                 ProtocolPendingTelegramReader
+	// ProtocolEffortText and ProtocolEffortPhoto override ProtocolEffort for
+	// turns without and with photos. Empty means ProtocolEffort.
+	ProtocolEffortText, ProtocolEffortPhoto string
+	PendingTelegram                         ProtocolPendingTelegramReader
 
 	// StartupContext holds the owner commit while New and Start recover files.
 	StartupContext context.Context
