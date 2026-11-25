@@ -597,7 +597,7 @@ func TestProtocolRound18GoalsCleared(t *testing.T) {
 			r := httptest.NewRequest(method, "/fuel/goals", nil)
 			var err error
 			if method == "PUT" {
-				_, err = h.svc.consumerPutGoals(r, h.svc.local.db, []byte(`{"base_revision":null,"goals":{"schema":"fuel.goals/1"}}`))
+				_, err = h.svc.consumerPutGoals(r, h.svc.local.db, []byte(`{"base_revision":null,"goals":{"schema":"fuel.goals/1"}}`), h.svc.o.Now())
 			} else {
 				_, err = h.svc.consumerDeleteGoals(r, h.svc.local.db, []byte(`{"base_revision":null}`))
 			}

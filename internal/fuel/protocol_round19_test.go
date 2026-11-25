@@ -284,7 +284,7 @@ func TestProtocolRound19GoalsPutGuards(t *testing.T) {
 			}
 			body, _ := json.Marshal(map[string]any{"goals": doc, "base_revision": nil})
 			req, _ := http.NewRequestWithContext(ctx, "PUT", "/fuel/goals", nil)
-			_, err := h.svc.consumerPutGoals(req, h.svc.local.db, body)
+			_, err := h.svc.consumerPutGoals(req, h.svc.local.db, body, h.svc.o.Now())
 			if (err != nil) != tc.wantError {
 				t.Fatalf("put: %v", err)
 			}
@@ -294,7 +294,7 @@ func TestProtocolRound19GoalsPutGuards(t *testing.T) {
 			stored, _ := h.svc.local.db.LocalMeta(ctx, consumerGoalsKey)
 			doc.Targets[0].Value.Abs = gp(1000.0)
 			body, _ = json.Marshal(map[string]any{"goals": doc, "base_revision": consumerRevision(stored)})
-			if _, err := h.svc.consumerPutGoals(req, h.svc.local.db, body); err == nil {
+			if _, err := h.svc.consumerPutGoals(req, h.svc.local.db, body, h.svc.o.Now()); err == nil {
 				t.Fatal("clearing draft bypassed retained basis")
 			}
 		})

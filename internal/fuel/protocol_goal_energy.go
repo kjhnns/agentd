@@ -364,7 +364,7 @@ func protocolGoalWeights(ctx context.Context, db consumerMetaReader) ([]goals.We
 	return out, nil
 }
 
-func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Facts, at time.Time) (goals.Facts, error) {
+func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Facts, doc goals.Doc, at time.Time) (goals.Facts, error) {
 	safety, err := protocolReadGoalSafety(ctx, s.local.db)
 	if err != nil {
 		return facts, err
@@ -372,7 +372,7 @@ func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Fa
 	facts = protocolMergeGoalFacts(facts, safety.Facts)
 	facts.WeightKG = safety.Facts.WeightKG
 	facts.WeightDate = safety.Facts.WeightDate
-	input, err := s.protocolGoalInput(ctx, goals.Doc{TZ: facts.TZ}, at)
+	input, err := s.protocolGoalInput(ctx, doc, at)
 	facts.Weights = input.Weights
 	return goals.ResolveSafetyFacts(facts, input.Date), err
 }

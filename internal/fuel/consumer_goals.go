@@ -107,13 +107,11 @@ func consumerCheckRevision(ctx context.Context, db consumerMetaReader, base json
 	return nil
 }
 
-// protocolGoalSaveDateKey carries an accepted receipt date through the shared PUT checks.
-type protocolGoalSaveDateKey struct{}
-
-func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {
-	at := s.o.Now()
-	// Persist a derived safety record before this route can clear the draft.
-	if err := protocolEnsureGoalSafetyStore(r.Context(), db); err != nil {
+// Callers supply the arrival instant before taking any request write locks.
+func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []byte, at time.Time) (any, error) {
+	ctx := r.Context()
+	// Retain derived safety facts before a successful save clears the draft.
+	if err := protocolEnsureGoalSafetyStore(ctx, db); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -127,56 +125,67 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 	if err != nil {
 		return nil, consumerInvalid("goals", err.Error())
 	}
+	if issues, _ := goals.Validate(doc); len(issues) > 0 {
+		return nil, consumerIssues(issues)
+	}
+	var result any
+	err = db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
+		date, err := protocolGoalDecisionDate(ctx, tx, doc, at)
+		if err != nil {
+			return err
+		}
+		result, err = s.consumerWriteGoals(ctx, tx, in.Goals, in.Base, date)
+		return err
+	})
+	return result, err
+}
+
+// consumerWriteGoals validates and publishes under the caller's guarded transaction.
+func (s *Service) consumerWriteGoals(ctx context.Context, db *sqlstore.ConsumerTransaction, raw, base json.RawMessage, date string) (any, error) {
+	doc, err := goals.Decode(raw)
+	if err != nil {
+		return nil, consumerInvalid("goals", err.Error())
+	}
 	issues, warnings := goals.Validate(doc)
 	if len(issues) > 0 {
 		return nil, consumerIssues(issues)
 	}
-	err = db.ConsumerTransact(r.Context(), func(db *sqlstore.ConsumerTransaction) error {
-		if err := consumerCheckRevision(r.Context(), db, in.Base); err != nil {
-			return err
-		}
-		definitions, err := db.ListMetricDefinitions(r.Context())
-		if err != nil {
-			return err
-		}
-		old := goals.Doc{Schema: goals.Schema}
-		for _, m := range definitions {
-			old.Metrics = append(old.Metrics, goals.Metric{ID: m.ID, Unit: m.Unit, Describe: m.Describe})
-		}
-		if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
-			return consumerIssues(issues)
-		}
-		date, _ := r.Context().Value(protocolGoalSaveDateKey{}).(string)
-		if date == "" {
-			date, err = protocolGoalDecisionDate(r.Context(), db, doc, at)
-			if err != nil {
-				return err
-			}
-		}
-		if err := s.protocolCheckGoalsPut(r.Context(), db, doc, date); err != nil {
-			return err
-		}
-		// Publish the document and its retained definitions together.
-		for _, m := range doc.Metrics {
-			if _, err := db.RegisterMetric(r.Context(), sqlstore.MetricDefinition{ID: m.ID, Unit: m.Unit, Describe: m.Describe, FirstSeen: s.o.Now()}); err != nil {
-				return err
-			}
-		}
-		if err := db.SetLocalMeta(r.Context(), consumerGoalsKey, string(in.Goals)); err != nil {
-			return err
-		}
-		if err := db.SetLocalMeta(r.Context(), goalDraftKey, ""); err != nil {
-			return err
-		}
-		return db.SetLocalMeta(r.Context(), goalProposalKey, "")
-	})
+	if err := consumerCheckRevision(ctx, db, base); err != nil {
+		return nil, err
+	}
+	definitions, err := db.ListMetricDefinitions(ctx)
 	if err != nil {
+		return nil, err
+	}
+	old := goals.Doc{Schema: goals.Schema}
+	for _, m := range definitions {
+		old.Metrics = append(old.Metrics, goals.Metric{ID: m.ID, Unit: m.Unit, Describe: m.Describe})
+	}
+	if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
+		return nil, consumerIssues(issues)
+	}
+	if err := s.protocolCheckGoalsPut(ctx, db, doc, date); err != nil {
+		return nil, err
+	}
+	// Publish the document and its retained definitions together.
+	for _, m := range doc.Metrics {
+		if _, err := db.RegisterMetric(ctx, sqlstore.MetricDefinition{ID: m.ID, Unit: m.Unit, Describe: m.Describe, FirstSeen: s.o.Now()}); err != nil {
+			return nil, err
+		}
+	}
+	if err := db.SetLocalMeta(ctx, consumerGoalsKey, string(raw)); err != nil {
+		return nil, err
+	}
+	if err := db.SetLocalMeta(ctx, goalDraftKey, ""); err != nil {
+		return nil, err
+	}
+	if err := db.SetLocalMeta(ctx, goalProposalKey, ""); err != nil {
 		return nil, err
 	}
 	if warnings == nil {
 		warnings = []goals.Issue{}
 	}
-	return map[string]any{"revision": consumerRevision(string(in.Goals)), "warnings": warnings}, nil
+	return map[string]any{"revision": consumerRevision(string(raw)), "warnings": warnings}, nil
 }
 
 func (s *Service) consumerDeleteGoals(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {

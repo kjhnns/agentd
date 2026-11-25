@@ -269,7 +269,7 @@ func TestProtocolRound23ReceiptDateCompatibility(t *testing.T) {
 			h.clk.Add(24 * time.Hour)
 			e := ProtocolExecutor{Service: h.svc}
 			err = e.applyGoalsReceipt(ctx, sqlstore.Turn{ID: "old-receipt", AcceptedAt: at}, r)
-			if (err != nil) != (date == "2026-11-99") {
+			if (err != nil) != (date != "2026-11-24") {
 				t.Fatalf("publication error=%v", err)
 			}
 			stored, readErr := h.svc.local.db.LocalMeta(ctx, consumerGoalsKey)
@@ -310,7 +310,7 @@ func TestProtocolRound23PutRequestInstant(t *testing.T) {
 			}
 			body := []byte(fmt.Sprintf(`{"goals":{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":2020}}]},"base_revision":%q}`, revision))
 			req := httptest.NewRequest("PUT", "/fuel/goals", nil)
-			if _, err := h.svc.consumerPutGoals(req, h.svc.local.db, body); err != nil {
+			if _, err := h.svc.consumerPutGoals(req, h.svc.local.db, body, h.svc.o.Now()); err != nil {
 				t.Fatal(err)
 			}
 		})

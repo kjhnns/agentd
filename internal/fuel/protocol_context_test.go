@@ -552,7 +552,7 @@ func TestProtocolServiceGoalsAndReads(t *testing.T) {
 	}
 	doc := goals.Doc{Schema: goals.Schema, TZ: "Europe/Zurich", Energy: &goals.Energy{Mode: "baseline_plus_workouts", BaselineKcal: protocolNumber(2000)}, Metrics: []goals.Metric{{ID: "x_servings", Label: "Servings", Unit: "servings", Describe: "Servings"}}, Targets: []goals.Target{{Metric: "protein_g", Kind: "floor", Value: goals.Value{PerKg: protocolNumber(2)}}, {Metric: "x_servings", Kind: "cap", Value: goals.Value{Abs: protocolNumber(10)}}}}
 	raw, _ := json.Marshal(doc)
-	if _, err = h.svc.consumerPutGoals(httptest.NewRequest("PUT", "/fuel/goals", nil), db, append(append([]byte(`{"base_revision":null,"goals":`), raw...), '}')); err != nil {
+	if _, err = h.svc.consumerPutGoals(httptest.NewRequest("PUT", "/fuel/goals", nil), db, append(append([]byte(`{"base_revision":null,"goals":`), raw...), '}'), h.svc.o.Now()); err != nil {
 		t.Fatal(err)
 	}
 	_, req := protocolFixture()

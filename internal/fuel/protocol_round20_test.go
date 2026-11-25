@@ -59,7 +59,7 @@ func TestProtocolRound20SafetyReplay(t *testing.T) {
 							raw, _ := json.Marshal(body)
 							req, _ := http.NewRequestWithContext(ctx, method, "/fuel/goals", nil)
 							if method == "PUT" {
-								_, err = h.svc.consumerPutGoals(req, h.svc.local.db, raw)
+								_, err = h.svc.consumerPutGoals(req, h.svc.local.db, raw, h.svc.o.Now())
 							} else {
 								_, err = h.svc.consumerDeleteGoals(req, h.svc.local.db, raw)
 							}
@@ -73,7 +73,7 @@ func TestProtocolRound20SafetyReplay(t *testing.T) {
 					stored, _ := h.svc.local.db.LocalMeta(ctx, consumerGoalsKey)
 					raw, _ := json.Marshal(map[string]any{"base_revision": consumerRevision(stored), "goals": energy})
 					req, _ := http.NewRequestWithContext(ctx, "PUT", "/fuel/goals", nil)
-					if _, err = h.svc.consumerPutGoals(req, h.svc.local.db, raw); err == nil {
+					if _, err = h.svc.consumerPutGoals(req, h.svc.local.db, raw, h.svc.o.Now()); err == nil {
 						t.Fatal("unsafe PUT allowed")
 					}
 					raw, _ = json.Marshal(energy)

@@ -688,8 +688,8 @@ func TestC6SQLWriterCallSites(t *testing.T) {
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight applyGoalsReceipt rememberGoalSafety protocolEnsureGoalSafetyStore",
 		"CommitLocal":      "initLocal projectProtocolFailure goalsTurnResponse", // projectProtocolFailure commits inside the executor guard
 		// Safety facts and calendar offsets use the account write guard.
-		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals goalContext applyGoalsReceipt rememberGoalSafety protocolRememberOffset protocolWriteGoalSafety",
-		"RegisterMetric": "consumerPutGoals", "UpsertButton": "consumerPutButton",
+		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerWriteGoals consumerDeleteGoals goalContext applyGoalsReceipt rememberGoalSafety protocolRememberOffset protocolWriteGoalSafety",
+		"RegisterMetric": "consumerWriteGoals", "UpsertButton": "consumerPutButton",
 		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",
 		"UpsertWeight": "consumerPostWeight", "DeleteWorkoutButton": "consumerDeleteWorkoutButton",
 		"DeleteWorkout": "consumerDeleteWorkout", "DeleteWeight": "consumerDeleteWeight",

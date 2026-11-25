@@ -30,6 +30,9 @@ const goalDraftKey = "consumer.goal_draft/1"
 const goalDraftRevisionKey = "consumer.goal_draft_revision/1"
 const goalProposalKey = "consumer.goal_proposal/1"
 const goalHistoryKey = "consumer.goal_history/1"
+
+var errGoalReceiptDate = errors.New("goals save receipt has no decision date")
+
 const goalMinorReply = "Energy goals are unavailable under age 18; please discuss nutrition goals with a clinician."
 
 type ProtocolGoalDraft struct {
@@ -193,21 +196,6 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 		c.SuspensionReason = goals.EnergySuspendedSentence
 	}
 	c.Draft.Facts.TZ = protocolGoalTZ(req.Context.Turn.TZ)
-	effective, err := s.protocolEffectiveGoalFacts(ctx, c.Draft.Facts, at)
-	if err != nil {
-		return c, "", "", err
-	}
-	c.Basis = goals.Basis(effective)
-	if len(c.Basis.Missing) > 0 {
-		c.FirstMissing = c.Basis.Missing[0]
-		c.MissingGroup = c.Basis.Missing
-	}
-	if c.Basis.Complete && !c.Ineligible {
-		d := goals.Template(c.Draft.Facts, c.Basis)
-		if issues, _ := goals.Validate(d); len(issues) == 0 {
-			c.Template = &d
-		}
-	}
 	p, err := s.local.db.LocalMeta(ctx, goalProposalKey)
 	if err != nil {
 		return c, "", "", err
@@ -226,6 +214,33 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 				}
 			}
 			c.Proposal = nil
+		}
+	}
+	decisionDoc := goals.Doc{}
+	if doc != nil {
+		decisionDoc = *doc
+	}
+	if c.Proposal != nil {
+		decisionDoc, err = goals.Decode(c.Proposal.Document)
+		if err != nil {
+			return c, "", "", err
+		}
+	}
+	effective, err := s.protocolEffectiveGoalFacts(ctx, c.Draft.Facts, decisionDoc, at)
+	if err != nil {
+		return c, "", "", err
+	}
+	c.Basis = goals.Basis(effective)
+	if len(c.Basis.Missing) > 0 {
+		c.FirstMissing = c.Basis.Missing[0]
+		c.MissingGroup = c.Basis.Missing
+	}
+	if c.Basis.Complete && !c.Ineligible {
+		facts := c.Draft.Facts
+		facts.TZ = decisionDoc.TZ
+		d := goals.Template(facts, c.Basis)
+		if issues, _ := goals.Validate(d); len(issues) == 0 {
+			c.Template = &d
 		}
 	}
 	history, err := s.local.db.LocalMeta(ctx, goalHistoryKey)
@@ -474,7 +489,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			}
 		case "ask":
 			asks++
-			effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, at)
+			effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, goals.Doc{TZ: r.Draft.Facts.TZ}, at)
 			if err != nil {
 				return nil, err
 			}
@@ -563,7 +578,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 	if asks > 0 && (proposals > 0 || accepts > 0) {
 		return nil, errors.New("ask must be the only terminal operation")
 	}
-	effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, at)
+	effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, goals.Doc{TZ: r.Draft.Facts.TZ}, at)
 	if err != nil {
 		return nil, err
 	}
@@ -717,7 +732,11 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 		out.State = current.State
 		if old, ok := s.idem.Get(t.ClientID); ok && old.EntryID == t.ID && len(old.Response) > 0 {
 			out.LogJSON = old.Response
-			return json.Unmarshal(old.Response, &out.Log)
+			err := json.Unmarshal(old.Response, &out.Log)
+			if out.Log.Status == StatusFailed {
+				out.State = sqlstore.TurnFailed
+			}
+			return err
 		}
 		var metadata struct {
 			Turn ProtocolTurn `json:"turn"`
@@ -753,7 +772,13 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 				return errors.New("goals receipt missing")
 			}
 			if err = e.applyGoalsReceipt(ctx, t, *r); err != nil {
-				return err
+				if !errors.Is(err, errGoalReceiptDate) {
+					return err
+				}
+				log.Printf("fuel: goals publication refused: %v", err)
+				out.State, out.Log.Status = sqlstore.TurnFailed, StatusFailed
+				out.Log.Blocks = []Block{textBlock("Goals were not saved. Please send the request again.")}
+				break
 			}
 			if r.Reply != "" {
 				out.Log.Blocks = append(out.Log.Blocks, textBlock(r.Reply))
@@ -792,6 +817,9 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 }
 
 func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Turn, r ProtocolGoalsReceipt) error {
+	if r.Save != nil && r.DecisionDate == "" {
+		return errGoalReceiptDate
+	}
 	s := e.Service
 	marker := "consumer.goal_applied/" + t.ID
 	applied, err := s.local.db.LocalMeta(ctx, marker)
@@ -819,15 +847,7 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 			if err != nil {
 				return err
 			}
-			date := r.DecisionDate
-			if date == "" {
-				// Older receipts retain the accepted instant but have no decision date.
-				date, err = protocolGoalDecisionDate(ctx, s.local.db, doc, t.AcceptedAt)
-				if err != nil {
-					return err
-				}
-			}
-			input, err := s.protocolGoalInputDate(ctx, date)
+			input, err := s.protocolGoalInputDate(ctx, r.DecisionDate)
 			if err != nil {
 				return err
 			}
@@ -837,13 +857,13 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 				return consumerInvalid("goals", line)
 			}
 			base, _ := json.Marshal(r.Save.BaseRevision)
-			body := append([]byte(`{"goals":`), r.Save.Document...)
-			body = append(body, []byte(`,"base_revision":`)...)
-			body = append(body, base...)
-			body = append(body, '}')
-			saveCtx := context.WithValue(ctx, protocolGoalSaveDateKey{}, date)
-			request, _ := http.NewRequestWithContext(saveCtx, http.MethodPut, "/fuel/goals", nil)
-			if _, err = s.consumerPutGoals(request, s.local.db, body); err != nil {
+			if err := protocolEnsureGoalSafetyStore(ctx, s.local.db); err != nil {
+				return err
+			}
+			if err = s.local.db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
+				_, err := s.consumerWriteGoals(ctx, tx, r.Save.Document, base, r.DecisionDate)
+				return err
+			}); err != nil {
 				return err
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"github.com/kjhnns/agentd/internal/fuel/goals"
@@ -41,7 +42,7 @@ func (s *Service) registerConsumerRoutes(mux *http.ServeMux) {
 		return
 	}
 	mux.HandleFunc("GET /fuel/goals", s.consumerRoute(s.consumerGetGoals))
-	mux.HandleFunc("PUT /fuel/goals", s.consumerRoute(s.consumerPutGoals))
+	mux.HandleFunc("PUT /fuel/goals", s.consumerGoalsRoute)
 	mux.HandleFunc("DELETE /fuel/goals", s.consumerRoute(s.consumerDeleteGoals))
 	mux.HandleFunc("GET /fuel/buttons", s.consumerRoute(s.consumerGetButtons))
 	mux.HandleFunc("POST /fuel/buttons/{key}/log", s.handleButtonLog)
@@ -56,6 +57,31 @@ func (s *Service) registerConsumerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /fuel/weights/{id}", s.consumerRoute(s.consumerDeleteWeight))
 	// The undo of a chat turn (contract C9). Registered here, not in the pinned legacy route table.
 	mux.HandleFunc("POST /fuel/turn/{turn_id}/revert", s.handleProtocolRevert)
+}
+
+type consumerArrivalKey struct{}
+
+// consumerWithArrival records when an account request reached the server.
+func consumerWithArrival(ctx context.Context, at time.Time) context.Context {
+	return context.WithValue(ctx, consumerArrivalKey{}, at)
+}
+
+// consumerArrival returns the recorded arrival instant, or the fallback.
+func consumerArrival(ctx context.Context, fallback time.Time) time.Time {
+	if at, ok := ctx.Value(consumerArrivalKey{}).(time.Time); ok {
+		return at
+	}
+	return fallback
+}
+
+// consumerGoalsRoute decides a PUT on its arrival instant: before the account
+// gate in account mode, else before the body read and the route lock.
+func (s *Service) consumerGoalsRoute(w http.ResponseWriter, r *http.Request) {
+	at := consumerArrival(r.Context(), s.o.Now())
+	handler := s.consumerRoute(func(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {
+		return s.consumerPutGoals(r, db, raw, at)
+	})
+	handler.ServeHTTP(w, r)
 }
 
 func (s *Service) consumerRoute(handler consumerHandler) http.HandlerFunc {

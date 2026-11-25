@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -128,7 +129,7 @@ func TestC7GoalsPublicationRollback(t *testing.T) {
 					}
 					return now()
 				}
-				_, err := h.svc.consumerPutGoals(httptest.NewRequest("PUT", "/fuel/goals", nil).WithContext(ctx), h.svc.local.db, []byte(body))
+				_, err := h.svc.consumerPutGoals(httptest.NewRequest("PUT", "/fuel/goals", nil).WithContext(ctx), h.svc.local.db, []byte(body), h.svc.o.Now())
 				h.svc.o.Now = now
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("cancel error: %v", err)
@@ -225,7 +226,9 @@ func TestC7GoalsStoreRevisionRace(t *testing.T) {
 					handler := h.svc.consumerDeleteGoals
 					if methods[i] == "PUT" {
 						body = fmt.Sprintf(`{"base_revision":%s,"goals":{"schema":"fuel.goals/1","metrics":[{"id":"x_%d","unit":"g","label":"A","describe":"A"}]}}`, rev, i)
-						handler = h.svc.consumerPutGoals
+						handler = func(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {
+							return h.svc.consumerPutGoals(r, db, raw, h.svc.o.Now())
+						}
 					}
 					_, err := handler(httptest.NewRequest(methods[i], "/fuel/goals", nil), db, []byte(body))
 					results <- err
