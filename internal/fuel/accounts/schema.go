@@ -74,6 +74,8 @@ ALTER TABLE apple_revocations_minimal RENAME TO apple_revocations;
 CREATE INDEX apple_revocations_pending ON apple_revocations(done_at);
 `}
 
+const schemaVersion = 3
+
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -84,7 +86,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version < 0 || version > len(migrations) {
+	if version < 0 || version > schemaVersion {
 		return fmt.Errorf("accounts: unsupported schema version %d", version)
 	}
 	for i := version; i < len(migrations); i++ {
@@ -104,7 +106,26 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err = migrateMinimisation(ctx, tx, version < 2); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = migrateErasure(ctx, tx, version < 3); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if version < 3 {
+		// Leave version 2 until both the rebuild and WAL scrub succeed.
+		if _, err = s.db.ExecContext(ctx, "VACUUM"); err != nil {
+			return err
+		}
+		if err = truncateWAL(ctx, s.db); err != nil {
+			return err
+		}
+		if _, err = s.db.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
+			return err
+		}
+		return truncateWAL(ctx, s.db)
+	}
+	return nil
 }
 
 // Lifecycle metadata is created only by explicit coordinator initialization.

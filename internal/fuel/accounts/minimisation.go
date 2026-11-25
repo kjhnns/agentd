@@ -55,10 +55,15 @@ DELETE FROM telegram_link_versions WHERE telegram_user_id NOT IN (SELECT telegra
 	return err
 }
 
-// completeCleanup erases personal rows and clears the obligation in one commit.
+// completeCleanup erases personal rows before clearing the obligation.
 // Call it only after the account files have been removed.
 func (s *Store) completeCleanup(ctx context.Context, accountID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -71,7 +76,10 @@ func (s *Store) completeCleanup(ctx context.Context, accountID string) error {
 		return err
 	}
 	if !pending {
-		return nil
+		if err = tx.Rollback(); err != nil {
+			return err
+		}
+		return truncateWAL(ctx, conn)
 	}
 	if sub != "" {
 		hash = subjectHash(sub)
@@ -94,6 +102,15 @@ func (s *Store) completeCleanup(ctx context.Context, accountID string) error {
 			return err
 		}
 	}
+	var oldAdmissions bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fuel_admissions')").Scan(&oldAdmissions); err != nil {
+		return err
+	}
+	if oldAdmissions {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM fuel_admissions WHERE account_id = ?", accountID); err != nil {
+			return err
+		}
+	}
 	if sub != "" {
 		if _, err = tx.ExecContext(ctx, "DELETE FROM admin_requests WHERE argument = ?", sub); err != nil {
 			return err
@@ -113,8 +130,15 @@ func (s *Store) completeCleanup(ctx context.Context, accountID string) error {
  deleted_at = coalesce(deleted_at, ?), apple_sub_hash = ? WHERE id = ?`, stamp(s.now()), hash, accountID); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE account_lifecycle SET cleanup_pending = 0 WHERE account_id = ?", accountID); err != nil {
+	if err = tx.Commit(); err != nil {
 		return err
 	}
-	return tx.Commit()
+	// A busy checkpoint leaves the durable obligation available for retry.
+	if err = truncateWAL(ctx, conn); err != nil {
+		return err
+	}
+	if _, err = conn.ExecContext(ctx, "UPDATE account_lifecycle SET cleanup_pending = 0 WHERE account_id = ?", accountID); err != nil {
+		return err
+	}
+	return truncateWAL(ctx, conn)
 }

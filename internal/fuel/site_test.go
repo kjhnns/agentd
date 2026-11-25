@@ -29,7 +29,13 @@ func TestSitePrivacyMinimisation(t *testing.T) {
 		want bool
 	}{
 		{"ignores email addresses supplied by Apple", true},
-		{"anonymous tombstone", true},
+		{"minimal tombstone", true},
+		{"anonymous tombstone", false},
+		{"does not wipe their raw bytes from the disk", true},
+		{"secure deletion and a truncating checkpoint before cleanup succeeds", true},
+		{"an upgrade rebuilds historical pages once", true},
+		{"including older admissions", true},
+		{"a SHA-256 hash of the source directory, with no path", true},
 		{"one-way SHA-256 hash of the Apple identifier", true},
 		{"lifecycle generation", true},
 		{"Redeemed invites stay used", true},

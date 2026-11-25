@@ -273,7 +273,7 @@ func TestC6GoalsAndTelegramStatus(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Contains(v.Features, "accounts") || !slices.Contains(v.Features, "tokens") {
+			if !slices.Contains(v.Features, "accounts") || !slices.Contains(v.Features, "tokens") || slices.Contains(v.Features, "records") {
 				t.Fatalf("features %v", v.Features)
 			}
 			if v.Goals != tc.want || v.Telegram != tc.linked {

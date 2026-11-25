@@ -358,7 +358,7 @@ func (a *AccountHandler) account(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The features tell a client which screens this server supports.
-	// A client hides what is absent. Records stay only without the consumer routes.
+	// A client hides what is absent. Account services have no records routes.
 	features := []string{"accounts", "tokens", "export"}
 	if a.web != nil {
 		features = append(features, "web_link")
@@ -368,8 +368,6 @@ func (a *AccountHandler) account(w http.ResponseWriter, r *http.Request) {
 	}
 	if consumer {
 		features = append(features, "goals", "buttons", "workouts", "weights")
-	} else {
-		features = append(features, "records")
 	}
 	out := map[string]any{"account_id": account.ID, "created_at": account.CreatedAt, "status": account.Status, "has_goals": hasGoals, "telegram_linked": linked, "features": features}
 	if a.cfg.TelegramEnabled && a.cfg.TelegramBotUsername != "" {

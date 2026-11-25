@@ -155,8 +155,8 @@ calibration, activity factors). It never fails on an unknown key; it notes it.
 
 ## C3. Accounts (package internal/fuel/accounts)
 
-One SQLite database `accounts.sqlite` (WAL, foreign keys on), opened with the module the
-repo has. Tables:
+One SQLite database `accounts.sqlite` (WAL, foreign keys and secure deletion on for every
+writer connection), opened with the module the repo has. Tables:
 
 - `accounts(id TEXT PRIMARY KEY, created_at, status, apple_sub TEXT UNIQUE, email,
   deleted_at, apple_sub_hash)`;
@@ -187,8 +187,14 @@ Behaviour:
 - `Disable`, `Enable`, `Delete`. Delete sets the status, revokes every token and removes
   the links and open codes in one transaction. Removing the data directory is the caller's
   job. Cleanup completion erases the subject, creation time, tokens, all link codes,
-  Telegram links and command history, usage, admissions and personal admin records in the
-  same transaction that clears the cleanup obligation. Only an anonymous tombstone remains:
+  Telegram links and command history, usage, current and older admissions, and personal
+  admin records in one transaction. The database import fence retains only the account id and a
+  SHA-256 hash of the source directory, with no path. A truncating WAL checkpoint must
+  succeed before the cleanup obligation is cleared; a final truncating checkpoint precedes
+  reporting completion. A busy checkpoint leaves cleanup retryable. Schema 3 hashes old
+  import sources, requeues older deletions and rebuilds historical pages with VACUUM once.
+  It records version 3 only after the rebuild and truncating checkpoint succeed, so a crash
+  retries unfinished scrubbing. Only a minimal tombstone remains in the account row:
   account id, deleted status, deletion time, lifecycle generation and lowercase hex SHA-256
   of the Apple subject. Empty compatibility columns carry no retained values. A pending
   Apple revocation obligation remains separately until fulfilled; completed obligations
@@ -362,8 +368,9 @@ Account routes (JSON; errors in the existing error body):
   `features` is a list of strings that tells a client which screens this server supports:
   `accounts`, `tokens`, `export` always; `web_link` when the web app is on; `telegram` when
   the bot is on (then `telegram_bot` carries config `telegram_bot_username` when set);
-  `goals`, `buttons`, `workouts`, `weights` for a consumer Service, else `records`. A
-  client hides what is absent and ignores strings it does not know.
+  `goals`, `buttons`, `workouts`, `weights` for a consumer Service. Account mode never
+  lists `records`, since those routes are unavailable. A client hides what is absent and
+  ignores strings it does not know.
 - `DELETE /fuel/account` `{authorization_code}`: needs scope `full` and an `app` token.
   Marks the account deleted through the lifecycle (C3), revokes at Apple (never blocks),
   closes the Service, removes the account directory, answers 204.
@@ -391,12 +398,15 @@ Rules added after the review of round 2:
   answers 401. Account mode refuses to start while any writer does not use the lease.
 - Deletion is recoverable: `Lifecycle.Delete` marks the account and records a cleanup
   obligation in one transaction; then drain, close the Service, remove the directory,
-  erase the personal database rows and clear the obligation in one transaction. At startup
-  the owner finishes every open obligation without opening the Service of that account.
+  erase the personal database rows, truncate the WAL, then clear the obligation (C3). At
+  startup the owner finishes every open obligation without opening the Service of that account.
   Migration requeues older deleted accounts so files are checked before erasure; when no
   historical deletion time exists, cleanup records its completion time. Browser links and
   sessions live in a separate database and are removed before this transaction, under the
-  durable cleanup obligation. Telegram ownership history supports erasure after unlink;
+  durable cleanup obligation. Removing the account directory deletes files but does not
+  wipe their raw disk bytes; the separate accounts database scrubs deleted values from its
+  live database and WAL files as specified in C3. Telegram ownership history supports erasure
+  after unlink;
   migration discards old orphan command and version rows whose owner cannot be recovered.
   A Telegram identity currently linked to another account keeps that account's link,
   version and replay receipts. Deletion never removes another account's current identity.

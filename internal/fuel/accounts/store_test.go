@@ -89,7 +89,7 @@ func TestOpen(t *testing.T) {
 	for _, tc := range []struct {
 		pragma string
 		want   string
-	}{{"journal_mode", "wal"}, {"foreign_keys", "1"}, {"user_version", "2"}} {
+	}{{"journal_mode", "wal"}, {"foreign_keys", "1"}, {"user_version", "3"}, {"secure_delete", "1"}} {
 		t.Run(tc.pragma, func(t *testing.T) {
 			var got string
 			if err := s.db.QueryRow("PRAGMA " + tc.pragma).Scan(&got); err != nil || got != tc.want {
@@ -108,8 +108,10 @@ func TestOpen(t *testing.T) {
 	}
 	// A replacement connection must keep its pragmas.
 	s.db.SetMaxIdleConns(0)
-	if got := countSQL(t, s, "PRAGMA foreign_keys"); got != 1 {
-		t.Fatalf("replacement foreign_keys = %d", got)
+	for _, pragma := range []string{"foreign_keys", "secure_delete"} {
+		if got := countSQL(t, s, "PRAGMA "+pragma); got != 1 {
+			t.Fatalf("replacement %s = %d", pragma, got)
+		}
 	}
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
