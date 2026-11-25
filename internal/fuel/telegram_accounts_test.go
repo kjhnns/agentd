@@ -18,6 +18,78 @@ import (
 	"github.com/kjhnns/agentd/internal/fuel/accounts"
 )
 
+// telegramTestLinks models the required atomic account-store command API.
+// Its receipts survive queue restarts because the fake account store stays alive.
+type telegramTestLinks struct {
+	mu         sync.Mutex
+	store      *accounts.Store
+	path       string
+	receipts   map[int64]string
+	loseResult bool
+}
+
+func (s *telegramTestLinks) ResolveTelegramLink(ctx context.Context, user int64) (TelegramLink, error) {
+	db, err := sql.Open("sqlite", s.path)
+	if err != nil {
+		return TelegramLink{}, err
+	}
+	defer db.Close()
+	var link TelegramLink
+	err = db.QueryRowContext(ctx, `SELECT l.account_id,l.linked_at FROM telegram_links l JOIN accounts a ON a.id=l.account_id WHERE l.telegram_user_id=? AND a.status='active'`, user).Scan(&link.AccountID, &link.Version)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = accounts.ErrUnauthorized
+	}
+	return link, err
+}
+
+func (s *telegramTestLinks) ExecuteTelegramCommand(ctx context.Context, c TelegramCommand) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if result, ok := s.receipts[c.UpdateID]; ok {
+		return result, nil
+	}
+	result := "invalid"
+	if c.Name == "start" {
+		_, err := s.store.RedeemTelegramCode(ctx, c.Code, c.UserID)
+		if err == nil {
+			result = "linked"
+		} else if !errors.Is(err, accounts.ErrCode) && !telegramUnauthorized(err) {
+			return "", err
+		}
+	} else {
+		link, err := s.ResolveTelegramLink(ctx, c.UserID)
+		if err != nil && !telegramUnauthorized(err) {
+			return "", err
+		}
+		result = "stale"
+		if err == nil && link == c.Link {
+			if err = s.store.UnlinkTelegram(ctx, link.AccountID, c.UserID); err != nil {
+				return "", err
+			}
+			result = "unlinked"
+		}
+	}
+	s.receipts[c.UpdateID] = result
+	if s.loseResult {
+		s.loseResult = false
+		return "", errors.New("lost committed command response")
+	}
+	return result, nil
+}
+
+func telegramExecuteKind(t *testing.T, b *TelegramAccountsBot, kind string) {
+	t.Helper()
+	jobs, err := b.pending(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range jobs {
+		if j.kind == kind && !b.execute(context.Background(), j) {
+			t.Fatal("job failed", kind)
+		}
+	}
+}
+
 type telegramTestService struct{ h http.Handler }
 
 func (s telegramTestService) Handler() http.Handler { return s.h }
@@ -95,7 +167,7 @@ func newTelegramAccountFixture(t *testing.T) *telegramAccountFixture {
 	api := newFakeTG(t)
 	registry := &telegramTestRegistry{handlers: map[string]http.Handler{}}
 	opts := TelegramOptions{Token: tgTok, StateDir: root, API: "http://telegram.test", Client: api.client, DisableGauges: true, RetryWait: 20 * time.Millisecond, PollSecs: 1}
-	cfg := TelegramAccountsOptions{AccountsEnabled: true, Accounts: store, Lifecycle: lifecycle, Registry: registry, Workers: 2}
+	cfg := TelegramAccountsOptions{AccountsEnabled: true, Accounts: store, Lifecycle: lifecycle, Registry: registry, Workers: 2, Links: &telegramTestLinks{store: store, path: path, receipts: map[int64]string{}}, LinkCommits: true}
 	return &telegramAccountFixture{store, lifecycle, a, b, api, registry, opts, cfg, path}
 }
 func (f *telegramAccountFixture) bot(t *testing.T) *TelegramAccountsBot {
@@ -194,6 +266,8 @@ func TestTelegramAccountsConfiguration(t *testing.T) {
 		{"no accounts", func(f *telegramAccountFixture) { f.cfg.Accounts = nil }, true},
 		{"no lifecycle", func(f *telegramAccountFixture) { f.cfg.Lifecycle = nil }, true},
 		{"no registry", func(f *telegramAccountFixture) { f.cfg.Registry = nil }, true},
+		{"no links", func(f *telegramAccountFixture) { f.cfg.Links = nil }, true},
+		{"no commit wiring", func(f *telegramAccountFixture) { f.cfg.LinkCommits = false }, true},
 		{"no state", func(f *telegramAccountFixture) { f.opts.StateDir = "" }, true},
 		{"negative workers", func(f *telegramAccountFixture) { f.cfg.Workers = -1 }, true},
 		{"default workers", func(f *telegramAccountFixture) { f.cfg.Workers = 0 }, false},
@@ -311,6 +385,7 @@ func TestTelegramAccountsLinkCodes(t *testing.T) {
 				}
 			}
 			telegramAccept(t, b, 1, telegramMessage(tgJoe, 1, "/start "+code+tc.suffix))
+			telegramExecuteKind(t, b, "start")
 			got := f.api.sentTexts()
 			if !reflect.DeepEqual(got, []string{tc.want}) {
 				t.Fatalf("reply=%v", got)
@@ -357,6 +432,7 @@ func TestTelegramAccountsUnlinkedRateLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			now = now.Add(tc.advance)
 			telegramAccept(t, b, int64(i+1), telegramMessage(tc.user, int64(i+1), "food"))
+			telegramExecuteKind(t, b, "notice")
 			texts := f.api.sentTexts()
 			if len(texts) != tc.want {
 				t.Fatalf("replies=%v", texts)
@@ -442,6 +518,7 @@ func TestTelegramAccountsUnlinkRelinkRetryRestart(t *testing.T) {
 				t.Fatal("transient failure was completed")
 			}
 			telegramAccept(t, b, 2, telegramMessage(tgJoe, 2, "/unlink"))
+			telegramExecuteKind(t, b, "unlink")
 			if _, err = f.store.ResolveTelegram(ctx, tgJoe); !errors.Is(err, accounts.ErrUnauthorized) {
 				t.Fatalf("unlink=%v", err)
 			}
@@ -451,6 +528,7 @@ func TestTelegramAccountsUnlinkRelinkRetryRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				telegramAccept(t, b, 3, telegramMessage(tgJoe, 3, "/start "+code))
+				telegramExecuteKind(t, b, "start")
 			}
 			if tc.restart {
 				b.Close()
@@ -468,7 +546,7 @@ func TestTelegramAccountsUnlinkRelinkRetryRestart(t *testing.T) {
 			if !b.execute(ctx, jobs[0]) {
 				t.Fatal("retry failed")
 			}
-			if !reflect.DeepEqual(calls, []string{f.a.ID, f.a.ID}) {
+			if !reflect.DeepEqual(calls, []string{f.a.ID}) {
 				t.Fatalf("dispatch=%v", calls)
 			}
 			if tc.relink {
@@ -949,7 +1027,7 @@ func TestTelegramAccountsDuplicateGuardIsolation(t *testing.T) {
 func TestTelegramAccountsRealServiceLease(t *testing.T) {
 	for _, scenario := range []string{"linked", "relinked", "disabled", "disable-enable"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := newAccountFixture(t)
+			f := newAccountFixture(t, func(o *Options) { o.Commit = TelegramAccountCommit })
 			ctx := context.Background()
 			code, err := f.store.CreateLinkCode(ctx, f.a.ID, accounts.PurposeTelegram)
 			if err != nil {
@@ -959,7 +1037,10 @@ func TestTelegramAccountsRealServiceLease(t *testing.T) {
 				t.Fatal(err)
 			}
 			api := newFakeTG(t)
-			b, err := NewTelegramAccountsBot(TelegramOptions{Token: tgTok, StateDir: f.cfg.AccountsRoot, API: "http://telegram.test", Client: api.client, DisableGauges: true, Now: func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) }}, f.h.TelegramOptions())
+			opts := f.h.TelegramOptions()
+			opts.Links = &telegramTestLinks{store: f.store, path: filepath.Join(f.cfg.AccountsRoot, "accounts.sqlite"), receipts: map[int64]string{}}
+			opts.LinkCommits = true
+			b, err := NewTelegramAccountsBot(TelegramOptions{Token: tgTok, StateDir: f.cfg.AccountsRoot, API: "http://telegram.test", Client: api.client, DisableGauges: true, Now: func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) }}, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -998,8 +1079,12 @@ func TestTelegramAccountsRealServiceLease(t *testing.T) {
 			}
 			svc, release := f.service(t, f.a.ID)
 			defer release()
-			if len(svc.journal.Entries()) != 1 {
-				t.Fatal("accepted job did not stay with A")
+			wantEntries := 1
+			if scenario == "relinked" {
+				wantEntries = 0
+			}
+			if len(svc.journal.Entries()) != wantEntries {
+				t.Fatalf("entries=%d want=%d", len(svc.journal.Entries()), wantEntries)
 			}
 			other, releaseOther := f.service(t, f.b.ID)
 			defer releaseOther()
@@ -1007,7 +1092,7 @@ func TestTelegramAccountsRealServiceLease(t *testing.T) {
 				t.Fatal("job moved to B after relink")
 			}
 			u, err := f.store.GetUsage(ctx, f.a.ID, time.Now().UTC().Format("2006-01-02"))
-			if err != nil || u.Turns != 1 {
+			if err != nil || u.Turns != wantEntries {
 				t.Fatalf("Telegram quota: %+v %v", u, err)
 			}
 		})
