@@ -266,6 +266,7 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 		asr = media.NewWhisper(key, cfg.WhisperModel, "")
 	}
 	opts := fuel.Options{
+		Consumer:            cfg.ConsumerEnabled && cfg.StoreMode == "local",
 		TurnProtocolEnabled: cfg.TurnProtocolEnabled,
 		ProtocolTransport:   transport, ProtocolProvider: cfg.ModelProvider,
 		ProtocolModel: cfg.Model, ProtocolEffort: cfg.ModelEffort,

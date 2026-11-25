@@ -78,3 +78,65 @@ func TestBuildProtocolTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildConsumerSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		consumer, protocol bool
+		mode               string
+	}{
+		{"both off", false, false, "local"},
+		{"consumer only", true, false, "local"},
+		{"both on", true, true, "local"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := fuel.DefaultDaemonConfig()
+			cfg.StateDir = t.TempDir()
+			cfg.StoreMode, cfg.Token, cfg.ModelKey = tc.mode, "test-token", "test-key"
+			cfg.ConsumerEnabled, cfg.TurnProtocolEnabled = tc.consumer, tc.protocol
+			cfg.ExportVariables = false
+			svc, err := build(cfg, func(o *fuel.Options) {
+				if o.Consumer != tc.consumer || o.TurnProtocolEnabled != tc.protocol || (o.ProtocolTransport != nil) != tc.protocol {
+					t.Fatal("incorrect switch wiring")
+				}
+				o.DisableRemote = true
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			if err := svc.Resolve(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			svc.Start(context.Background())
+			svc.Stop()
+			call := func(method, path, body string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer test-token")
+				req.Header.Set("Content-Type", "application/json")
+				svc.Handler().ServeHTTP(rec, req)
+				return rec
+			}
+			rec := call("GET", "/fuel/goals", "")
+			want := 404
+			if tc.consumer {
+				want = 200
+			}
+			if rec.Code != want {
+				t.Fatalf("goals route %d: %s", rec.Code, rec.Body)
+			}
+			if !tc.consumer {
+				return
+			}
+			rec = call("PUT", "/fuel/goals", `{"goals":{"schema":"fuel.goals/1","targets":[{"metric":"protein_g","kind":"floor","value":{"abs":123}}]},"base_revision":null}`)
+			if rec.Code != 200 {
+				t.Fatalf("goals write %d: %s", rec.Code, rec.Body)
+			}
+			rec = call("GET", "/fuel/snapshot", "")
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"target":123`) {
+				t.Fatalf("goals did not drive snapshot: %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
