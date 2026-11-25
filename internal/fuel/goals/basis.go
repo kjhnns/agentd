@@ -156,6 +156,15 @@ func Basis(f Facts) GoalBasis {
 	return b
 }
 
+// EnergyFloor rounds upward to 10 kcal so rounding never weakens the bound.
+// Zero means the account has no complete valid basis.
+func EnergyFloor(basis GoalBasis) float64 {
+	if !basis.Complete {
+		return 0
+	}
+	return math.Ceil(math.Max(1200, math.Max(basis.BMRKcal, .75*basis.TDEEKcal))/10) * 10
+}
+
 // Template returns the same minimal document for the same facts and basis.
 func Template(f Facts, b GoalBasis) Doc {
 	d := Doc{Schema: Schema, TZ: f.TZ}

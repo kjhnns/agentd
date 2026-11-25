@@ -60,6 +60,8 @@ type Coffee struct {
 
 // EnergyState is the snapshot's `energy` object (18.5).
 type EnergyState struct {
+	Suspended         bool        `json:"suspended,omitempty"`
+	SuspensionReason  string      `json:"suspension_reason,omitempty"`
 	State             string      `json:"state"` // legacy | provisional | formula
 	Target            *float64    `json:"target"`
 	MaintenanceKcal   *float64    `json:"maintenance_kcal"`

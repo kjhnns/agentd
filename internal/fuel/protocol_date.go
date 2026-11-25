@@ -36,8 +36,8 @@ func (s *Service) accountLocation(ctx context.Context) (*time.Location, error) {
 		fallback = t.loc
 	}
 	var doc *goals.Doc
-	if s.o.Consumer {
-		doc, _, err = s.consumerGoals(ctx)
+	if s.o.Consumer && s.local != nil {
+		_, doc, err = consumerGoalsDocument(ctx, s.local.db)
 		if err != nil {
 			return nil, err
 		}

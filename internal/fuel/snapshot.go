@@ -45,17 +45,20 @@ type Snapshot struct {
 }
 
 type MacroState struct {
-	Key           string   `json:"key"`
-	Label         string   `json:"label"`
-	Unit          string   `json:"unit"`
-	Kind          string   `json:"kind"`
-	Consumed      float64  `json:"consumed"`
-	UnknownRows   int      `json:"unknown_rows"`
-	Target        *float64 `json:"target"`
-	PaceTargetNow *float64 `json:"pace_target_now"`
-	Status        string   `json:"status"`
-	UnknownItems  int      `json:"unknown_items,omitempty"`
-	Unresolved    string   `json:"unresolved,omitempty"`
+	AdjustedForSafety bool     `json:"adjusted_for_safety,omitempty"`
+	Suspended         bool     `json:"suspended,omitempty"`
+	SuspensionReason  string   `json:"suspension_reason,omitempty"`
+	Key               string   `json:"key"`
+	Label             string   `json:"label"`
+	Unit              string   `json:"unit"`
+	Kind              string   `json:"kind"`
+	Consumed          float64  `json:"consumed"`
+	UnknownRows       int      `json:"unknown_rows"`
+	Target            *float64 `json:"target"`
+	PaceTargetNow     *float64 `json:"pace_target_now"`
+	Status            string   `json:"status"`
+	UnknownItems      int      `json:"unknown_items,omitempty"`
+	Unresolved        string   `json:"unresolved,omitempty"`
 }
 
 type NextAction struct {

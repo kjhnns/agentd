@@ -93,8 +93,15 @@ func protocolProviderContext(_ ProtocolContextRequest, c ProtocolContext) ([]byt
 	}
 	if c.Goals.Result != nil {
 		goals["energy_kcal"] = c.Goals.Result.EnergyKcal
+		if c.Goals.Result.Suspended {
+			goals["suspended"] = true
+			goals["suspension_reason"] = c.Goals.Result.SuspensionReason
+		}
 		targets := []any{}
 		for _, s := range c.Goals.Result.States {
+			if s.Suspended {
+				continue
+			}
 			targets = append(targets, []any{s.Metric, s.Kind, s.Period, s.Target, s.Low, s.High, s.Consumed, s.Status, s.UnknownItems, s.Unresolved})
 		}
 		goals["targets"] = targets

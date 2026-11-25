@@ -4,6 +4,7 @@ const Schema = "fuel.goals/1"
 
 type Doc struct {
 	// SafetyFacts comes from account metadata and is never part of the document.
+	Ineligible   bool          `json:"-"`
 	SafetyFacts  *Facts        `json:"-"`
 	Schema       string        `json:"schema"`
 	Updated      string        `json:"updated,omitempty"`
@@ -79,12 +80,18 @@ type Input struct {
 	Unknown        map[string]int
 }
 
+const EnergySuspendedSentence = "Energy goals are suspended while age is under 18; please discuss nutrition goals with a clinician."
+
 type Result struct {
-	EnergyKcal *float64 `json:"energy_kcal"`
-	States     []State  `json:"states"`
+	Suspended        bool     `json:"suspended,omitempty"`
+	SuspensionReason string   `json:"suspension_reason,omitempty"`
+	EnergyKcal       *float64 `json:"energy_kcal"`
+	States           []State  `json:"states"`
 }
 
 type State struct {
+	Suspended         bool     `json:"suspended,omitempty"`
+	SuspensionReason  string   `json:"suspension_reason,omitempty"`
 	AdjustedForSafety bool     `json:"adjusted_for_safety,omitempty"`
 	Metric            string   `json:"metric"`
 	Label             string   `json:"label"`

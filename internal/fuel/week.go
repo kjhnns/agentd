@@ -35,23 +35,29 @@ type DayCell struct {
 
 // PeriodBudget is one budget over seven dates.
 type PeriodBudget struct {
-	Key         string    `json:"key"`
-	Label       string    `json:"label"`
-	Unit        string    `json:"unit"`
-	Kind        string    `json:"kind"`
-	Info        string    `json:"info"`
-	Days        []DayCell `json:"days"`
-	DaysMet     *int      `json:"days_met"`
-	DaysJudged  int       `json:"days_judged"`
-	Consumed    float64   `json:"consumed"`
-	UnknownRows int       `json:"unknown_rows"`
-	Mean        *float64  `json:"mean"`
-	MeanDays    int       `json:"mean_days"`
-	MeanTarget  *float64  `json:"mean_target"`
+	Suspended        bool      `json:"suspended,omitempty"`
+	SuspensionReason string    `json:"suspension_reason,omitempty"`
+	Key              string    `json:"key"`
+	Label            string    `json:"label"`
+	Unit             string    `json:"unit"`
+	Kind             string    `json:"kind"`
+	Info             string    `json:"info"`
+	Days             []DayCell `json:"days"`
+	DaysMet          *int      `json:"days_met"`
+	DaysJudged       int       `json:"days_judged"`
+	Consumed         float64   `json:"consumed"`
+	UnknownRows      int       `json:"unknown_rows"`
+	Mean             *float64  `json:"mean"`
+	MeanDays         int       `json:"mean_days"`
+	MeanTarget       *float64  `json:"mean_target"`
 }
 
 // WeekBudget adds the week target, what is left and the pace value.
 type WeekBudget struct {
+	AdjustedForSafety bool     `json:"adjusted_for_safety,omitempty"`
+	Basis             string   `json:"basis,omitempty"`
+	Low               *float64 `json:"low,omitempty"`
+	High              *float64 `json:"high,omitempty"`
 	PeriodBudget
 	UnknownItems    int      `json:"unknown_items,omitempty"`
 	Unresolved      string   `json:"unresolved,omitempty"`
@@ -157,19 +163,25 @@ type WeekView struct {
 
 // WeekCompactBudget is one budget of the snapshot's `week_budgets`.
 type WeekCompactBudget struct {
-	UnknownItems    int      `json:"unknown_items,omitempty"`
-	Unresolved      string   `json:"unresolved,omitempty"`
-	Status          string   `json:"status,omitempty"`
-	Key             string   `json:"key"`
-	Unit            string   `json:"unit"`
-	Kind            string   `json:"kind"`
-	Target          *float64 `json:"target"`
-	TargetEstimated bool     `json:"target_estimated"`
-	Consumed        float64  `json:"consumed"`
-	Remaining       *float64 `json:"remaining"`
-	PaceNow         *float64 `json:"pace_now"`
-	Last7DaysMet    *int     `json:"last7_days_met"`
-	Last7DaysJudged int      `json:"last7_days_judged"`
+	AdjustedForSafety bool     `json:"adjusted_for_safety,omitempty"`
+	Basis             string   `json:"basis,omitempty"`
+	Low               *float64 `json:"low,omitempty"`
+	High              *float64 `json:"high,omitempty"`
+	Suspended         bool     `json:"suspended,omitempty"`
+	SuspensionReason  string   `json:"suspension_reason,omitempty"`
+	UnknownItems      int      `json:"unknown_items,omitempty"`
+	Unresolved        string   `json:"unresolved,omitempty"`
+	Status            string   `json:"status,omitempty"`
+	Key               string   `json:"key"`
+	Unit              string   `json:"unit"`
+	Kind              string   `json:"kind"`
+	Target            *float64 `json:"target"`
+	TargetEstimated   bool     `json:"target_estimated"`
+	Consumed          float64  `json:"consumed"`
+	Remaining         *float64 `json:"remaining"`
+	PaceNow           *float64 `json:"pace_now"`
+	Last7DaysMet      *int     `json:"last7_days_met"`
+	Last7DaysJudged   int      `json:"last7_days_judged"`
 }
 
 // WeekCompact is the snapshot's `week_budgets` (19.7).
@@ -643,6 +655,7 @@ func (in *snapInput) weekCompact() *WeekCompact {
 		l := v.Last7.Budgets[i]
 		c.Budgets = append(c.Budgets, WeekCompactBudget{Key: b.Key, Unit: b.Unit, Kind: b.Kind, Target: b.Target, TargetEstimated: b.TargetEstimated,
 			UnknownItems: b.UnknownItems, Unresolved: b.Unresolved, Status: b.Status,
+			AdjustedForSafety: b.AdjustedForSafety, Basis: b.Basis, Low: b.Low, High: b.High, Suspended: b.Suspended, SuspensionReason: b.SuspensionReason,
 			Consumed: b.Consumed, Remaining: b.Remaining, PaceNow: b.PaceNow, Last7DaysMet: l.DaysMet, Last7DaysJudged: l.DaysJudged})
 	}
 	return c

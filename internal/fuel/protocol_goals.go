@@ -54,19 +54,20 @@ type ProtocolGoalsHistory struct {
 }
 
 type ProtocolGoalsContext struct {
-	Ineligible      bool                   `json:"ineligible"`
-	StaleProposalID string                 `json:"-"`
-	ContextID       string                 `json:"context_id"`
-	Message         string                 `json:"message"`
-	Goals           *goals.Doc             `json:"goals"`
-	BaseRevision    *string                `json:"base_revision"`
-	Draft           ProtocolGoalDraft      `json:"draft"`
-	Basis           goals.GoalBasis        `json:"goal_basis"`
-	Template        *goals.Doc             `json:"goal_template,omitempty"`
-	MissingGroup    []string               `json:"missing_group"`
-	FirstMissing    string                 `json:"first_missing,omitempty"`
-	Proposal        *ProtocolGoalsProposal `json:"proposal,omitempty"`
-	History         []ProtocolGoalsHistory `json:"history"`
+	SuspensionReason string                 `json:"suspension_reason,omitempty"`
+	Ineligible       bool                   `json:"ineligible"`
+	StaleProposalID  string                 `json:"-"`
+	ContextID        string                 `json:"context_id"`
+	Message          string                 `json:"message"`
+	Goals            *goals.Doc             `json:"goals"`
+	BaseRevision     *string                `json:"base_revision"`
+	Draft            ProtocolGoalDraft      `json:"draft"`
+	Basis            goals.GoalBasis        `json:"goal_basis"`
+	Template         *goals.Doc             `json:"goal_template,omitempty"`
+	MissingGroup     []string               `json:"missing_group"`
+	FirstMissing     string                 `json:"first_missing,omitempty"`
+	Proposal         *ProtocolGoalsProposal `json:"proposal,omitempty"`
+	History          []ProtocolGoalsHistory `json:"history"`
 }
 
 // ProtocolGoalsReceipt retains replayable metadata effects without food projections.
@@ -151,7 +152,7 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 	if err != nil {
 		return c, "", "", err
 	}
-	c.Goals, c.BaseRevision = doc, consumerRevision(raw)
+	c.Goals, c.BaseRevision = protocolGoalContextDoc(doc), consumerRevision(raw)
 	draftRaw, err := s.local.db.LocalMeta(ctx, goalDraftKey)
 	if err != nil {
 		return c, "", "", err
@@ -169,6 +170,11 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 	if c.BaseRevision != nil {
 		current = *c.BaseRevision
 	}
+	// A goals turn runs under the account write guard. The draft may be the only source of
+	// the safety record, so persist the record before anything can clear the draft.
+	if err = protocolEnsureGoalSafetyStore(ctx, s.local.db); err != nil {
+		return c, "", "", err
+	}
 	if draftRaw != "" && (s.o.Now().Sub(c.Draft.UpdatedAt) >= 30*24*time.Hour || revision != current) {
 		if err = s.local.db.SetLocalMeta(ctx, goalDraftKey, ""); err != nil {
 			return c, "", "", err
@@ -182,13 +188,16 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 	}
 	c.Draft.Facts = protocolMergeGoalFacts(c.Draft.Facts, safety.Facts)
 	c.Ineligible = safety.Ineligible
+	if c.Ineligible {
+		c.SuspensionReason = goals.EnergySuspendedSentence
+	}
 	c.Draft.Facts.TZ = protocolGoalTZ(req.Context.Turn.TZ)
 	c.Basis = goals.Basis(c.Draft.Facts)
 	if len(c.Basis.Missing) > 0 {
 		c.FirstMissing = c.Basis.Missing[0]
 		c.MissingGroup = c.Basis.Missing
 	}
-	if c.Basis.Complete {
+	if c.Basis.Complete && !c.Ineligible {
 		d := goals.Template(c.Draft.Facts, c.Basis)
 		if issues, _ := goals.Validate(d); len(issues) == 0 {
 			c.Template = &d
@@ -589,9 +598,6 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 	if len(inputs) > 0 {
 		input = inputs[0]
 	}
-	if input.WeightKg != nil {
-		f.WeightKG = input.WeightKg
-	}
 	if goalHasEnergy(d) && (f.AgeYears != nil && *f.AgeYears < 18 || d.Profile != nil && d.Profile.BirthYear != nil && now.Year()-*d.Profile.BirthYear < 18) {
 		return goalMinorReply
 	}
@@ -632,7 +638,10 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 	sedentary := "sedentary"
 	anthropometrics.Activity = &sedentary
 	if basal := goals.Basis(anthropometrics); basal.Complete {
-		minimum = math.Max(minimum, basal.BMRKcal)
+		minimum = goals.EnergyFloor(basal)
+	}
+	if b.Complete {
+		minimum = goals.EnergyFloor(b)
 	}
 	for _, t := range d.Targets {
 		if t.Metric != "kcal" {
@@ -642,6 +651,17 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 		if !resolved {
 			return "Please supply an absolute energy target that can be checked."
 		}
+		if b.Complete {
+			floor := minimum
+			if t.Period == "week" {
+				floor *= 7
+			}
+			if value < floor {
+				return fmt.Sprintf("I cannot propose an energy target below %.0f kcal per day.", minimum)
+			}
+			continue
+		}
+		// Preserve the pasted-document daily minimum when the interview is incomplete.
 		top := value
 		if t.Kind == "range" {
 			tolerance := .1
@@ -650,34 +670,12 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 			}
 			top *= 1 + tolerance
 		}
-		// Check both the exact value and the whole-kcal value the evaluator applies.
-		value = math.Min(value, math.Round(value))
-		top = math.Min(top, math.Round(top))
-		if t.Period == "week" {
-			value /= 7
-			top /= 7
-		}
-		if (t.Period != "week" || b.Complete) && (t.Kind == "cap" || t.Kind == "range") && top < minimum {
-			nearest := minimum
-			if b.Complete {
-				allowed := .75 * b.TDEEKcal
-				if t.Kind == "range" {
-					tolerance := .1
-					if t.Tolerance != nil {
-						tolerance = *t.Tolerance
-					}
-					allowed *= 1 + tolerance
-				}
-				nearest = math.Max(nearest, allowed)
-			}
-			return fmt.Sprintf("I cannot propose an energy cap or range top below %.0f kcal per day.", math.Ceil(nearest))
-		}
-		if b.Complete && value < .75*b.TDEEKcal {
-			return fmt.Sprintf("I cannot propose an energy target below %.0f kcal per day.", math.Ceil(.75*b.TDEEKcal))
+		if t.Period != "week" && (t.Kind == "cap" || t.Kind == "range") && math.Min(top, math.Round(top)) < minimum {
+			return fmt.Sprintf("I cannot propose an energy cap or range top below %.0f kcal per day.", minimum)
 		}
 	}
-	if b.Complete && d.Energy != nil && *d.Energy.BaselineKcal < .75*b.TDEEKcal {
-		return fmt.Sprintf("I cannot propose an energy target below %.0f kcal per day.", math.Ceil(.75*b.TDEEKcal))
+	if b.Complete && d.Energy != nil && *d.Energy.BaselineKcal < minimum {
+		return fmt.Sprintf("I cannot propose an energy target below %.0f kcal per day.", minimum)
 	}
 	return ""
 }

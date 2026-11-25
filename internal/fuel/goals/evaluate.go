@@ -45,6 +45,11 @@ func ResolveTarget(doc Doc, t Target, in Input) (*float64, string, string) {
 // Evaluate resolves applicable targets. Input sums already belong to Date.
 func Evaluate(doc Doc, in Input) Result {
 	result := Result{EnergyKcal: energyFor(doc, in), States: []State{}}
+	if doc.Ineligible {
+		result.EnergyKcal = nil
+		result.Suspended = true
+		result.SuspensionReason = EnergySuspendedSentence
+	}
 	type key struct{ metric, period string }
 	chosen := map[key]int{}
 	for i, t := range doc.Targets {
@@ -66,28 +71,21 @@ func Evaluate(doc Doc, in Input) Result {
 		if s.Period == "week" {
 			s.Consumed = in.WeekIntake[t.Metric]
 		}
+		if doc.Ineligible && t.Metric == "kcal" {
+			s.Suspended, s.SuspensionReason = true, EnergySuspendedSentence
+			s.Basis = EnergySuspendedSentence
+			result.States = append(result.States, s)
+			continue
+		}
 		v, basis, reason := ResolveTarget(doc, t, in)
 		s.Basis, s.Unresolved = basis, reason
 		if v != nil {
-			tolerance := .1
-			if t.Tolerance != nil {
-				tolerance = *t.Tolerance
-			}
-			if floor, ok := safetyFloor(doc, in); ok && t.Metric == "kcal" && (t.Kind == "cap" || t.Kind == "range") {
+			if floor := safetyFloor(doc); floor > 0 && t.Metric == "kcal" {
 				if period(t) == "week" {
 					floor *= 7
 				}
-				top := *v
-				if t.Kind == "range" {
-					top *= 1 + tolerance
-				}
-				if top < floor || math.Round(top) < floor {
-					top = math.Ceil(floor)
-					adjusted := top
-					if t.Kind == "range" {
-						adjusted /= 1 + tolerance
-					}
-					v = number(adjusted)
+				if *v < floor {
+					v = number(floor)
 					s.AdjustedForSafety = true
 					s.Basis += ". Energy target adjusted for safety."
 				}
@@ -177,21 +175,10 @@ func roundMetric(v float64, unit string) float64 {
 	}
 }
 
-// Current logged weight takes precedence over the interview weight for safety.
-func safetyFloor(doc Doc, in Input) (float64, bool) {
+// The retained basis owns its weight independently of evaluation inputs.
+func safetyFloor(doc Doc) float64 {
 	if doc.SafetyFacts == nil {
-		return 0, false
+		return 0
 	}
-	f := *doc.SafetyFacts
-	if f.Sex == nil {
-		return 0, false
-	}
-	if in.WeightKg != nil {
-		f.WeightKG = in.WeightKg
-	}
-	b := Basis(f)
-	if !b.Complete {
-		return 0, false
-	}
-	return math.Max(b.BMRKcal, 1200), true
+	return EnergyFloor(Basis(*doc.SafetyFacts))
 }

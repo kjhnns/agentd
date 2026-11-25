@@ -30,16 +30,26 @@ type consumerMetaReader interface {
 }
 
 func consumerGoals(ctx context.Context, db consumerMetaReader) (string, *goals.Doc, error) {
+	safety, err := protocolReadGoalSafety(ctx, db)
+	if err != nil {
+		return "", nil, err
+	}
+	raw, doc, err := consumerGoalsDocument(ctx, db)
+	if err != nil || doc == nil {
+		return raw, nil, err
+	}
+	doc.Ineligible = safety.Ineligible
+	doc.SafetyFacts = &safety.Facts
+	return raw, doc, err
+}
+
+// Calendar reads need only the document and can use a read-only connection.
+func consumerGoalsDocument(ctx context.Context, db consumerMetaReader) (string, *goals.Doc, error) {
 	raw, err := db.LocalMeta(ctx, consumerGoalsKey)
 	if err != nil || raw == "" {
 		return raw, nil, err
 	}
 	doc, err := goals.Decode([]byte(raw))
-	if err != nil {
-		return raw, nil, err
-	}
-	safety, err := protocolReadGoalSafety(ctx, db)
-	doc.SafetyFacts = &safety.Facts
 	return raw, &doc, err
 }
 
@@ -94,6 +104,10 @@ func consumerCheckRevision(ctx context.Context, db consumerMetaReader, base json
 }
 
 func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {
+	// Persist a derived safety record before this route can clear the draft.
+	if err := protocolEnsureGoalSafetyStore(r.Context(), db); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Goals json.RawMessage `json:"goals"`
 		Base  json.RawMessage `json:"base_revision"`
@@ -151,6 +165,10 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 }
 
 func (s *Service) consumerDeleteGoals(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {
+	// Persist a derived safety record before this route can clear the draft.
+	if err := protocolEnsureGoalSafetyStore(r.Context(), db); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Base json.RawMessage `json:"base_revision"`
 	}

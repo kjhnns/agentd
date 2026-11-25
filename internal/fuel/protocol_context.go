@@ -216,6 +216,7 @@ type ProtocolMetric struct {
 }
 
 type ProtocolGoalsData struct {
+	Ineligible  bool
 	SafetyFacts *goals.Facts
 	Metrics     []ProtocolMetric
 	Raw         []byte
@@ -393,6 +394,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 			return out, errors.New("protocol: goals timezone differs from accepted turn")
 		}
 		doc.SafetyFacts = gd.SafetyFacts
+		doc.Ineligible = gd.Ineligible
 		c.Goals.Document = &doc
 		expected := mondayOf(date)
 		for _, in := range gd.Inputs.Items {
@@ -651,6 +653,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		return out, err
 	}
 	out.Context = c
+	c.Goals.Document = protocolGoalContextDoc(c.Goals.Document)
 	out.JSON, err = json.Marshal(c)
 	return out, err
 }
@@ -1121,6 +1124,7 @@ func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) 
 	out.Raw = []byte(raw)
 	if doc != nil {
 		out.SafetyFacts = doc.SafetyFacts
+		out.Ineligible = doc.Ineligible
 	}
 	if rev := consumerRevision(raw); rev != nil {
 		out.Revision = *rev

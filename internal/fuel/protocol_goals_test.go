@@ -237,10 +237,10 @@ func TestGoalsGuards(t *testing.T) {
 		pasted  bool
 		want    string
 	}{
-		{"bmr", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":1600}}]}`, "", false, "below 2012"},
-		{"deficit", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"floor","value":{"abs":2000}}]}`, "", false, "below 2012"},
-		{"range", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"range","value":{"abs":1500},"tolerance":0.1}]}`, "", false, "below 2213"},
-		{"weekly deficit", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":14000},"period":"week"}]}`, "", false, "below 2012"},
+		{"bmr", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":1600}}]}`, "", false, "below 2020"},
+		{"deficit", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"floor","value":{"abs":2000}}]}`, "", false, "below 2020"},
+		{"range", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"range","value":{"abs":1500},"tolerance":0.1}]}`, "", false, "below 2020"},
+		{"weekly deficit", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":14000},"period":"week"}]}`, "", false, "below 2020"},
 		{"safe", goalTestFacts(), `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":2280}}]}`, "", false, ""},
 		{"incomplete", goals.Facts{}, `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":2000}}]}`, "please", false, "complete the goal facts"},
 		{"numeral", goals.Facts{}, `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":2000}}]}`, "2000", false, ""},
@@ -254,7 +254,7 @@ func TestGoalsGuards(t *testing.T) {
 		{"minor", goals.Facts{AgeYears: gp(17)}, `{"schema":"fuel.goals/1","energy":{"mode":"fixed","baseline_kcal":2000}}`, "", true, "age 18"},
 		{"minor document without energy", goals.Facts{}, `{"schema":"fuel.goals/1","profile":{"birth_year":2010}}`, "", true, ""},
 		{"minor document", goals.Facts{}, `{"schema":"fuel.goals/1","profile":{"birth_year":2010},"energy":{"mode":"fixed","baseline_kcal":2000}}`, "", true, "age 18"},
-		{"baseline deficit", goalTestFacts(), `{"schema":"fuel.goals/1","energy":{"mode":"fixed","baseline_kcal":1800}}`, "", true, "below 2012"},
+		{"baseline deficit", goalTestFacts(), `{"schema":"fuel.goals/1","energy":{"mode":"fixed","baseline_kcal":1800}}`, "", true, "below 2020"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := goals.Decode([]byte(tc.doc))
@@ -799,7 +799,7 @@ func TestGoalsRefusalLanguageInvariant(t *testing.T) {
 			out := goalRun(t, h, "language", text, goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
 				return turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: json.RawMessage(`{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":1000}}]}`)})}}
 			}))
-			if goalReply(out) != "I cannot propose an energy cap or range top below 2012 kcal per day." || goalProposal(out) != nil {
+			if goalReply(out) != "I cannot propose an energy target below 2020 kcal per day." || goalProposal(out) != nil {
 				t.Fatal(out.Log)
 			}
 		})

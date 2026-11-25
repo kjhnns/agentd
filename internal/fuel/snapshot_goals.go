@@ -150,7 +150,12 @@ func (in *snapInput) goalsPace(date string) (*Targets, float64, float64) {
 
 func goalsMacro(st goals.State, elapsed float64, legacy bool) MacroState {
 	m := MacroState{Key: st.Metric, Label: st.Label, Unit: st.Unit, Kind: st.Kind, Consumed: st.Consumed,
+		AdjustedForSafety: st.AdjustedForSafety, Suspended: st.Suspended, SuspensionReason: st.SuspensionReason,
 		UnknownRows: st.UnknownItems, UnknownItems: st.UnknownItems, Target: st.Target, Status: st.Status, Unresolved: st.Unresolved}
+	if st.Suspended {
+		m.Status = "suspended"
+		return m
+	}
 	if m.Target != nil && m.Kind != "cap" {
 		m.PaceTargetNow = fptr(round1(*m.Target * elapsed))
 	}
@@ -231,7 +236,10 @@ func (in *snapInput) fillGoalsSnapshot(s *Snapshot) {
 		}
 	}
 	s.DayType, s.DayClass = in.goalsDayType(in.date), "unknown"
-	s.Energy = EnergyState{State: "formula", Target: result.EnergyKcal, Calibration: CalibResult{State: "off"}}
+	s.Energy = EnergyState{State: "formula", Target: result.EnergyKcal, Calibration: CalibResult{State: "off"}, Suspended: result.Suspended, SuspensionReason: result.SuspensionReason}
+	if result.Suspended {
+		s.Energy.State = "suspended"
+	}
 	s.BudgetScore = goalsScore(result.States, func(goals.State) bool { return true })
 	s.DayScore = goalsScore(result.States, func(st goals.State) bool {
 		for _, m := range macroDefs {
@@ -305,7 +313,7 @@ func (in *snapInput) fillGoalsWeek(v *WeekView) {
 			continue
 		}
 		period := func(days []WeekDay) PeriodBudget {
-			p := PeriodBudget{Key: st.Metric, Label: st.Label, Unit: st.Unit, Kind: st.Kind, Days: []DayCell{}}
+			p := PeriodBudget{Key: st.Metric, Label: st.Label, Unit: st.Unit, Kind: st.Kind, Days: []DayCell{}, Suspended: st.Suspended, SuspensionReason: st.SuspensionReason}
 			for _, day := range days {
 				cell := DayCell{Date: day.Date, Result: "none"}
 				if day.Date <= in.date {
@@ -317,11 +325,15 @@ func (in *snapInput) fillGoalsWeek(v *WeekView) {
 				} else {
 					cell.Result = "future"
 				}
+				if st.Suspended {
+					cell.Result = "suspended"
+				}
 				p.Days = append(p.Days, cell)
 			}
 			return p
 		}
 		b := WeekBudget{PeriodBudget: period(v.Week.Days), Target: st.Target,
+			Basis: st.Basis, AdjustedForSafety: st.AdjustedForSafety, Low: st.Low, High: st.High,
 			UnknownItems: st.UnknownItems, Unresolved: st.Unresolved, Status: st.Status}
 		if st.Target != nil {
 			b.Remaining = fptr(round1(*st.Target - st.Consumed))

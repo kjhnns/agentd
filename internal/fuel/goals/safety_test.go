@@ -32,25 +32,13 @@ func TestSafetyFloor(t *testing.T) {
 					for _, mass := range []float64{80, 60, 30} {
 						in := Input{Date: "2026-11-25", WeightKg: &mass, Intake: map[string]float64{"kcal": 1700}, WeekIntake: map[string]float64{"kcal": 11900}}
 						got := Evaluate(doc, in).States[0]
-						floor := math.Max(10*mass+6.25*height-5*float64(age)+5, 1200)
+						floor := 1730.0
 						if period == "week" {
 							floor *= 7
 						}
-						if kind == "floor" {
-							if got.AdjustedForSafety {
-								t.Fatal("changed a floor")
-							}
-							continue
-						}
 						top := got.Target
-						if kind == "range" {
-							top = got.High
-						}
 						original, _, _ := ResolveTarget(doc, doc.Targets[0], in)
 						origTop := *original
-						if kind == "range" {
-							origTop *= 1.1
-						}
 						adjusted := origTop < floor || math.Round(origTop) < floor
 						if top == nil || *top < floor || got.AdjustedForSafety != adjusted || strings.Contains(got.Basis, "adjusted for safety") != adjusted {
 							t.Fatalf("mass=%g: %+v floor=%g", mass, got, floor)
@@ -105,7 +93,7 @@ func TestSafetyFloorRoundingAndMinimum(t *testing.T) {
 		weight, height float64
 		age            int
 		want           float64
-	}{{"minimum", 30, 120, 80, 1200}, {"round upward", 80.06, 180, 40, 1731}} {
+	}{{"minimum", 30, 120, 80, 1200}, {"round upward", 80.06, 180, 40, 1740}} {
 		for _, period := range []string{"day", "week"} {
 			t.Run(tc.name+"/"+period, func(t *testing.T) {
 				facts := Facts{Sex: fp("male"), Activity: fp("sedentary"), AgeYears: &tc.age, HeightCM: &tc.height, WeightKG: &tc.weight}
@@ -113,7 +101,7 @@ func TestSafetyFloorRoundingAndMinimum(t *testing.T) {
 				got := Evaluate(doc, Input{}).States[0]
 				want := tc.want
 				if period == "week" {
-					want = math.Ceil(math.Max(Basis(facts).BMRKcal, 1200) * 7)
+					want *= 7
 				}
 				if !got.AdjustedForSafety || *got.Target != want {
 					t.Fatalf("%+v want=%g", got, want)

@@ -93,6 +93,9 @@ func protocolFoodValues(f turnproto.Food) string {
 }
 
 func protocolBudgetText(s goals.State) string {
+	if s.Suspended {
+		return goals.EnergySuspendedSentence
+	}
 	label := protocolReplyLabel(s.Label)
 	if s.Unresolved != "" {
 		reason := "unavailable inputs"
