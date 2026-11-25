@@ -61,7 +61,7 @@ func count(t *testing.T, s *Store, table string) int {
 
 func TestOpenMigrationsAndPragmas(t *testing.T) {
 	s, path := openTest(t)
-	for pragma, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "synchronous": 2, "user_version": len(migrations)} {
+	for pragma, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "synchronous": 2, "user_version": 6} {
 		var got int
 		if err := s.db.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
 			t.Fatalf("%s = %d, %v; want %d", pragma, got, err, want)
@@ -124,12 +124,12 @@ func TestMigrationFailureIsAtomicAndFutureVersionRefused(t *testing.T) {
 	original := migrations
 	migrations = append(append([]string(nil), migrations...), "CREATE TABLE partial_migration (id INTEGER); INSERT INTO absent_table VALUES (1);")
 	defer func() { migrations = original }()
-	if broken, err := Open(path); err == nil {
+	if broken, err := Open(path, WithConsumerSchema()); err == nil {
 		broken.Close()
 		t.Fatal("bad migration accepted")
 	}
 	migrations = original
-	s, err := Open(path)
+	s, err := Open(path, WithConsumerSchema())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestMigrationFailureIsAtomicAndFutureVersionRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
-	if future, err := Open(path); err == nil {
+	if future, err := Open(path, WithConsumerSchema()); err == nil {
 		future.Close()
 		t.Fatal("future schema accepted")
 	}

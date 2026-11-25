@@ -29,13 +29,15 @@ func main() {
 
 func run(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "usage: fuel-store {import|compare|backup|restore-check|export-legacy} [flags]")
+		fmt.Fprintln(errOut, "usage: fuel-store {import|status|compare|backup|restore-check|export|export-legacy} [flags]")
 		return 2
 	}
 	var err error
 	switch args[0] {
-	case "export-legacy":
+	case "export", "export-legacy":
 		err = exportLegacyCommand(ctx, args[1:], out, errOut)
+	case "status":
+		err = statusCommand(ctx, args[1:], out, errOut)
 	case "import":
 		err = importCommand(ctx, args[1:], out, errOut)
 	case "compare":
@@ -375,6 +377,18 @@ func rotate(dir, source string, keep int) error {
 	}
 	return nil
 }
+func statusCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+	f := flags("status", errOut)
+	path := f.String("db", "", "existing SQLite database")
+	if err := parse(f, args); err != nil {
+		return err
+	}
+	if *path == "" {
+		return errors.New("db is required")
+	}
+	return restoreCommand(ctx, []string{"--backup", *path}, out, errOut)
+}
+
 func restoreCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	f := flags("restore-check", errOut)
 	path := f.String("backup", "", "snapshot file")

@@ -8,6 +8,20 @@ import (
 	"time"
 )
 
+// ErrConsumerSchema means the store has not enabled the consumer migration.
+var ErrConsumerSchema = errors.New("sqlstore: consumer schema is not enabled")
+
+func (s *Store) requireConsumerSchema(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version < 7 {
+		return ErrConsumerSchema
+	}
+	return nil
+}
+
 // ButtonPreference customizes a recent key or a workout:<id> key.
 // Nil fields keep the default display. Hidden removes the entire slot.
 type ButtonPreference struct {
@@ -61,6 +75,9 @@ type WorkoutDay struct {
 func finiteNonnegative(v float64) bool { return v >= 0 && !math.IsInf(v, 0) }
 
 func (s *Store) UpsertButton(ctx context.Context, p ButtonPreference) error {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return err
+	}
 	if p.Key == "" || p.UpdatedAt.IsZero() || (p.Scale != nil && (!finiteNonnegative(*p.Scale) || *p.Scale == 0)) {
 		return errors.New("sqlstore: invalid button preference")
 	}
@@ -71,6 +88,9 @@ func (s *Store) UpsertButton(ctx context.Context, p ButtonPreference) error {
 
 // ListButtons includes hidden preferences so ranking can suppress their slots.
 func (s *Store) ListButtons(ctx context.Context) ([]ButtonPreference, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT key,pin_rank,hidden,label,scale,updated_at FROM buttons ORDER BY key`)
 	if err != nil {
 		return nil, err
@@ -94,6 +114,9 @@ func (s *Store) ListButtons(ctx context.Context) ([]ButtonPreference, error) {
 
 // DeleteButton hides a key even when it has no saved preference yet.
 func (s *Store) DeleteButton(ctx context.Context, key string, at time.Time) error {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return err
+	}
 	if key == "" || at.IsZero() {
 		return errors.New("sqlstore: delete needs key and time")
 	}
@@ -152,6 +175,9 @@ func scanWeight(sc scanner) (Weight, error) {
 
 // Upserts preserve creation times and tombstones. Use Delete methods to delete.
 func (s *Store) UpsertWorkoutButton(ctx context.Context, b WorkoutButton) (WorkoutButton, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return WorkoutButton{}, err
+	}
 	if b.ID == "" || b.CreatedAt.IsZero() || !finiteNonnegative(b.Kcal) || b.Minutes < 0 || b.DeletedAt != nil {
 		return WorkoutButton{}, errors.New("sqlstore: invalid workout button")
 	}
@@ -160,6 +186,9 @@ func (s *Store) UpsertWorkoutButton(ctx context.Context, b WorkoutButton) (Worko
 }
 
 func (s *Store) ListWorkoutButtons(ctx context.Context) ([]WorkoutButton, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+workoutButtonColumns+` FROM workout_buttons WHERE deleted_at IS NULL ORDER BY created_at,id`)
 	if err != nil {
 		return nil, err
@@ -210,6 +239,9 @@ func consumerIdentity(ctx context.Context, tx *sql.Tx, table, id, source string,
 
 // UpsertWorkout counts each non-null source pair once, retaining its first ID.
 func (s *Store) UpsertWorkout(ctx context.Context, w Workout) (Workout, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return Workout{}, err
+	}
 	if !validConsumerIdentity(w.ID, w.RecordDate, w.Source, w.CreatedAt) || !finiteNonnegative(w.Kcal) || w.Minutes < 0 || w.DeletedAt != nil {
 		return Workout{}, errors.New("sqlstore: invalid workout")
 	}
@@ -232,6 +264,9 @@ func (s *Store) UpsertWorkout(ctx context.Context, w Workout) (Workout, error) {
 
 // ListWorkouts returns active rows in an inclusive date range, oldest first.
 func (s *Store) ListWorkouts(ctx context.Context, from, through string) ([]Workout, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return nil, err
+	}
 	if !validDate(from) || !validDate(through) || from > through {
 		return nil, errors.New("sqlstore: invalid date range")
 	}
@@ -266,6 +301,9 @@ func (s *Store) WorkoutsOfDate(ctx context.Context, date string) (WorkoutDay, er
 
 // UpsertWeight applies the same source identity rule as UpsertWorkout.
 func (s *Store) UpsertWeight(ctx context.Context, w Weight) (Weight, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return Weight{}, err
+	}
 	if !validConsumerIdentity(w.ID, w.RecordDate, w.Source, w.CreatedAt) || !finiteNonnegative(w.Kg) || w.Kg == 0 || w.DeletedAt != nil {
 		return Weight{}, errors.New("sqlstore: invalid weight")
 	}
@@ -287,6 +325,9 @@ func (s *Store) UpsertWeight(ctx context.Context, w Weight) (Weight, error) {
 }
 
 func (s *Store) ListWeights(ctx context.Context, from, through string) ([]Weight, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return nil, err
+	}
 	if !validDate(from) || !validDate(through) || from > through {
 		return nil, errors.New("sqlstore: invalid date range")
 	}
@@ -309,6 +350,9 @@ func (s *Store) ListWeights(ctx context.Context, from, through string) ([]Weight
 // NewestWeight returns sql.ErrNoRows when no active weight exists on or before date.
 // Creation time and then ID break ties within a date.
 func (s *Store) NewestWeight(ctx context.Context, date string) (Weight, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return Weight{}, err
+	}
 	if !validDate(date) {
 		return Weight{}, errors.New("sqlstore: invalid date")
 	}
@@ -316,6 +360,9 @@ func (s *Store) NewestWeight(ctx context.Context, date string) (Weight, error) {
 }
 
 func (s *Store) deleteConsumer(ctx context.Context, table, id string, at time.Time) error {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return err
+	}
 	if id == "" || at.IsZero() {
 		return errors.New("sqlstore: delete needs id and time")
 	}
