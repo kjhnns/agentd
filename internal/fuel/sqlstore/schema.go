@@ -145,6 +145,15 @@ END;
 INSERT INTO spreads(id,created_at,entry_id,body)
  SELECT json_extract(payload,'$.spread.spread_id'),json_extract(payload,'$.spread.created_at'),json_extract(payload,'$.spread.entry_id'),json_extract(payload,'$.spread')
  FROM journal WHERE json_type(payload,'$.spread')='object' ON CONFLICT(id) DO NOTHING;
+`, `
+CREATE TABLE buttons(key TEXT PRIMARY KEY NOT NULL, pin_rank INTEGER, hidden INTEGER NOT NULL DEFAULT 0, label TEXT, scale REAL, updated_at TEXT);
+CREATE TABLE workout_buttons(id TEXT PRIMARY KEY NOT NULL, label TEXT, kcal REAL, minutes INTEGER, created_at TEXT, deleted_at TEXT);
+CREATE TABLE workouts(id TEXT PRIMARY KEY NOT NULL, record_date TEXT, label TEXT, kcal REAL, minutes INTEGER, source TEXT, source_id TEXT, button_id TEXT, created_at TEXT, deleted_at TEXT);
+CREATE UNIQUE INDEX workouts_source_id ON workouts(source, source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX workouts_date ON workouts(record_date) WHERE deleted_at IS NULL;
+CREATE TABLE weights(id TEXT PRIMARY KEY NOT NULL, record_date TEXT, kg REAL, source TEXT, source_id TEXT, created_at TEXT, deleted_at TEXT);
+CREATE UNIQUE INDEX weights_source_id ON weights(source, source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX weights_date ON weights(record_date, created_at) WHERE deleted_at IS NULL;
 `}
 
 func (s *Store) migrate(ctx context.Context) error {
