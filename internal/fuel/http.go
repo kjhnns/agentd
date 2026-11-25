@@ -1677,10 +1677,10 @@ func (s *Service) handleMutation(w http.ResponseWriter, r *http.Request, kind st
 		Share    *float64 `json:"share"`
 		// Section 20: the other correction forms of the chat (17 B), given
 		// by the caller, with no model call.
-		PortionGDelta *float64      `json:"portion_g_delta"`
-		VolumeMLDelta *float64      `json:"volume_ml_delta"`
-		CountDelta    *float64      `json:"count_delta"`
-		Revised       *ModelRevised `json:"revised"`
+		PortionGDelta *float64           `json:"portion_g_delta"`
+		VolumeMLDelta *float64           `json:"volume_ml_delta"`
+		CountDelta    *float64           `json:"count_delta"`
+		Revised       *itemMetricRevised `json:"revised"`
 	}
 	err := decodeStrict(r.Body, &body)
 	_ = rc.SetReadDeadline(time.Time{})
@@ -1729,10 +1729,18 @@ func (s *Service) handleMutation(w http.ResponseWriter, r *http.Request, kind st
 		writeErr(w, errf(http.StatusBadRequest, "bad_input", false, kind+" takes no fraction"))
 		return
 	}
+	var revised *ModelRevised
+	if body.Revised != nil {
+		revised = &body.Revised.ModelRevised
+		if ae := s.validateItemMetrics(r.Context(), body.Revised.ItemMetrics, body.Revised.supplied); ae != nil {
+			writeErr(w, ae)
+			return
+		}
+	}
 	fixTgt := FixTarget{Share: body.Share, PortionG: body.PortionG, VolumeML: body.VolumeML}
 	// The correction as the chat knows it: one of the seven forms of 17 B.
 	form := ModelCorrection{Ref: "item", PortionG: body.PortionG, VolumeML: body.VolumeML, Share: body.Share,
-		PortionGDelta: body.PortionGDelta, VolumeMLDelta: body.VolumeMLDelta, CountDelta: body.CountDelta, Revised: body.Revised}
+		PortionGDelta: body.PortionGDelta, VolumeMLDelta: body.VolumeMLDelta, CountDelta: body.CountDelta, Revised: revised}
 	extended := body.PortionGDelta != nil || body.VolumeMLDelta != nil || body.CountDelta != nil || body.Revised != nil
 	if extended && kind != "fix" {
 		writeErr(w, errf(http.StatusBadRequest, "bad_input", false, kind+" takes no amount"))
@@ -1773,6 +1781,9 @@ func (s *Service) handleMutation(w http.ResponseWriter, r *http.Request, kind st
 		if extended {
 			hash = "fix|" + body.ItemID + "|" + hashOf(form)
 		}
+	}
+	if body.Revised != nil && body.Revised.supplied {
+		hash = hashOf(hash, body.Revised.ItemMetrics)
 	}
 	turn := turnOf(r)
 	if turn != nil {
@@ -1916,10 +1927,10 @@ func (s *Service) handleMutation(w http.ResponseWriter, r *http.Request, kind st
 		case body.Revised != nil:
 			// A re-estimate with the caller's values (17 B, 18.6). What does
 			// not add up is refused, never written (the final rule of 17 E).
-			if why := revisedIssueWith(it, g, *body.Revised, implausibleAny); why != "" {
+			if why := revisedIssueWith(it, g, body.Revised.ModelRevised, implausibleAny); why != "" {
 				ae = errf(http.StatusBadRequest, "bad_input", false, "the revised values are implausible: %s", why)
 			} else {
-				o, _ = s.reviseOp(it, g, *body.Revised)
+				o = s.reviseItemMetrics(it, g, *body.Revised)
 			}
 		default:
 			// An additive change: the delta is added to the CURRENT amount.

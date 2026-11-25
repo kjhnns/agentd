@@ -90,12 +90,25 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 	}
 	// The items go through the validation of a model answer.
 	items := make([]json.RawMessage, 0, len(body.Items))
+	metrics := make([]ItemMetrics, 0, len(body.Items))
+	metricsSupplied := false
 	for _, raw := range body.Items {
 		clean, err := stripSpreadItem(raw)
 		if err != nil {
 			writeErr(w, errf(400, "bad_input", false, "%v", err))
 			return
 		}
+		clean, values, supplied, err := splitItemMetrics(clean)
+		if err != nil {
+			writeErr(w, errf(400, "bad_input", false, "%v", err))
+			return
+		}
+		if ae := s.validateItemMetrics(r.Context(), values, supplied); ae != nil {
+			writeErr(w, ae)
+			return
+		}
+		metrics = append(metrics, values)
+		metricsSupplied = metricsSupplied || supplied
 		it, err := itemDefaults(clean)
 		if err != nil {
 			writeErr(w, errf(http.StatusBadRequest, "bad_input", false, "%v", err))
@@ -122,6 +135,9 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 		hh = sha256.Sum256(append(hh[:], "new"...))
 	}
 	hash := hex.EncodeToString(hh[:])
+	if metricsSupplied {
+		hash = hashOf(hash, body.Items)
+	}
 	for _, mi := range out.Items {
 		if mi.spread.SpreadID != "" {
 			hash = hashOf(hash, body.Items)
@@ -179,7 +195,7 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 		date, eatenAt = d, at
 	}
 	if turn != nil {
-		s.turnItems(ctx, w, turn, body, hash, out, date, eatenAt, now)
+		s.turnItems(ctx, w, turn, body, hash, out, metrics, date, eatenAt, now)
 		return
 	}
 	if e := s.rateCheck(now); e != nil {
@@ -207,6 +223,11 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 	its := s.buildItems(out, entry)
 	var ops []Op
 	for i := range its {
+		its[i].ItemMetrics = metrics[i]
+		if err := metrics[i].validate(its[i].Orig.Carbs.float()); err != nil {
+			writeErr(w, errf(400, "bad_input", false, "%v", err))
+			return
+		}
 		if why := checks[i]; why != "" {
 			its[i].Check = why
 			entry.Checks = append(entry.Checks, "Check this: "+its[i].Name+": "+why+".")
@@ -368,7 +389,7 @@ type movePreset struct {
 
 // turnItems is POST /fuel/items inside a turn (spec 22.5): the items become
 // items of the turn's entry, in one journal line with their rows.
-func (s *Service) turnItems(ctx context.Context, w http.ResponseWriter, t *chatTurn, body itemsBody, hash string, out *ModelOutput, date string, eatenAt, now time.Time) {
+func (s *Service) turnItems(ctx context.Context, w http.ResponseWriter, t *chatTurn, body itemsBody, hash string, out *ModelOutput, metrics []ItemMetrics, date string, eatenAt, now time.Time) {
 	entry, ae := s.turnEntry(t)
 	if ae != nil {
 		writeErr(w, ae)
@@ -404,6 +425,11 @@ func (s *Service) turnItems(ctx context.Context, w http.ResponseWriter, t *chatT
 	var opIDs, itemIDs, lines []string
 	first := len(entry.ItemIDs) == 0 && len(entry.FixOps) == 0 && len(entry.FixLines) == 0
 	for i := range its {
+		its[i].ItemMetrics = metrics[i]
+		if err := metrics[i].validate(its[i].Orig.Carbs.float()); err != nil {
+			writeErr(w, errf(400, "bad_input", false, "%v", err))
+			return
+		}
 		if why := checks[i]; why != "" {
 			its[i].Check = why
 			entry.Checks = append(entry.Checks, "Check this: "+its[i].Name+": "+why+".")
