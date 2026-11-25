@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/accounts"
+	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 // TelegramAccounts resolves links without exposing credentials to the bot.
@@ -199,6 +202,7 @@ func NewTelegramAccountsBot(o TelegramOptions, cfg TelegramAccountsOptions) (*Te
 		return fail(err)
 	}
 	for _, column := range []struct{ name, decl string }{
+		{"turn_mode", "TEXT"},
 		{"update_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"kind", "TEXT NOT NULL DEFAULT 'food'"},
 		{"work_done", "INTEGER NOT NULL DEFAULT 0"},
@@ -412,6 +416,9 @@ func (b *TelegramAccountsBot) accept(ctx context.Context, j tgJob, offset int64)
 					if len(fields) == 1 && fields[0] == "/unlink" {
 						kind = "unlink"
 					}
+					if len(fields) == 1 && (fields[0] == "/goals" || fields[0] == "/done") {
+						kind = strings.TrimPrefix(fields[0], "/")
+					}
 				}
 			}
 		}
@@ -493,6 +500,7 @@ type telegramAcceptedJob struct {
 	delivery   string
 	replyIndex int
 	attempts   int
+	mode       sql.NullString
 }
 
 func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJob, error) {
@@ -500,7 +508,7 @@ func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJo
 }
 
 func (b *TelegramAccountsBot) readJobs(ctx context.Context, id int64) ([]telegramAcceptedJob, error) {
-	query := `SELECT id,principal,messages,accepted_at,retry_at,update_id,kind,work_done,replies,delivery,reply_index,attempts FROM telegram_jobs INDEXED BY telegram_jobs_ready WHERE done=0 AND terminal_at=0`
+	query := `SELECT id,principal,messages,accepted_at,retry_at,update_id,kind,work_done,replies,delivery,reply_index,attempts,turn_mode FROM telegram_jobs INDEXED BY telegram_jobs_ready WHERE done=0 AND terminal_at=0`
 	var args []any
 	if id != 0 {
 		query += " AND id=?"
@@ -517,7 +525,7 @@ func (b *TelegramAccountsBot) readJobs(ctx context.Context, id int64) ([]telegra
 		var j telegramAcceptedJob
 		var p, m, replies []byte
 		var at, retry string
-		if err := rows.Scan(&j.id, &p, &m, &at, &retry, &j.updateID, &j.kind, &j.workDone, &replies, &j.delivery, &j.replyIndex, &j.attempts); err != nil {
+		if err := rows.Scan(&j.id, &p, &m, &at, &retry, &j.updateID, &j.kind, &j.workDone, &replies, &j.delivery, &j.replyIndex, &j.attempts, &j.mode); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(p, &j.principal); err != nil {
@@ -698,11 +706,41 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 				if j.kind == "start" && len(fields) == 2 {
 					cmd.Code = fields[1]
 				}
-				result, err := b.cfg.Links.ExecuteTelegramCommand(ctx, cmd)
+				var result string
+				var err error
+				if j.kind == "goals" || j.kind == "done" {
+					err = b.withLink(ctx, j.principal, func(context.Context) error { return nil })
+					if telegramUnauthorized(err) {
+						return b.terminal(ctx, j, "cancelled")
+					}
+					if err != nil {
+						return false
+					}
+					svc, release, acquireErr := b.cfg.Registry.Acquire(ctx, j.principal.AccountID)
+					if acquireErr != nil {
+						return false
+					}
+					service, ok := svc.(*Service)
+					enabled := j.kind == "done" || ok && service.o.Consumer
+					release()
+					if enabled {
+						result, err = b.cfg.Lifecycle.ExecuteTelegramCommand(ctx, cmd.UpdateID, cmd.UserID, cmd.Name, "", cmd.Link.AccountID, cmd.Link.Version)
+					} else {
+						result = "goals_disabled"
+					}
+				} else {
+					result, err = b.cfg.Links.ExecuteTelegramCommand(ctx, cmd)
+				}
 				if err != nil {
 					return false
 				}
 				switch result {
+				case "goals_disabled":
+					text = "Goals chat is unavailable."
+				case "goals":
+					text = "Goals mode is on. Tell me your goals, or send /done to return to food logging."
+				case "done":
+					text = "Goals mode is off."
 				case "linked":
 					text = tgLinked
 				case "unlinked":
@@ -723,6 +761,20 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 			}
 			if err != nil {
 				return false
+			}
+			if !j.mode.Valid {
+				active, err := b.cfg.Lifecycle.TelegramGoalsMode(ctx, j.principal.UserID, j.principal.AccountID, j.principal.LinkVersion)
+				if err != nil {
+					return false
+				}
+				mode := "food"
+				if active {
+					mode = "goals"
+				}
+				if _, err = b.db.ExecContext(ctx, "UPDATE telegram_jobs SET turn_mode=? WHERE id=? AND turn_mode IS NULL", mode, j.id); err != nil {
+					return false
+				}
+				j.mode = sql.NullString{String: mode, Valid: true}
 			}
 			svc, release, err := b.cfg.Registry.Acquire(ctx, j.principal.AccountID)
 			if err != nil {
@@ -750,10 +802,45 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 				requestCtx = context.WithValue(requestCtx, accountLeaseKey{}, &requestLease{lease: lease, lifecycle: b.cfg.Lifecycle, principal: principal, kind: "telegram"})
 				requestCtx = context.WithValue(requestCtx, telegramLinkCheckKey{}, func(ctx context.Context) error { return b.checkLink(ctx, p) })
 				r.Header.Del("Authorization")
-				svc.Handler().ServeHTTP(w, r.WithContext(requestCtx))
+				r = r.WithContext(requestCtx)
+				rec := httptest.NewRecorder()
+				if j.mode.String == "goals" && strings.TrimSpace(j.msgs[0].Text) == "/save" && r.Method == http.MethodPost {
+					service, ok := svc.(*Service)
+					if !ok {
+						accountError(rec, accounts.ErrInvalid)
+					} else {
+						service.gate(http.HandlerFunc(service.telegramSaveGoals)).ServeHTTP(rec, r)
+					}
+				} else {
+					svc.Handler().ServeHTTP(rec, r)
+				}
+				if service, ok := svc.(*Service); ok && j.mode.String == "goals" && rec.Code == http.StatusOK {
+					var response struct {
+						EntryID string `json:"entry_id"`
+						Status  string `json:"status"`
+					}
+					if json.Unmarshal(rec.Body.Bytes(), &response) == nil && response.Status == StatusDone && response.EntryID != "" {
+						saved, err := service.telegramGoalsSaved(requestCtx, response.EntryID)
+						if err == nil && saved {
+							err = b.withLink(requestCtx, p, func(ctx context.Context) error {
+								return b.cfg.Lifecycle.FinishTelegramGoals(ctx, p.UserID, p.AccountID, p.LinkVersion)
+							})
+						}
+						if err != nil {
+							accountError(w, err)
+							return
+						}
+					}
+				}
+				for key, values := range rec.Header() {
+					w.Header()[key] = values
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
 			})
 			child := NewTelegramBot(o)
 			child.accountMode = true
+			child.goalsMode = j.mode.String == "goals"
 			child.outbox = &replies
 			if !child.handle(ctx, j.msgs) || ctx.Err() != nil {
 				return false
@@ -804,7 +891,7 @@ func (b *TelegramAccountsBot) deliver(ctx context.Context, j telegramAcceptedJob
 			return errTelegramDeliveryTerminal
 		}
 		var err error
-		if j.kind == "food" {
+		if j.principal.AccountID != "" && j.kind != "unlink" && j.kind != "start" {
 			err = b.withLink(ctx, j.principal, send)
 		} else {
 			err = send(ctx)
@@ -862,4 +949,114 @@ func (b *TelegramBot) deliverReply(ctx context.Context, r telegramReply) (string
 		}
 	}
 	return "uncertain", 0
+}
+
+// telegramSaveTransport submits the explicit command through the goals guards.
+type telegramSaveTransport struct{}
+
+func (telegramSaveTransport) Call(_ context.Context, req TransportRequest) (json.RawMessage, TransportUsage, error) {
+	var c ProtocolGoalsContext
+	if err := json.Unmarshal(req.Context, &c); err != nil {
+		return nil, TransportUsage{}, err
+	}
+	id := "missing-proposal"
+	if c.Proposal != nil {
+		id = c.Proposal.ID
+	}
+	raw, err := json.Marshal(turnproto.GoalsAnswer{ContextID: c.ContextID, Operations: []turnproto.GoalsOperation{{OpID: "save", Kind: "accept_proposal", Payload: turnproto.GoalsPayload{ProposalID: id}}}})
+	return raw, TransportUsage{}, err
+}
+
+// telegramSaveGoals uses the same admission and executor as HTTP goals turns.
+func (s *Service) telegramSaveGoals(w http.ResponseWriter, r *http.Request) {
+	if err := s.acquireSlot(r.Context()); err != nil {
+		writeErr(w, err)
+		return
+	}
+	defer func() { <-s.slots }()
+	in, inputErr := s.readLogInput(w, r)
+	if inputErr != nil {
+		writeErr(w, inputErr)
+		return
+	}
+	if s.local == nil || !s.o.Consumer || in.Intent != "goals" {
+		protocolHTTPError(w, ErrProtocolTurnDisabled)
+		return
+	}
+	s.protocolRouteMu.Lock()
+	defer s.protocolRouteMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.o.LogBudget)
+	defer cancel()
+	ctx, done, err := protocolJobLease(ctx)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	defer done()
+	id, hash, err := s.protocolIngressIdentity(ctx, in.ClientID)
+	if err != nil {
+		protocolHTTPError(w, err)
+		return
+	}
+	if id != "" {
+		if hash != in.hash() {
+			protocolHTTPError(w, sqlstore.ErrConflict)
+			return
+		}
+		out, err := PollProtocolTurn(ctx, s, id)
+		if err != nil {
+			protocolHTTPError(w, err)
+			return
+		}
+		writeProtocolLog(w, out)
+		return
+	}
+	now, at := s.o.Now(), s.o.Now()
+	if in.LocalTime != "" {
+		at, err = time.Parse(time.RFC3339, in.LocalTime)
+		if err != nil || now.Sub(at) > 48*time.Hour || at.Sub(now) > 5*time.Minute {
+			writeErr(w, errf(400, "bad_input", false, "invalid local_time"))
+			return
+		}
+	}
+	if err := s.rateCheck(now); err != nil {
+		writeErr(w, err)
+		return
+	}
+	loc, err := s.protocolRequestLocation(ctx, in.LocalTime)
+	if err != nil {
+		protocolHTTPError(w, err)
+		return
+	}
+	p, _ := TelegramPrincipalFromContext(ctx)
+	audit, _ := json.Marshal(struct {
+		IngressHash    string `json:"ingress_hash"`
+		AccountID      string `json:"account_id"`
+		Generation     int64  `json:"generation"`
+		TelegramUserID int64  `json:"telegram_user_id"`
+		LinkVersion    string `json:"link_version"`
+	}{in.hash(), p.AccountID, p.Generation, p.UserID, p.LinkVersion})
+	req := ProtocolTurnRequest{Transport: telegramSaveTransport{}, Request: ProtocolExecuteRequest{ClientID: in.ClientID, Metadata: audit, EffectiveAtExplicit: in.LocalTime != "", Context: ProtocolContextRequest{
+		Turn:    ProtocolTurn{StateRevision: "admission", ReceivedAt: now, EffectiveAt: at, TZ: loc.String(), Date: accountDate(at, loc), Mode: "goals", Via: ViaTelegram, Provider: "telegram", Model: "save"},
+		Message: ProtocolMessage{Text: in.Text},
+	}}}
+	ctx = context.WithValue(ctx, protocolAdmissionKey{}, &protocolAdmissionPhase{identity: admissionIdentity{in.ClientID, in.hash()}})
+	out, err := RunProtocolTurn(ctx, s, req)
+	if err != nil {
+		protocolHTTPError(w, err)
+		return
+	}
+	writeProtocolLog(w, out)
+}
+
+func (s *Service) telegramGoalsSaved(ctx context.Context, id string) (bool, error) {
+	t, err := s.local.db.GetTurn(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	result, err := protocolStoredResult(t, true)
+	if err != nil {
+		return false, err
+	}
+	return t.State == sqlstore.TurnCommitted && result.Receipt != nil && result.Receipt.Goals != nil && result.Receipt.Goals.Save != nil, nil
 }

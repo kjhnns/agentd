@@ -266,6 +266,12 @@ func (r *Registry) Close() {
 }
 
 func prepareAccountOptions(o *Options) {
+	// In account mode, non-empty protocol_debug_dir enables account-local files.
+	// Its value never selects a shared directory for an account.
+	if o.AccountID != "" && o.ProtocolDebugDir != "" {
+		o.ProtocolDebugDir = filepath.Join(o.StateDir, "protocol-debug")
+	}
+
 	if o.AccountID != "" {
 		o.TargetsFile = accountTargetsFile
 		o.DisableRemote = true

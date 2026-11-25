@@ -103,6 +103,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err = migrateRound8(ctx, tx); err != nil {
 		return err
 	}
+	if err = migrateTelegramGoals(ctx, tx); err != nil {
+		return err
+	}
 	if err = migrateMinimisation(ctx, tx, version < 2); err != nil {
 		return err
 	}
@@ -165,4 +168,9 @@ CREATE TABLE IF NOT EXISTS admin_requests (
  error TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS admin_requests_pending ON admin_requests(done_at, id);
+CREATE TABLE IF NOT EXISTS telegram_modes (
+ telegram_user_id INTEGER PRIMARY KEY REFERENCES telegram_links(telegram_user_id) ON DELETE CASCADE,
+ account_id TEXT NOT NULL REFERENCES accounts(id),
+ link_version TEXT NOT NULL
+);
 `

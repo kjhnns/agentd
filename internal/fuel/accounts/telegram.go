@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -64,6 +65,9 @@ func setTelegramLink(ctx context.Context, tx *sql.Tx, userID int64, accountID st
 		ON CONFLICT DO NOTHING`, accountID, userID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM telegram_modes WHERE telegram_user_id = ?", userID); err != nil {
+		return err
+	}
 	var previous sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT max(linked_at) FROM (
 		SELECT linked_at FROM telegram_links WHERE telegram_user_id = ?
@@ -101,7 +105,7 @@ func commandReceipt(ctx context.Context, db queryRower, updateID, userID int64) 
 	return result, err
 }
 
-// ExecuteTelegramCommand commits a link transition and its replay result together.
+// ExecuteTelegramCommand commits a link or goals mode change with its receipt.
 // Receipts remain durable after unlink or code expiration until account cleanup.
 func (l *Lifecycle) ExecuteTelegramCommand(ctx context.Context, updateID, userID int64, name, code, accountID, version string) (string, error) {
 	release, err := l.owner.retain()
@@ -176,6 +180,23 @@ func (l *Lifecycle) ExecuteTelegramCommand(ctx context.Context, updateID, userID
 			}
 			result = "linked"
 		}
+	case "goals", "done":
+		var valid bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telegram_links l JOIN accounts a ON a.id=l.account_id WHERE l.telegram_user_id=? AND l.account_id=? AND l.linked_at=? AND a.status='active')`, userID, accountID, version).Scan(&valid); err != nil {
+			return "", err
+		}
+		result = "stale"
+		if valid {
+			if name == "goals" {
+				_, err = tx.ExecContext(ctx, "INSERT INTO telegram_modes VALUES (?, ?, ?) ON CONFLICT(telegram_user_id) DO UPDATE SET account_id=excluded.account_id, link_version=excluded.link_version", userID, accountID, version)
+			} else {
+				_, err = tx.ExecContext(ctx, "DELETE FROM telegram_modes WHERE telegram_user_id=? AND account_id=? AND link_version=?", userID, accountID, version)
+			}
+			if err != nil {
+				return "", err
+			}
+			result = name
+		}
 	case "unlink", "/unlink":
 		res, err := tx.ExecContext(ctx, `DELETE FROM telegram_links WHERE telegram_user_id = ? AND account_id = ? AND linked_at = ?`, userID, accountID, version)
 		if err != nil {
@@ -198,4 +219,46 @@ func (l *Lifecycle) ExecuteTelegramCommand(ctx context.Context, updateID, userID
 		return "", err
 	}
 	return result, nil
+}
+
+// TelegramGoalsMode reads only the current account and link version.
+func (l *Lifecycle) TelegramGoalsMode(ctx context.Context, userID int64, accountID, version string) (bool, error) {
+	if err := l.CheckTelegramLink(ctx, userID, accountID, version); err != nil {
+		return false, err
+	}
+	var active bool
+	err := l.store.read.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM telegram_modes WHERE telegram_user_id=? AND account_id=? AND link_version=?)", userID, accountID, version).Scan(&active)
+	return active, err
+}
+
+// FinishTelegramGoals clears the mode after a durable goals save.
+func (l *Lifecycle) FinishTelegramGoals(ctx context.Context, userID int64, accountID, version string) error {
+	return l.withAccount(ctx, accountID, func() error {
+		if err := l.store.checkTelegramLink(ctx, userID, accountID, version); err != nil {
+			return err
+		}
+		_, err := l.store.db.ExecContext(ctx, "DELETE FROM telegram_modes WHERE telegram_user_id=? AND account_id=? AND link_version=?", userID, accountID, version)
+		return err
+	})
+}
+
+func migrateTelegramGoals(ctx context.Context, tx *sql.Tx) error {
+	var schema string
+	if err := tx.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE name='telegram_commands'").Scan(&schema); err != nil {
+		return err
+	}
+	if strings.Contains(schema, "'goals'") {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `CREATE TABLE telegram_commands_goals (
+ update_id INTEGER PRIMARY KEY,
+ telegram_user_id INTEGER NOT NULL,
+ name TEXT NOT NULL,
+ result TEXT NOT NULL CHECK(result IN ('linked','unlinked','invalid','stale','goals','done')),
+ created_at TEXT NOT NULL
+ );
+ INSERT INTO telegram_commands_goals SELECT * FROM telegram_commands;
+ DROP TABLE telegram_commands;
+ ALTER TABLE telegram_commands_goals RENAME TO telegram_commands;`)
+	return err
 }

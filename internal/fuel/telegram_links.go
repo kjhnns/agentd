@@ -38,9 +38,8 @@ func (s *accountTelegramLinks) ResolveTelegramLink(ctx context.Context, userID i
 	if err != nil {
 		return TelegramLink{}, err
 	}
-	if err := s.lifecycle.CheckTelegramLink(ctx, userID, account, version); err != nil {
-		return TelegramLink{}, err
-	}
+	// LinkVersion reads active bindings. The caller compares this identity
+	// under its original account lock before committing.
 	return TelegramLink{AccountID: account, Version: version}, nil
 }
 
@@ -94,7 +93,7 @@ func (a *AccountHandler) ProtocolPendingTelegram(ctx context.Context, accountID 
 	}
 	defer db.Close()
 	rows, err := db.QueryContext(ctx, `SELECT job_key,messages,accepted_at,retry_at,attempts FROM telegram_jobs
- WHERE done=0 AND terminal_at=0 AND work_done=0 AND kind='food' AND json_extract(principal,'$.account_id')=? ORDER BY id`, accountID)
+ WHERE done=0 AND terminal_at=0 AND work_done=0 AND kind='food' AND coalesce(turn_mode,'food')='food' AND json_extract(principal,'$.account_id')=? ORDER BY id`, accountID)
 	if err != nil {
 		return out, err
 	}

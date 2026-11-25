@@ -41,7 +41,7 @@ func scanPrivateValues(t *testing.T, s *Store, forbidden ...string) {
 	rows.Close()
 	for _, table := range tables {
 		switch table {
-		case "accounts", "tokens", "link_codes", "telegram_links", "apple_revocations",
+		case "telegram_modes", "accounts", "tokens", "link_codes", "telegram_links", "apple_revocations",
 			"usage", "sqlite_sequence", "invites", "admin_requests", "telegram_commands",
 			"telegram_link_versions", "admissions", "telegram_account_users",
 			"account_lifecycle", "lifecycle_owner", "fuel_admin_imports", "fuel_admissions":
@@ -107,6 +107,13 @@ func TestMinimisationCleanup(t *testing.T) {
 			link := testCode(t, s, a.ID, PurposeTelegram)
 			if result, err := l.ExecuteTelegramCommand(ctx, 12, telegramID, "start", link, "", ""); err != nil || result != "linked" {
 				t.Fatal(result, err)
+			}
+			id, version, err := s.LinkVersion(ctx, telegramID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.ExecuteTelegramCommand(ctx, 14, telegramID, "goals", "", id, version); err != nil {
+				t.Fatal(err)
 			}
 			if point == "unlinked" {
 				id, version, err := s.LinkVersion(ctx, telegramID)

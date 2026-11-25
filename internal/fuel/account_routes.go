@@ -57,6 +57,9 @@ func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Regist
 	if err != nil {
 		return nil, err
 	}
+	if err := store.MinimiseImportRecords(context.Background(), cfg.AccountsRoot); err != nil {
+		return nil, err
+	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))}
 	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(ON)", "busy_timeout(5000)"}}
 	u.RawQuery = q.Encode()
@@ -152,6 +155,9 @@ func (a *AccountHandler) RunPending(ctx context.Context) error {
 }
 
 func (a *AccountHandler) finishCleanup(ctx context.Context, cleanup *accounts.Cleanup) error {
+	if err := a.store.MinimiseImportRecords(ctx, a.cfg.AccountsRoot); err != nil {
+		return err
+	}
 	if err := cleanup.Drain(ctx); err != nil {
 		return err
 	}

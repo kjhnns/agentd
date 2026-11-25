@@ -358,7 +358,7 @@ func (s *Service) handleButtonLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loc := targets.loc
-	if s.o.TurnProtocolEnabled {
+	if s.o.Consumer {
 		loc, err = s.protocolRequestLocation(ctx, body.LocalTime)
 		if err != nil {
 			consumerError(w, err)
