@@ -654,31 +654,33 @@ func TestC7ButtonLogNoTurnQuota(t *testing.T) {
 }
 
 func TestC7ButtonLogProtocolDate(t *testing.T) {
-	for _, tc := range []struct{ name, tz, local, want string }{
-		{"client offset", "", "2026-10-02T00:00:00+14:00", "2026-10-02"},
-		{"goals zone", "Europe/Zurich", "2026-10-02T00:00:00+14:00", "2026-10-01"},
-		{"saved offset", "", "", "2026-10-02"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
-			requireCode(t, f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "button-date-seed", "text": "food"}), 200)
-			buttons := decode[c7ButtonsResponse](t, f.do("GET", "/fuel/buttons", f.bt, nil))
-			svc, release := f.service(t, f.b.ID)
-			defer release()
-			svc.o.Now = func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) }
-			svc.o.TurnProtocolEnabled = true
-			if tc.name == "saved offset" {
-				f.ownerWrite(t, svc, func() error { return svc.local.db.SetLocalMeta(context.Background(), "protocol.utc_offset", "50400") })
-			}
-			if tc.tz != "" {
-				requireCode(t, f.do("PUT", "/fuel/goals", f.bt, map[string]any{"base_revision": nil, "goals": map[string]string{"schema": "fuel.goals/1", "tz": tc.tz}}), 200)
-			}
-			resp := decode[LogResponse](t, f.do("POST", "/fuel/buttons/"+buttons.Suggested[0].Key+"/log", f.bt, map[string]string{"client_id": "button-date-tap", "local_time": tc.local}))
-			entry, ok := svc.journal.Entry(resp.EntryID)
-			if !ok || entry.Date != tc.want {
-				t.Fatalf("entry date %q, want %q", entry.Date, tc.want)
-			}
-		})
+	for _, enabled := range []bool{false, true} {
+		for _, tc := range []struct{ name, tz, local, want string }{
+			{"client offset", "", "2026-10-02T00:00:00+14:00", "2026-10-02"},
+			{"goals zone", "Europe/Zurich", "2026-10-02T00:00:00+14:00", "2026-10-01"},
+			{"saved offset", "", "", "2026-10-02"},
+		} {
+			t.Run(fmt.Sprintf("%s/protocol=%v", tc.name, enabled), func(t *testing.T) {
+				f := newAccountFixture(t, func(o *Options) { o.Consumer = true })
+				requireCode(t, f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "button-date-seed", "text": "food"}), 200)
+				buttons := decode[c7ButtonsResponse](t, f.do("GET", "/fuel/buttons", f.bt, nil))
+				svc, release := f.service(t, f.b.ID)
+				defer release()
+				svc.o.Now = func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) }
+				svc.o.TurnProtocolEnabled = enabled
+				if tc.name == "saved offset" {
+					f.ownerWrite(t, svc, func() error { return svc.local.db.SetLocalMeta(context.Background(), "protocol.utc_offset", "50400") })
+				}
+				if tc.tz != "" {
+					requireCode(t, f.do("PUT", "/fuel/goals", f.bt, map[string]any{"base_revision": nil, "goals": map[string]string{"schema": "fuel.goals/1", "tz": tc.tz}}), 200)
+				}
+				resp := decode[LogResponse](t, f.do("POST", "/fuel/buttons/"+buttons.Suggested[0].Key+"/log", f.bt, map[string]string{"client_id": "button-date-tap", "local_time": tc.local}))
+				entry, ok := svc.journal.Entry(resp.EntryID)
+				if !ok || entry.Date != tc.want {
+					t.Fatalf("entry date %q, want %q", entry.Date, tc.want)
+				}
+			})
+		}
 	}
 }
 

@@ -601,6 +601,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 			switch pattern {
 			case "GET /fuel/goals", "GET /fuel/buttons", "GET /fuel/workouts", "GET /fuel/weights":
 				class = "list"
+				// Telegram accepts proposals through this same guarded save function.
 			case "PUT /fuel/goals", "DELETE /fuel/goals":
 				class = "self-only"
 				if method == "DELETE" {

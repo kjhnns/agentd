@@ -120,6 +120,7 @@ type TelegramBot struct {
 	offset      int64
 	replies     sync.WaitGroup
 	accountMode bool
+	goalsMode   bool
 	unfinished  bool
 	outbox      *[]telegramReply
 }
@@ -425,6 +426,19 @@ func (b *TelegramBot) handle(ctx context.Context, msgs []*tgMessage) bool {
 	chat := first.Chat.ID
 	reply := func(text string) bool { b.send(ctx, chat, first.MessageID, text); return true }
 	text := strings.TrimSpace(first.Text)
+	if b.goalsMode {
+		for _, m := range msgs {
+			if len(m.Photo) > 0 || m.Document != nil && (m.Document.MimeType == "image/jpeg" || m.Document.MimeType == "image/png") {
+				return reply("Goals mode accepts text only; send /done to log a photo.")
+			}
+			if m.Voice != nil || m.Audio != nil {
+				return reply("Goals mode accepts text only.")
+			}
+		}
+	}
+	if b.accountMode && !b.goalsMode && text == "/save" {
+		return reply("Send /goals to start goals mode.")
+	}
 	if text == "/start" || text == "/help" {
 		return reply(tgHelp)
 	}
@@ -513,8 +527,16 @@ func (b *TelegramBot) handle(ctx context.Context, msgs []*tgMessage) bool {
 	if in.text == "" && in.audio == nil && len(in.images) == 0 {
 		return reply("I can read text, voice notes and photos. Nothing was logged.")
 	}
-	if r := []rune(in.text); len(r) > maxTextChars {
-		in.text = string(r[:maxTextChars])
+	limit := maxTextChars
+	if b.goalsMode {
+		in.mode = "goals"
+		limit = 16000
+	}
+	if r := []rune(in.text); len(r) > limit {
+		if b.goalsMode {
+			return reply("Goals text must be at most 16000 characters.")
+		}
+		in.text = string(r[:limit])
 	}
 	_ = b.call(ctx, "sendChatAction", map[string]any{"chat_id": chat, "action": "typing"}, nil)
 	code, body := b.post(ctx, in)
@@ -557,9 +579,9 @@ var (
 )
 
 type tgInput struct {
-	clientID, localTime, text string
-	audio                     []byte
-	images                    [][]byte
+	clientID, localTime, text, mode string
+	audio                           []byte
+	images                          [][]byte
 }
 
 // post sends the message through the fueld handler, in process. A busy answer
@@ -569,6 +591,9 @@ func (b *TelegramBot) post(ctx context.Context, in tgInput) (int, []byte) {
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("client_id", in.clientID)
 	_ = mw.WriteField("local_time", in.localTime)
+	if in.mode != "" {
+		_ = mw.WriteField("mode", in.mode)
+	}
 	if in.text != "" {
 		_ = mw.WriteField("text", in.text)
 	}
@@ -804,6 +829,8 @@ func renderTelegram(blocks []Block) string {
 		switch {
 		case bl.Type == "text" && strings.TrimSpace(bl.Text) != "":
 			parts = append(parts, strings.TrimSpace(bl.Text))
+		case bl.Type == "goals_proposal":
+			parts = append(parts, strings.Join(bl.Summary, "\n"), "Send /save to save these goals or /done to leave goals mode.")
 		case bl.Type == "widget" && bl.Widget == "macros_today":
 			if l := totalsLine(bl.Data); l != "" {
 				parts = append(parts, l)

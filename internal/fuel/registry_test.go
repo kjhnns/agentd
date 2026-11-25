@@ -528,18 +528,12 @@ func TestCodexCooldownWhileWaitingForSlot(t *testing.T) {
 				}
 				done <- err
 			}()
-			deadline := time.Now().Add(time.Second)
-			for {
-				c.pacer.mu.Lock()
-				consumed := c.pacer.tokens < 5
-				c.pacer.mu.Unlock()
-				if consumed {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("permit not acquired")
-				}
-				time.Sleep(time.Millisecond)
+			waitCodexQueue(t, c.pacer, 1)
+			c.pacer.mu.Lock()
+			tokens := c.pacer.tokens
+			c.pacer.mu.Unlock()
+			if tokens != 5 {
+				t.Fatalf("slot waiter consumed a permit: %v", tokens)
 			}
 			c.pacer.closeFor(time.Second)
 			<-slots
@@ -553,6 +547,23 @@ func TestCodexCooldownWhileWaitingForSlot(t *testing.T) {
 			}
 			if len(slots) != 0 {
 				t.Fatal("slot leaked")
+			}
+		})
+	}
+}
+
+func TestAccountDebugConfigSwitch(t *testing.T) {
+	for _, setting := range []string{"", "enabled", "/shared/debug"} {
+		t.Run(setting, func(t *testing.T) {
+			root := t.TempDir()
+			o := Options{AccountID: registryA, StateDir: root, ProtocolDebugDir: setting}
+			prepareAccountOptions(&o)
+			want := ""
+			if setting != "" {
+				want = filepath.Join(root, "protocol-debug")
+			}
+			if o.ProtocolDebugDir != want {
+				t.Fatalf("debug directory=%q want=%q", o.ProtocolDebugDir, want)
 			}
 		})
 	}

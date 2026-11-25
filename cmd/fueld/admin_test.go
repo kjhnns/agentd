@@ -471,7 +471,7 @@ func TestC6ImportCrashBoundaries(t *testing.T) {
 			dir, _ := accounts.AccountDir(cfg.AccountsRoot, id)
 			sum := sha256.Sum256([]byte(source))
 			recordPath := filepath.Join(cfg.AccountsRoot, fmt.Sprintf("import-%x.json", sum[:16]))
-			raw, _ := json.Marshal(importRecord{source, id})
+			raw, _ := json.Marshal(importRecord{Source: source, AccountID: id})
 			if err := os.WriteFile(recordPath, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -906,6 +906,22 @@ func TestC6ImportedAccountDeletion(t *testing.T) {
 				}
 				if err != nil || bytes.Contains(raw, []byte(source)) || bytes.Contains(raw, hash[:]) {
 					t.Fatal("private import data remains in accounts file", suffix, err)
+				}
+			}
+			sum := sha256.Sum256([]byte(source))
+			for _, artifact := range []string{filepath.Join(source, importFenceName), filepath.Join(cfg.AccountsRoot, fmt.Sprintf("import-%x.json", sum[:16]))} {
+				raw, err := os.ReadFile(artifact)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, forbidden := range []string{source, cfg.AccountsRoot, "entries", "private food", `"food"`} {
+					if bytes.Contains(raw, []byte(forbidden)) {
+						t.Fatalf("private import data in %s: %s", artifact, raw)
+					}
+				}
+				var record map[string]string
+				if err := json.Unmarshal(raw, &record); err != nil || len(record) != 3 || record["source_hash"] != fmt.Sprintf("%x", sum[:]) || record["account_id"] != result.ID || record["state"] != "complete" {
+					t.Fatalf("invalid fence %s: %v", raw, err)
 				}
 			}
 			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {

@@ -415,10 +415,7 @@ func runAccountDaemon(cfg fuel.DaemonConfig) error {
 }
 
 // importRecord is durable before an account or its directory changes.
-type importRecord struct {
-	Source    string `json:"source"`
-	AccountID string `json:"account_id"`
-}
+type importRecord = accounts.ImportRecord
 
 func importSource(cfg fuel.DaemonConfig, source string) (string, error) {
 	source, err := filepath.Abs(source)
@@ -669,6 +666,25 @@ func importAccountSteps(ctx context.Context, cfg fuel.DaemonConfig, source strin
 		if err := json.Unmarshal(raw, &fence); err != nil {
 			return err
 		}
+		if fence.State == "complete" {
+			sum := sha256.Sum256([]byte(source))
+			if fence.SourceHash != fmt.Sprintf("%x", sum[:]) {
+				return errors.New("migration source mismatch")
+			}
+			store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+			lifecycle, err := accounts.NewLifecycle(ctx, store, owner, 5*time.Second)
+			if err != nil {
+				return err
+			}
+			if err = accounts.CompleteImportRecords(cfg.AccountsRoot, source, fence.AccountID); err != nil {
+				return err
+			}
+			return importToken(ctx, store, lifecycle, fence.AccountID, out, checkpoint)
+		}
 		if fence.Source != source || fence.Root != cfg.AccountsRoot {
 			return errors.New("migration source or root mismatch")
 		}
@@ -681,7 +697,7 @@ func importAccountSteps(ctx context.Context, cfg fuel.DaemonConfig, source strin
 		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("migration destination already exists")
 		}
-		fence = importFence{importRecord: importRecord{source, id}, Root: cfg.AccountsRoot}
+		fence = importFence{importRecord: importRecord{Source: source, AccountID: id}, Root: cfg.AccountsRoot}
 		entries, err := os.ReadDir(source)
 		if err != nil {
 			return err
@@ -784,24 +800,31 @@ func importAccountSteps(ctx context.Context, cfg fuel.DaemonConfig, source strin
 	if err := store.ImportLegacyAccount(ctx, fence.AccountID, source); err != nil {
 		return err
 	}
+	if err := accounts.CompleteImportRecords(cfg.AccountsRoot, source, fence.AccountID); err != nil {
+		return err
+	}
 	if err := checkpoint("account"); err != nil {
 		return err
 	}
-	return fuel.AccountOwnerCommit(ctx, lifecycle, fence.AccountID, func(ctx context.Context) error {
-		account, err := store.GetAccount(ctx, fence.AccountID)
+	return importToken(ctx, store, lifecycle, fence.AccountID, out, checkpoint)
+}
+
+func importToken(ctx context.Context, store *accounts.Store, lifecycle *accounts.Lifecycle, accountID string, out io.Writer, checkpoint func(string) error) error {
+	return fuel.AccountOwnerCommit(ctx, lifecycle, accountID, func(ctx context.Context) error {
+		account, err := store.GetAccount(ctx, accountID)
 		if err != nil {
 			return err
 		}
 		if account.Status != accounts.StatusActive || account.AppleSub != "" {
 			return errors.New("migration account is no longer unbound and active")
 		}
-		_, token, err := store.CreateToken(ctx, fence.AccountID, "admin import", accounts.KindApp, accounts.ScopeFull)
+		_, token, err := store.CreateToken(ctx, accountID, "admin import", accounts.KindApp, accounts.ScopeFull)
 		if err != nil {
 			return err
 		}
 		if err := checkpoint("token"); err != nil {
 			return err
 		}
-		return json.NewEncoder(out).Encode(map[string]string{"account_id": fence.AccountID, "token": token})
+		return json.NewEncoder(out).Encode(map[string]string{"account_id": accountID, "token": token})
 	})
 }

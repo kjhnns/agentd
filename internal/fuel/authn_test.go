@@ -389,6 +389,8 @@ func TestC6TokenlessLeases(t *testing.T) {
 }
 
 func TestC6AccountProfileRouteTable(t *testing.T) {
+	// Telegram goals use POST /fuel/log and the existing goals save path.
+	// The bot command adapter registers no additional HTTP route.
 	f := newAccountFixture(t, func(o *Options) {
 		o.Consumer = true
 		o.Recal.Enabled = true
@@ -676,7 +678,11 @@ func consumerRegistrations(t *testing.T) []string {
 
 func TestC6SQLWriterCallSites(t *testing.T) {
 	allowed := map[string]string{
-		"Backup": "export protocolSnapshot",
+		// Both ingress adapters retain the account job lease and quota admission.
+		"RunProtocolTurn": "runHTTPProtocol telegramSaveGoals",
+		// execute clears goals mode under withLink after a committed save receipt.
+		"FinishTelegramGoals": "execute",
+		"Backup":              "export protocolSnapshot",
 		// The goals turn functions and the client offset write of Execute and executeGoals run inside the executor guard (e.guarded), which is the account write guard.
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight applyGoalsReceipt",
 		"CommitLocal":      "initLocal projectProtocolFailure goalsTurnResponse", // projectProtocolFailure commits inside the executor guard

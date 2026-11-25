@@ -347,11 +347,6 @@ func (c *CodexTransport) call(ctx context.Context, in TransportRequest, prompt s
 	if err := validateTransportRequest(in); err != nil {
 		return nil, usage, err
 	}
-	release, err := c.codex.acquire(ctx, fallbackAt)
-	if err != nil {
-		return nil, usage, transportContextError("codex", err)
-	}
-	defer release()
 
 	schema, err := json.Marshal(in.Schema)
 	if err != nil {
@@ -406,6 +401,11 @@ func (c *CodexTransport) call(ctx context.Context, in TransportRequest, prompt s
 	var eventStream transportEventBuffer
 	cmd.Stdout = io.MultiWriter(&eventStream, &events)
 	cmd.Stderr = &stderr
+	release, err := c.codex.acquire(ctx, fallbackAt)
+	if err != nil {
+		return nil, usage, transportContextError("codex", err)
+	}
+	defer release()
 	runErr := cmd.Run()
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
@@ -581,11 +581,13 @@ func codexFailure(err, contextErr error, exit int, duration time.Duration, stder
 		f.Class = "auth"
 	case unavailable:
 		f.Class = "unavailable"
-	default:
-		f.Detail = codexSafeDetail(stderr)
 	}
+	f.Detail = codexSafeDetail([]byte(s))
 	if f.Class == "rate_limited" {
 		f.retryAfter = codexRetryDelay(string(stderr)+"\n"+string(output), time.Now())
+	}
+	if f.retryAfter >= 0 {
+		f.Detail = strings.TrimSpace(f.Detail + fmt.Sprintf(" retry_after_seconds=%g", f.retryAfter.Seconds()))
 	}
 	return f
 }
@@ -607,27 +609,10 @@ func codexRetryDelay(text string, now time.Time) time.Duration {
 }
 
 func codexSafeDetail(stderr []byte) string {
-	lines := strings.Split(strings.TrimSpace(string(stderr)), "\n")
-	line := lines[len(lines)-1]
-	prefix := []rune(line)
-	if len(prefix) > 120 {
-		line = string(prefix[:120])
+	if match := codexStatus.FindStringSubmatch(string(stderr)); match != nil {
+		return "http_status=" + match[1] + match[2]
 	}
-	// Keep diagnostic words and numbers; arbitrary stderr may echo user text.
-	const safe = " error failed failure fatal status exit code process signal killed invalid missing output json object request response stream retry limit exceeded unknown unexpected permission denied timed out timeout unavailable internal server bad gateway too many requests warning "
-	words := strings.Fields(line)
-	for i, word := range words {
-		plain := strings.Trim(word, ":,;.!()[]")
-		numeric := plain != "" && strings.Trim(plain, "0123456789") == ""
-		if !numeric && (plain == "" || !strings.Contains(safe, " "+strings.ToLower(plain)+" ")) {
-			words[i] = "[redacted]"
-		}
-	}
-	out := []rune(strings.Join(words, " "))
-	if len(out) > 120 {
-		out = out[:120]
-	}
-	return string(out)
+	return ""
 }
 
 func (c *CodexTransport) canFallback(ctx context.Context) bool {

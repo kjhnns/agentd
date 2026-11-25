@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -653,7 +654,7 @@ func TestCodexLoadFailures(t *testing.T) {
 		{"500", `echo 'HTTP 500' >&2; exit 1`, "unavailable", 0},
 		{"503", `echo 'HTTP 503' >&2; exit 1`, "unavailable", 0},
 		{"network", `echo 'network connection reset' >&2; exit 1`, "unavailable", 0},
-		{"unknown", `echo 'PRIVATE-PROMPT /home/private/file sk-secret abcDEF123456 failed 731' >&2; exit 7`, "failed", 0},
+		{"unknown", `echo 'PRIVATE-PROMPT /home/private/file sk-secret abcDEF123456 failed 731 12345678901234567890' >&2; exit 7`, "failed", 0},
 	} {
 		for _, adapter := range []string{"legacy", "transport"} {
 			if adapter == "legacy" && tc.name == "rate_event" {
@@ -688,12 +689,12 @@ func TestCodexLoadFailures(t *testing.T) {
 					t.Fatalf("logs: %s", logs.String())
 				}
 				stored, _ := json.Marshal(failure)
-				for _, secret := range []string{"PRIVATE-PROMPT", "/home/private/file", "sk-secret", "abcDEF123456"} {
+				for _, secret := range []string{"PRIVATE-PROMPT", "/home/private/file", "sk-secret", "abcDEF123456", "12345678901234567890"} {
 					if strings.Contains(logs.String()+string(stored)+err.Error(), secret) {
 						t.Fatalf("leaked %s", secret)
 					}
 				}
-				if tc.name == "unknown" && (!strings.Contains(failure.Detail, "731") || failure.ExitCode != 7) {
+				if tc.name == "unknown" && (strings.Contains(failure.Detail, "731") || failure.ExitCode != 7) {
 					t.Fatalf("diagnostics: %+v", failure)
 				}
 				t.Logf("fake binary elapsed=%s class=%s exit=%d", elapsed, failure.Class, failure.ExitCode)
@@ -704,21 +705,16 @@ func TestCodexLoadFailures(t *testing.T) {
 
 func TestCodexSafeDetail(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
-		{"earlier secret\nERROR: failed 429", "ERROR: failed 429"},
-		{"failed /srv/file C:\\secret\\file ./file ../file ~/file file.json 731", "failed [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] 731"},
-		{"failed https://private/token sk-secret token=value eyJhbGciOiJIUzI1NiJ9.abc.def 731", "failed [redacted] [redacted] [redacted] [redacted] 731"},
-		{strings.Repeat("x", 120) + " 731", "[redacted]"},
-		{"failed 12345678901234567890", "failed 12345678901234567890"},
+		{"earlier secret\nERROR: failed 429", ""},
+		{"failed 12345678901234567890", ""},
+		{"failed /srv/file token=731", ""},
+		{"status: 429 private 731", "http_status=429"},
+		{"HTTP/1.1 503 secret", "http_status=503"},
 		{"", ""},
-		{"PRIVATE-PROMPT PRIVATE-ANSWER PRIVATE-STDERR", "[redacted] [redacted] [redacted]"},
 	} {
 		t.Run(tc.line, func(t *testing.T) {
-			want := []rune(tc.want)
-			if len(want) > 120 {
-				want = want[:120]
-			}
-			if got := codexSafeDetail([]byte(tc.line)); got != string(want) {
-				t.Fatalf("got %q want %q", got, want)
+			if got := codexSafeDetail([]byte(tc.line)); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
 			}
 		})
 	}
@@ -978,6 +974,145 @@ exit 1`)
 				t.Fatalf("fast failure: %v", err)
 			}
 			t.Logf("fake binary fast failure=%s", time.Since(start))
+		})
+	}
+}
+
+func TestCodexLaunchSlotsAndBucket(t *testing.T) {
+	for _, accounts := range [][]string{{"a", "a", "a", "a", "a", "a"}, {"a", "a", "b", "b", "c", "c"}} {
+		t.Run(strings.Join(accounts, ""), func(t *testing.T) {
+			p := newCodexPacer(2, 400*time.Millisecond, time.Second)
+			slots := make(chan struct{}, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ctx = context.WithValue(ctx, codexSlotsKey{}, slots)
+			request := TransportRequest{Context: json.RawMessage(`{}`), Schema: outputSchema(), SchemaName: "test"}
+			type launch struct {
+				name, home string
+				tr         *CodexTransport
+			}
+			makeLaunch := func(name, sleep string) launch {
+				bin, home := fakeCodex(t, `date +%s%N > "$HOME/start"
+`+sleep+`
+printf '{}' > "$output"`)
+				c := newTestCodex(t, bin, home, "gpt-6-astra", "")
+				c.pacer = p
+				return launch{name, home, &CodexTransport{codex: c}}
+			}
+			first := makeLaunch("z", "sleep 0.8")
+			results := make(chan error, len(accounts)+1)
+			go func() {
+				_, _, err := first.tr.Call(WithPrincipal(ctx, Principal{AccountID: "z"}), request)
+				results <- err
+			}()
+			deadline := time.Now().Add(time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(first.home, "start")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("first process did not start")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			launches := []launch{first}
+			for i, a := range accounts {
+				l := makeLaunch(fmt.Sprintf("%s%d", a, i), "")
+				launches = append(launches, l)
+				go func() { _, _, err := l.tr.Call(WithPrincipal(ctx, Principal{AccountID: a}), request); results <- err }()
+				waitCodexQueue(t, p, i+1)
+			}
+			for range launches {
+				if err := <-results; err != nil {
+					t.Fatal(err)
+				}
+			}
+			type started struct {
+				name string
+				at   int64
+			}
+			starts := []started{}
+			for _, l := range launches {
+				raw := codexTestRead(t, filepath.Join(l.home, "start"))
+				at, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				starts = append(starts, started{l.name, at})
+			}
+			sort.Slice(starts, func(i, j int) bool { return starts[i].at < starts[j].at })
+			want := []string{"z", "a0", "a1", "a2", "a3", "a4", "a5"}
+			if accounts[2] == "b" {
+				want = []string{"z", "a0", "b2", "c4", "a1", "b3", "c5"}
+			}
+			for i, start := range starts {
+				if start.name != want[i] {
+					t.Fatalf("start order %v, want %v", starts, want)
+				}
+			}
+			for i := 1; i < len(starts); i++ {
+				for j := i; j < len(starts); j++ {
+					elapsed := time.Duration(starts[j].at - starts[i].at)
+					minimum := time.Duration(max(0, j-i+1-p.capacity)) * p.window / time.Duration(p.capacity)
+					if elapsed+30*time.Millisecond < minimum {
+						t.Fatalf("launch burst %d..%d: %s, minimum %s", i, j, elapsed, minimum)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCodexSlotWaitFallbackDeadline(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprint(fallback), func(t *testing.T) {
+			bin, home := fakeCodex(t, `date +%s%N > "$HOME/start"; printf '{}' > "$output"`)
+			c := newTestCodex(t, bin, home, "gpt-6-astra", "")
+			c.pacer = newCodexPacer(5, time.Second, time.Second)
+			c.timeout = 400 * time.Millisecond
+			slots := make(chan struct{}, 1)
+			slots <- struct{}{}
+			tr := &CodexTransport{codex: c}
+			starts := make(chan time.Time, 1)
+			if fallback {
+				tr.fallback = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+					starts <- time.Now()
+					return json.RawMessage(`{}`), TransportUsage{}, nil
+				})
+			}
+			ctx := context.WithValue(context.Background(), codexSlotsKey{}, slots)
+			done := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				_, _, err := tr.Call(ctx, TransportRequest{Context: json.RawMessage(`{}`), Schema: outputSchema(), SchemaName: "test"})
+				done <- err
+			}()
+			waitCodexQueue(t, c.pacer, 1)
+			if fallback {
+				time.Sleep(240 * time.Millisecond)
+				waitCodexQueue(t, c.pacer, 0)
+				<-slots
+			}
+			err := <-done
+			if fallback {
+				if err != nil {
+					t.Fatal(err)
+				}
+				at := <-starts
+				if at.Sub(start) < 190*time.Millisecond || at.Sub(start) >= 390*time.Millisecond {
+					t.Fatalf("fallback launched at %s", at.Sub(start))
+				}
+			} else {
+				var failure *CodexFailure
+				if !errors.As(err, &failure) || failure.Class != "timeout" {
+					t.Fatal(err)
+				}
+				<-slots
+			}
+			if _, err := os.Stat(filepath.Join(home, "start")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("Codex started while its slot was occupied")
+			}
+			waitCodexQueue(t, c.pacer, 0)
 		})
 	}
 }

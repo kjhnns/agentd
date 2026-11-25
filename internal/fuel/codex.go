@@ -294,6 +294,10 @@ func (p *codexPacer) head() *codexWaiter {
 var errCodexFallback = errors.New("codex: queue fallback")
 
 func (p *codexPacer) wait(ctx context.Context, fallbackAt time.Time) error {
+	return p.waitSlot(ctx, fallbackAt, nil)
+}
+
+func (p *codexPacer) waitSlot(ctx context.Context, fallbackAt time.Time, slots chan struct{}) error {
 	principal, _ := PrincipalFromContext(ctx)
 	w := &codexWaiter{account: principal.AccountID, at: time.Now()}
 	p.mu.Lock()
@@ -326,10 +330,20 @@ func (p *codexPacer) wait(ctx context.Context, fallbackAt time.Time) error {
 			p.updated = now
 		}
 		if !now.Before(p.closedUntil) && p.tokens >= 1 && p.head() == w {
-			p.tokens--
-			p.remove(w, true)
-			p.mu.Unlock()
-			return nil
+			available := slots == nil
+			if slots != nil {
+				select {
+				case slots <- struct{}{}:
+					available = true
+				default:
+				}
+			}
+			if available {
+				p.tokens--
+				p.remove(w, true)
+				p.mu.Unlock()
+				return nil
+			}
 		}
 		delay := time.Duration(math.Ceil(math.Max(0, 1-p.tokens) * float64(p.window) / float64(p.capacity)))
 		if now.Before(p.closedUntil) {
@@ -342,6 +356,10 @@ func (p *codexPacer) wait(ctx context.Context, fallbackAt time.Time) error {
 		}
 		if delay <= 0 {
 			delay = time.Hour
+		}
+		// Other providers share these slots and do not signal this queue.
+		if slots != nil && delay > 5*time.Millisecond {
+			delay = 5 * time.Millisecond
 		}
 		if !fallbackAt.IsZero() && fallbackAt.Sub(now) < delay {
 			delay = fallbackAt.Sub(now)
@@ -397,24 +415,19 @@ func (c *Codex) callTimeout(photos bool) time.Duration {
 }
 
 func (c *Codex) acquire(ctx context.Context, fallbackAt time.Time) (func(), error) {
-	for {
-		if err := c.pacer.wait(ctx, fallbackAt); err != nil {
-			return nil, err
-		}
-		slots, ok := ctx.Value(codexSlotsKey{}).(chan struct{})
-		if !ok {
-			return func() {}, nil
-		}
-		release, err := takeModelSlot(ctx, slots)
-		if err != nil {
-			return nil, err
+	slots, _ := ctx.Value(codexSlotsKey{}).(chan struct{})
+	if slots != nil && cap(slots) == 0 {
+		return nil, errors.New("fuel: model semaphore has no slots")
+	}
+	if err := c.pacer.waitSlot(ctx, fallbackAt, slots); err != nil {
+		return nil, err
+	}
+	return func() {
+		if slots != nil {
+			<-slots
 		}
 		c.pacer.mu.Lock()
-		closed := time.Now().Before(c.pacer.closedUntil)
+		c.pacer.signal()
 		c.pacer.mu.Unlock()
-		if !closed {
-			return release, nil
-		}
-		release()
-	}
+	}, nil
 }
