@@ -116,9 +116,11 @@ type TelegramOptions struct {
 
 // TelegramBot is the poller.
 type TelegramBot struct {
-	o       TelegramOptions
-	offset  int64
-	replies sync.WaitGroup
+	o           TelegramOptions
+	offset      int64
+	replies     sync.WaitGroup
+	accountMode bool
+	unfinished  bool
 }
 
 func NewTelegramBot(o TelegramOptions) *TelegramBot {
@@ -429,6 +431,12 @@ func (b *TelegramBot) handle(ctx context.Context, msgs []*tgMessage) bool {
 		if b.o.DisableGauges {
 			return reply("Macro charts are disabled (telegram_gauges = false).")
 		}
+		if b.accountMode {
+			if err := b.sendGauges(ctx, chat, first.MessageID, nil); err != nil {
+				b.send(ctx, chat, first.MessageID, "I could not send the macro chart. Try /gauges again later.")
+			}
+			return true
+		}
 		b.replies.Add(1)
 		go func() {
 			defer b.replies.Done()
@@ -521,6 +529,10 @@ func (b *TelegramBot) handle(ctx context.Context, msgs []*tgMessage) bool {
 		log.Printf("fuel: telegram: a re-delivered part of a logged album was skipped")
 		return true
 	}
+	if b.accountMode {
+		b.finish(ctx, chat, first.MessageID, code, body)
+		return !b.unfinished
+	}
 	b.replies.Add(1)
 	go func() {
 		defer b.replies.Done()
@@ -571,14 +583,18 @@ func (b *TelegramBot) post(ctx context.Context, in tgInput) (int, []byte) {
 	var code int
 	var body []byte
 	for attempt := 0; attempt < 3; attempt++ {
-		req := httptest.NewRequest("POST", "/fuel/log", bytes.NewReader(buf.Bytes())).WithContext(WithVia(context.WithoutCancel(ctx), ViaTelegram))
+		requestCtx := context.WithoutCancel(ctx)
+		if b.accountMode {
+			requestCtx = ctx
+		}
+		req := httptest.NewRequest("POST", "/fuel/log", bytes.NewReader(buf.Bytes())).WithContext(WithVia(requestCtx, ViaTelegram))
 		req.RemoteAddr = "127.0.0.1:0"
 		req.Header.Set("Authorization", "Bearer "+b.o.AppToken)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		rec := httptest.NewRecorder()
 		b.o.Handler.ServeHTTP(rec, req)
 		code, body = rec.Code, rec.Body.Bytes()
-		if code != http.StatusServiceUnavailable && code != http.StatusTooManyRequests {
+		if b.accountMode || code != http.StatusServiceUnavailable && code != http.StatusTooManyRequests {
 			break
 		}
 		wait := 5 * time.Second
@@ -613,6 +629,10 @@ func (b *TelegramBot) finish(ctx context.Context, chat, msgID int64, code int, b
 	lastTyping := time.Time{}
 	for r.Status == StatusPending && r.EntryID != "" {
 		if time.Now().After(deadline) {
+			if b.accountMode {
+				b.unfinished = true
+				return
+			}
 			b.send(ctx, chat, msgID, "Fuel is still working on this. The answer will be in the app.")
 			return
 		}
@@ -623,6 +643,10 @@ func (b *TelegramBot) finish(ctx context.Context, chat, msgID int64, code int, b
 		select {
 		case <-ctx.Done():
 			// fueld stops: the turn ends without an answer here.
+			if b.accountMode {
+				b.unfinished = true
+				return
+			}
 			b.send(ctx, chat, msgID, "Fuel restarted before the answer came. Check the app or ask again.")
 			return
 		case <-time.After(1500 * time.Millisecond):

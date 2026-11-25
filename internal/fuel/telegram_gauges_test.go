@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +46,7 @@ func TestTelegramGaugesReplies(t *testing.T) {
 				snap.Budgets = nil
 			}
 			photos, texts, snapshotReads, entryReads := 0, 0, 0, 0
-			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "POST" {
 					t.Errorf("method: %s", r.Method)
 				}
@@ -102,8 +101,7 @@ func TestTelegramGaugesReplies(t *testing.T) {
 					t.Errorf("unexpected API path: %s", r.URL.Path)
 				}
 				_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":600}}`))
-			}))
-			defer api.Close()
+			})
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer "+testToken {
 					t.Error("snapshot/entry read lacks app auth")
@@ -119,8 +117,8 @@ func TestTelegramGaugesReplies(t *testing.T) {
 					t.Errorf("unexpected fuel path: %s", r.URL.Path)
 				}
 			})
-			b := NewTelegramBot(TelegramOptions{Token: tgTok, API: api.URL, AppToken: testToken, Handler: handler,
-				DisableGauges: tc.disabled, Client: loopbackClient()})
+			b := NewTelegramBot(TelegramOptions{Token: tgTok, API: "http://telegram.test", AppToken: testToken, Handler: handler,
+				DisableGauges: tc.disabled, Client: &http.Client{Transport: telegramTestTransport{api}}})
 			body, _ := json.Marshal(LogResponse{Status: tc.status, EntryID: "en_test", Blocks: blocks})
 			b.finish(context.Background(), tgJoe, 501, http.StatusOK, body)
 			if photos != tc.wantPhotos || texts != 1 {
@@ -140,7 +138,7 @@ func TestTelegramGaugesCommand(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("disabled=%t", disabled), func(t *testing.T) {
 			photos, texts, reads := 0, 0, 0
-			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/bot" + tgTok + "/sendPhoto":
 					photos++
@@ -150,8 +148,7 @@ func TestTelegramGaugesCommand(t *testing.T) {
 					t.Errorf("unexpected call: %s", r.URL.Path)
 				}
 				_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
-			}))
-			defer api.Close()
+			})
 			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" || r.URL.Path != "/fuel/snapshot" {
 					t.Errorf("command wrote or called model: %s %s", r.Method, r.URL.Path)
@@ -159,8 +156,8 @@ func TestTelegramGaugesCommand(t *testing.T) {
 				reads++
 				_ = json.NewEncoder(w).Encode(gaugeFixture())
 			})
-			b := NewTelegramBot(TelegramOptions{Token: tgTok, API: api.URL, AppToken: testToken, Handler: h,
-				DisableGauges: disabled, Client: loopbackClient()})
+			b := NewTelegramBot(TelegramOptions{Token: tgTok, API: "http://telegram.test", AppToken: testToken, Handler: h,
+				DisableGauges: disabled, Client: &http.Client{Transport: telegramTestTransport{api}}})
 			m := &tgMessage{Text: "/gauges", MessageID: 42, Date: time.Now().Unix()}
 			m.Chat.ID = tgJoe
 			if !b.handle(context.Background(), []*tgMessage{m}) {
