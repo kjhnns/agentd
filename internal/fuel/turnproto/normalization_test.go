@@ -20,7 +20,7 @@ func TestNormalizedDishAmounts(t *testing.T) {
 			c.PhotoIDs = []string{"photo"}
 			s := save("s").Payload.(SaveDishes)
 			s.Dishes[0].Unit.G = ptr(tc.amount)
-			s.Dishes[0].PerUnit = Nutrients{Kcal: tc.kcal}
+			s.Dishes[0].PerUnit = DishNutrients{Kcal: tc.kcal}
 			if tc.volume {
 				s.Dishes[0].Kind = "drink"
 				s.Dishes[0].Unit.G = nil
@@ -50,7 +50,7 @@ func TestDishToleranceUsesRawUnit(t *testing.T) {
 			c.PhotoIDs = []string{"photo"}
 			s := save("s").Payload.(SaveDishes)
 			s.Dishes[0].Unit.G = ptr(1.06)
-			s.Dishes[0].PerUnit = Nutrients{}
+			s.Dishes[0].PerUnit = DishNutrients{}
 			a := add("a", "beans").Payload.(Add)
 			a.Item.Nutrients = Nutrients{}
 			a.Item.PortionG = ptr(tc.amount)
@@ -86,8 +86,7 @@ func TestValidateNormalizedSimulationProperty(t *testing.T) {
 		a.Item = food("beans")
 		s := save("s").Payload.(SaveDishes)
 		s.Dishes[0].Unit.G = a.Item.PortionG
-		s.Dishes[0].PerUnit = a.Item.Nutrients
-		s.Dishes[0].Custom = a.Item.Custom
+		s.Dishes[0].PerUnit = a.Item.Nutrients.DishValues()
 		if i%2 == 0 {
 			a.Item.Kind = "drink"
 			a.Item.VolumeML, a.Item.PortionG = a.Item.PortionG, nil

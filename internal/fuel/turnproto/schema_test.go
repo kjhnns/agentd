@@ -3,6 +3,7 @@ package turnproto
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"testing"
@@ -123,5 +124,27 @@ func TestProviderSchemaHasNoUnsupportedKeywords(t *testing.T) {
 	rawFull, _ := json.Marshal(full)
 	if !bytes.Contains(rawFull, []byte(`"uniqueItems"`)) {
 		t.Fatal("the full schema lost uniqueItems: the decoder would stop checking set members")
+	}
+}
+
+func TestDishSchemaExcludesItemMetrics(t *testing.T) {
+	for _, ids := range [][]string{nil, {"x_nuts_g"}} {
+		t.Run(fmt.Sprint(ids), func(t *testing.T) {
+			schema, err := Schema(Minimum, ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defs := schema["$defs"].(fields)
+			for _, name := range []string{"dish", "nutrients"} {
+				raw := mustJSON(t, defs[name])
+				if bytes.Contains(raw, []byte(`"custom"`)) || bytes.Contains(raw, []byte(`"sugar_g"`)) {
+					t.Fatal("dish contains item metrics", string(raw))
+				}
+			}
+			raw := mustJSON(t, defs["food"])
+			if !bytes.Contains(raw, []byte(`"custom"`)) || !bytes.Contains(raw, []byte(`"sugar_g"`)) {
+				t.Fatal("food lost item metrics")
+			}
+		})
 	}
 }

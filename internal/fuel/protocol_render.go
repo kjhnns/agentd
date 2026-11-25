@@ -68,6 +68,9 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 				if receipt.Turn.Provider != "" && receipt.Turn.Model != "" {
 					line += " This turn uses " + protocolReplyLabel(receipt.Turn.Provider) + " model " + protocolReplyLabel(receipt.Turn.Model) + "."
 				}
+				if normName(receipt.Entry.UserText) == "are you opus?" && !strings.Contains(strings.ToLower(receipt.Turn.Model), "opus") && receipt.Turn.Model != "" {
+					line += " The reported model is not Opus."
+				}
 				blocks = append(blocks, textBlock(line))
 			case "no_food":
 				blocks = append(blocks, textBlock(noFoodText))
@@ -87,6 +90,14 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 			protein += f.ProteinG
 		}
 		blocks = append(blocks, textBlock("Planned "+protocolReplyLabel(plan.Label)+": about "+protocolReplyNumber(kcal)+" kcal and "+protocolReplyNumber(protein)+" g protein in total."))
+		for _, key := range []string{"carbs_g", "net_carbs_g", "fat_g", "sat_fat_g", "fiber_g", "sugar_g"} {
+			label, unit, _ := r.metric(key)
+			line := protocolReplyLabel(label) + ": " + protocolReplyNumber(plan.Totals.Values[key]) + " " + unit
+			if unknown := plan.Totals.Unknown[key]; unknown > 0 {
+				line += fmt.Sprintf("; %d items unknown", unknown)
+			}
+			blocks = append(blocks, textBlock(line+"."))
+		}
 		for _, line := range r.planBudgets(plan) {
 			blocks = append(blocks, textBlock(line))
 		}
@@ -176,7 +187,11 @@ func protocolConfirmation(r ProtocolReceipt) string {
 			if c.Date != "" && c.Date != r.Turn.Date {
 				verb += " for " + c.Date
 			}
-			lines = append(lines, verb+" "+name+".")
+			amount := protocolFoodAmount(*c.After)
+			if amount == "" {
+				amount = "amount unspecified"
+			}
+			lines = append(lines, verb+" "+name+" ("+amount+", "+protocolReplyNumber(c.After.Kcal)+" kcal).")
 		case turnproto.FixKind:
 			if c.After == nil {
 				continue

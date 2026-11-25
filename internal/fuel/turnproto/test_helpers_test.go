@@ -38,7 +38,7 @@ func plan(id string) Operation {
 	return op(id, PlanKind, Plan{Label: "Dinner", Date: "2026-11-25", Purpose: "meal", Items: []Food{testFood("beans")}})
 }
 func save(id string) Operation {
-	return op(id, SaveDishesKind, SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []Dish{{Name: "beans", Kind: "food", Unit: Unit{Label: "spoon", Plural: "spoons", G: ptr(100)}, PerUnit: testFood("beans").Nutrients, Custom: map[string]*float64{}}}})
+	return op(id, SaveDishesKind, SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []Dish{{Name: "beans", Kind: "food", Unit: Unit{Label: "spoon", Plural: "spoons", G: ptr(100)}, PerUnit: testFood("beans").Nutrients.DishValues()}}})
 }
 func relog(id, kind, key string, scale float64) Operation {
 	var selector *string

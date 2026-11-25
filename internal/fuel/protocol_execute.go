@@ -591,7 +591,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		}
 	}
 	// Serving evidence names literal user text and all code-selected candidates.
-	if isAdditive(v.Message) {
+	if protocolAdditionalServing(v.Message) {
 		byName := map[string][]string{}
 		for _, d := range v.DuplicateSets {
 			byName[d.Name] = append(byName[d.Name], d.CandidateIDs...)
@@ -887,10 +887,6 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 		case intent.Spread != nil:
 			sp := Spread{ID: "sp_" + randHex(8), CreatedAt: at, Title: intent.Spread.Title, PhotoIDs: intent.Spread.PhotoIDs, EntryID: &entry.ID}
 			for _, dish := range intent.Spread.Dishes {
-				f := turnproto.Food{Nutrients: dish.Dish.PerUnit, Custom: dish.Dish.Custom}
-				if err := protocolRejectUnstoredMetrics(f, "save_dishes"); err != nil {
-					return fail(err)
-				}
 				var d Dish
 				if err := protocolCopyJSON(dish.Dish, &d); err != nil {
 					return fail(err)
@@ -1064,9 +1060,6 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					s.deterministicOp(&undo, "op_undo_"+strings.TrimPrefix(it.ID, "v:"))
 				}
 				if intent.Kind == turnproto.MoveKind {
-					if err := protocolRejectUnstoredMetrics(before, "move"); err != nil {
-						return fail(err)
-					}
 					if m.After.When.Date == it.Date {
 						if !reflect.DeepEqual(m.After.When.Time, m.Before.When.Time) {
 							return fail(errors.New("protocol: legacy move cannot change the time within the same day"))
@@ -1171,6 +1164,38 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			receipt.Days[input.Date] = day
 		}
 	}
+	if legacy := c.Goals.LegacyTargets; c.Goals.Document == nil && legacy != nil {
+		day, ok := receipt.Days[legacy.Date]
+		if ok {
+			doc := goals.Doc{Schema: goals.Schema}
+			seen := map[string]bool{}
+			states := append(append([]MacroState{}, legacy.Macros...), legacy.Intake...)
+			for _, budget := range legacy.Budgets {
+				states = append(states, budget.MacroState)
+			}
+			for _, state := range states {
+				key := state.Key
+				if key == "fluids_ml" {
+					key = "water_ml"
+				}
+				if state.Target == nil || seen[key] {
+					continue
+				}
+				if _, ok := day.After.Values[key]; !ok {
+					continue
+				}
+				kind := state.Kind
+				if kind != "floor" && kind != "cap" {
+					kind = "range"
+				}
+				doc.Targets = append(doc.Targets, goals.Target{Metric: key, Kind: kind, Value: goals.Value{Abs: state.Target}})
+				seen[key] = true
+			}
+			evaluated := goals.Evaluate(doc, goals.Input{Date: legacy.Date, Intake: day.After.Values, Unknown: day.After.Unknown})
+			day.Goals = &evaluated
+			receipt.Days[legacy.Date] = day
+		}
+	}
 	replyCtx := turnproto.ReplyContext{Sources: map[string]turnproto.ReplySource{}, UnavailableSource: true}
 	for date, day := range receipt.Days {
 		metrics := []string{}
@@ -1271,7 +1296,7 @@ func protocolServingSpan(message, name string) string {
 	for _, part := range strings.FieldsFunc(message, func(r rune) bool { return r == ';' || r == '\n' || r == '.' }) {
 		for _, clause := range strings.Split(part, " and ") {
 			clause = strings.TrimSpace(clause)
-			if len([]rune(clause)) <= 200 && isAdditive(clause) && protocolPhrase(clause, name) {
+			if len([]rune(clause)) <= 200 && protocolAdditionalServing(clause) && protocolServingName(clause, name) {
 				return clause
 			}
 		}
@@ -1395,4 +1420,25 @@ func protocolTurnExecutor(s *Service) (*ProtocolExecutor, error) {
 		return s.commitStore(ctx, func(context.Context) error { return fn() })
 	}
 	return e, nil
+}
+
+func protocolAdditionalServing(text string) bool {
+	for _, word := range []string{"not", "no", "never", "without", "nicht", "kein", "keine"} {
+		if protocolPhrase(text, word) {
+			return false
+		}
+	}
+	return isAdditive(text) || protocolPhrase(text, "again") || protocolPhrase(text, "a second") || protocolPhrase(text, "the usual")
+}
+
+func protocolServingName(text, name string) bool {
+	if protocolPhrase(text, name) {
+		return true
+	}
+	for _, word := range protocolNameWords(text) {
+		if !protocolNameNoise(word) && protocolSelectorName(ProtocolItem{Name: name}, word, false) {
+			return true
+		}
+	}
+	return false
 }

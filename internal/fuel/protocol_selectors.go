@@ -94,6 +94,17 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 				return out, err
 			}
 		}
+		exactName := false
+		for _, it := range items {
+			exactName = exactName || normName(q.Name) == normName(it.Name) || protocolAlias(it.Aliases, q.Name)
+		}
+		if q.Name != "" && !exactName {
+			for i, rule := range rules {
+				if rule == "exact_name_or_alias" {
+					rules[i] = "whole_word_name_or_alias"
+				}
+			}
+		}
 		candidates := []ProtocolItem{}
 		for _, it := range items {
 			if q.AllAlcohol && (it.Nutrients["alcohol_g"] == nil || *it.Nutrients["alcohol_g"] <= 0) {
@@ -102,7 +113,7 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 			if q.ItemID != "" && q.ItemID != it.ItemID && q.ItemID != it.RowKey {
 				continue
 			}
-			if q.Name != "" && normName(q.Name) != normName(it.Name) && !protocolAlias(it.Aliases, q.Name) {
+			if q.Name != "" && !protocolSelectorName(it, q.Name, exactName) {
 				continue
 			}
 			if !protocolAmountMatches(q.PortionG, it.Effective.PortionG) || !protocolAmountMatches(q.VolumeML, it.Effective.VolumeML) || !protocolAmountMatches(q.Count, it.Effective.UnitCount) {
@@ -280,6 +291,18 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 				name = normName(name)
 				if protocolPhrase(clause, name) && !protocolContains(names, name) {
 					names = append(names, name)
+				}
+			}
+		}
+		if len(names) == 0 {
+			for _, word := range protocolNameWords(clause) {
+				if protocolNameNoise(word) {
+					continue
+				}
+				for _, it := range items {
+					if protocolSelectorName(it, word, false) && !protocolContains(names, word) {
+						names = append(names, word)
+					}
 				}
 			}
 		}
@@ -617,6 +640,63 @@ func protocolAmbiguousSelector(text string, names []string) bool {
 		first := strings.Fields(after)[0]
 		if !protocolOneOf(first, "to", "from", "on", "at", "today", "yesterday", "am", "um", "heute", "gestern", "last", "this", "was", "were", "war", "waren", "only", "nur") && !strings.ContainsRune(".,!?", rune(first[0])) && !protocolISODateRE.MatchString(first) {
 			return true
+		}
+	}
+	return false
+}
+
+// Fold inflections, never substrings, so a shared word keeps all candidates.
+func protocolNameWord(word string) string {
+	word = strings.ToLower(word)
+	forms := map[string]string{
+		"eier": "ei", "eiern": "ei", "walnüsse": "walnuss", "walnüssen": "walnuss",
+		"nüsse": "nuss", "nüssen": "nuss", "äpfel": "apfel", "äpfeln": "apfel",
+		"mandeln": "mandel", "tomaten": "tomate", "kartoffeln": "kartoffel",
+		"zwiebeln": "zwiebel", "karotten": "karotte", "bohnen": "bohne",
+		"linsen": "linse", "pilze": "pilz", "pilzen": "pilz", "brote": "brot",
+		"broten": "brot", "brötchen": "brötchen", "beeren": "beere",
+		"leaves": "leaf", "loaves": "loaf", "potatoes": "potato", "tomatoes": "tomato",
+	}
+	if root, ok := forms[word]; ok {
+		return root
+	}
+	if len(word) > 4 && strings.HasSuffix(word, "ies") {
+		return strings.TrimSuffix(word, "ies") + "y"
+	}
+	if len(word) > 4 && strings.HasSuffix(word, "sses") {
+		return strings.TrimSuffix(word, "es")
+	}
+	if len(word) > 3 && strings.HasSuffix(word, "s") && !strings.HasSuffix(word, "ss") {
+		return strings.TrimSuffix(word, "s")
+	}
+	return word
+}
+
+func protocolNameWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+}
+
+func protocolNameNoise(word string) bool {
+	return protocolOneOf(word, "a", "an", "the", "of", "with", "and", "or", "in", "on", "at", "to", "for", "from", "only", "all", "first", "last", "newest", "was", "were", "had", "i", "g", "ml", "kg", "x", "der", "die", "das", "den", "dem", "ein", "eine", "mit", "aus", "und", "oder", "war", "waren", "nur", "von", "zum", "im", "am") || strings.IndexFunc(word, unicode.IsLetter) < 0
+}
+
+func protocolSelectorName(it ProtocolItem, name string, exact bool) bool {
+	for _, candidate := range append([]string{it.Name}, it.Aliases...) {
+		if normName(name) == normName(candidate) {
+			return true
+		}
+		if exact {
+			continue
+		}
+		want, words := protocolNameWords(name), protocolNameWords(candidate)
+		for start := 0; len(want) > 0 && start+len(want) <= len(words); start++ {
+			match := true
+			for i, word := range want {
+				match = match && protocolNameWord(word) == protocolNameWord(words[start+i])
+			}
+			if match {
+				return true
+			}
 		}
 	}
 	return false

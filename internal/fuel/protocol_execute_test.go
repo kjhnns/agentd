@@ -611,7 +611,7 @@ func TestProtocolExecutorPhotoAndDishesEquivalence(t *testing.T) {
 			turn := a.svc.turnOpen(entry, a.clk.Now())
 			defer a.svc.turnClose(turn)
 			f := executorFood("Food")
-			dish := turnproto.Dish{Name: f.Item, Kind: f.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: f.Nutrients, Custom: map[string]*float64{}}
+			dish := turnproto.Dish{Name: f.Item, Kind: f.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: f.Nutrients.DishValues()}
 			var d Dish
 			_ = protocolCopyJSON(dish, &d)
 			rec := spreadAgent(a, turn, "/fuel/spreads", map[string]any{"client_id": "legacy-spread", "title": "Meal", "dishes": []Dish{d}})
@@ -1000,7 +1000,7 @@ func TestProtocolExecutorEveryOperationFeedAndReplay(t *testing.T) {
 						}
 					}
 				case turnproto.SaveDishesKind:
-					return []turnproto.Operation{{OpID: "save", Kind: kind, Payload: turnproto.SaveDishes{Title: "Meal", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{{Name: food.Item, Kind: "food", PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients, Custom: map[string]*float64{}}}}}}
+					return []turnproto.Operation{{OpID: "save", Kind: kind, Payload: turnproto.SaveDishes{Title: "Meal", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{{Name: food.Item, Kind: "food", PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients.DishValues()}}}}}
 				case turnproto.PlanKind:
 					return []turnproto.Operation{{OpID: "plan", Kind: kind, Payload: turnproto.Plan{Label: "Meal", Purpose: "meal", Date: c.Turn.Date, Items: []turnproto.Food{food}}}}
 				case turnproto.AskKind:
@@ -1130,7 +1130,7 @@ func TestRunProtocolTurnEndToEnd(t *testing.T) {
 					payload := add.Payload.(turnproto.Add)
 					payload.Dish = &turnproto.DishRef{SaveOpID: "save", DishIndex: 0, UnitCount: 1}
 					add.Payload = payload
-					return []turnproto.Operation{{OpID: "save", Kind: turnproto.SaveDishesKind, Payload: turnproto.SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{{Name: food.Item, Kind: "food", PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients, Custom: map[string]*float64{}}}}}, add}
+					return []turnproto.Operation{{OpID: "save", Kind: turnproto.SaveDishesKind, Payload: turnproto.SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{{Name: food.Item, Kind: "food", PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients.DishValues()}}}}, add}
 				default:
 					return []turnproto.Operation{executorAdd(c, food, "add")}
 				}

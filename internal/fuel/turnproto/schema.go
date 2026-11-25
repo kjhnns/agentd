@@ -63,7 +63,9 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	d["dish_ref"] = obj(fields{"save_op_id": ref("id"), "dish_index": integer(0, 19), "unit_count": fields{"type": "number", "exclusiveMinimum": float64(0)}})
 	d["duplicate"] = obj(fields{"choice": enum("no_candidate", "additional_serving", "confirmed_second_serving"), "candidate_ids": set(ref("id"), 0, 44), "user_span": nullable(str(200))})
 	d["levers"] = leversSchema()
-	d["nutrients"] = obj(nutrientFields())
+	dishNutrients := nutrientFields()
+	delete(dishNutrients, "sugar_g")
+	d["nutrients"] = obj(dishNutrients)
 	custom := fields{}
 	for _, id := range ids {
 		custom[id] = nullable(number(0, 1000000))
@@ -80,7 +82,7 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	}
 	d["food"] = obj(f)
 	d["unit"] = obj(fields{"label": str(16), "plural": str(32), "g": nullable(positive(5000)), "ml": nullable(positive(5000))})
-	d["dish"] = obj(fields{"name": str(60), "kind": enum("food", "drink", "supplement"), "photo_index": integer(0, 3), "x": nullable(number(0, 1)), "y": nullable(number(0, 1)), "unit": ref("unit"), "per_unit": ref("nutrients"), "levers": nullable(leversSchema()), "custom": ref("custom")})
+	d["dish"] = obj(fields{"name": str(60), "kind": enum("food", "drink", "supplement"), "photo_index": integer(0, 3), "x": nullable(number(0, 1)), "y": nullable(number(0, 1)), "unit": ref("unit"), "per_unit": ref("nutrients"), "levers": nullable(leversSchema())})
 	d["change"] = obj(fields{"form": enum("portion_g", "volume_ml", "share", "portion_g_delta", "volume_ml_delta", "count_delta", "revised"), "value": nullable(number(-5000, 5000)), "revised": nullable(obj(f))})
 	d["evidence"] = obj(fields{"basis": enum("stored_amount", "user_description", "photo", "label"), "user_span": nullable(str(200)), "photo_ids": set(ref("id"), 0, 8)})
 	d["relog_source"] = obj(fields{"kind": enum("recent", "item", "plan"), "key": ref("id"), "version": ref("id"), "selector_id": nullable(str(128))})

@@ -279,3 +279,28 @@ func TestProtocolDuplicatePendingOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolRelogServingPhrases(t *testing.T) {
+	for _, tc := range []struct {
+		text, name string
+		valid      bool
+	}{
+		{"the usual skyr", "Plain low-fat skyr", true},
+		{"the usual skyr again", "Plain low-fat skyr", true},
+		{"skyr again", "Plain low-fat skyr", true},
+		{"a second cappuccino", "Cappuccino", true},
+		{"and I had a second cappuccino", "Cappuccino", true},
+		{"another cappuccino", "Cappuccino", true},
+		{"not another cappuccino", "Cappuccino", false},
+		{"never skyr again", "Plain low-fat skyr", false},
+		{"a second cappuccino", "Plain low-fat skyr", false},
+		{"another licorice", "Rice", false},
+	} {
+		t.Run(tc.text+"/"+tc.name, func(t *testing.T) {
+			span := protocolServingSpan(tc.text, tc.name)
+			if (span != "") != tc.valid || span != "" && !strings.Contains(tc.text, span) {
+				t.Fatalf("serving span %q", span)
+			}
+		})
+	}
+}

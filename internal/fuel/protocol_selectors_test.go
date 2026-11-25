@@ -34,7 +34,7 @@ func TestProtocolSelectors(t *testing.T) {
 		{name: "unknown id", q: ProtocolSelectorQuery{ItemID: "unknown"}, complete: true},
 		{name: "name tie", q: ProtocolSelectorQuery{Name: " rice "}, ids: "a,b", complete: true},
 		{name: "alias", q: ProtocolSelectorQuery{Name: "RISOTTO"}, ids: "a", authorized: true, complete: true},
-		{name: "no fuzzy", q: ProtocolSelectorQuery{Name: "rices"}, complete: true},
+		{name: "plural tie", q: ProtocolSelectorQuery{Name: "rices"}, ids: "a,b", complete: true},
 		{name: "grams intersection", q: ProtocolSelectorQuery{Name: "Rice", PortionG: protocolNumber(200)}, ids: "b", authorized: true, complete: true},
 		{name: "volume intersection", q: ProtocolSelectorQuery{Name: "Tea", VolumeML: protocolNumber(250)}, ids: "c", authorized: true, complete: true},
 		{name: "count", q: ProtocolSelectorQuery{Name: "Tea", Count: protocolNumber(2)}, ids: "c", authorized: true, complete: true},
@@ -536,6 +536,49 @@ func TestProtocolConversationalSelectorGuards(t *testing.T) {
 				if sel.Complete {
 					t.Fatalf("ambiguous conversational selector: %+v", sel)
 				}
+			}
+		})
+	}
+}
+
+func TestProtocolSelectorWholeWords(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, text string
+		names      []string
+		want       string
+	}{
+		{"walnuts", "actually the walnuts were only 15 g", []string{"Walnut kernels"}, "0"},
+		{"skyr", "correct Skyr to 200 g", []string{"Plain low-fat skyr"}, "0"},
+		{"German inflection", "korrigiere Eier to 200 g", []string{"Rührei aus 4 Eiern"}, "0"},
+		{"German tie", "korrigiere Eier to 200 g", []string{"Rührei aus 4 Eiern", "Gekochte Eier"}, ""},
+		{"English tie", "correct walnuts to 15 g", []string{"Walnut kernels", "Walnut pieces"}, ""},
+		{"exact first", "correct Skyr to 200 g", []string{"Plain low-fat skyr", "Skyr"}, "1"},
+		{"whole words only", "remove rice", []string{"Licorice"}, ""},
+		{"German walnuts", "korrigiere Walnüsse to 15 g", []string{"Walnuss Kerne"}, "0"},
+		{"unsupported modifier", "remove fresh walnuts", []string{"Walnut kernels"}, ""},
+		{"negation", "do not remove walnuts", []string{"Walnut kernels"}, ""},
+		{"alternative", "remove walnuts or skyr", []string{"Walnut kernels", "Plain low-fat skyr"}, ""},
+		{"unsupported ordinal", "remove second walnuts", []string{"Walnut kernels"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []ProtocolItem{}
+			for i, name := range tc.names {
+				items = append(items, protocolTestItem(fmt.Sprint(i), name, "2026-11-25", at))
+			}
+			queries := ProtocolTextSelectors(tc.text, items, at, time.UTC)
+			sets, err := BuildProtocolSelectors(items, queries, true, time.UTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			for _, sel := range sets.Items {
+				if id, ok := sel.AuthorizedItem(); ok {
+					got = id
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("selected %q, want %q: %+v", got, tc.want, sets)
 			}
 		})
 	}

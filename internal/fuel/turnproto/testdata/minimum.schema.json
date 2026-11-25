@@ -477,9 +477,6 @@
     "dish": {
       "additionalProperties": false,
       "properties": {
-        "custom": {
-          "$ref": "#/$defs/custom"
-        },
         "kind": {
           "enum": [
             "food",
@@ -593,7 +590,6 @@
         }
       },
       "required": [
-        "custom",
         "kind",
         "levers",
         "name",
@@ -1196,14 +1192,6 @@
           "maximum": 300,
           "minimum": 0,
           "type": "number"
-        },
-        "sugar_g": {
-          "maximum": 300,
-          "minimum": 0,
-          "type": [
-            "number",
-            "null"
-          ]
         }
       },
       "required": [
@@ -1215,8 +1203,7 @@
         "kcal",
         "net_carbs_g",
         "protein_g",
-        "sat_fat_g",
-        "sugar_g"
+        "sat_fat_g"
       ],
       "type": "object"
     },

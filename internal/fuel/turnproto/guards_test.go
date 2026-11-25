@@ -135,9 +135,9 @@ func TestRelogAndPlanGuards(t *testing.T) {
 	c = testContext()
 	r := relog("r", "item", "i1", 1).Payload.(Relog)
 	r.Source.SelectorID = nil
-	wantInvalid(t, c, "selector", op("r", RelogKind, r))
+	mustValidate(t, c, op("r", RelogKind, r))
 	c.Recent["r1"] = Source{Version: "v1", Item: c.Items["i1"]}
-	wantInvalid(t, c, "source", relog("r", "recent", "r1", 1))
+	mustValidate(t, c, relog("r", "recent", "r1", 1))
 }
 func TestPhotoDishGuards(t *testing.T) {
 	for _, tc := range []struct {
@@ -305,7 +305,7 @@ func TestDatesAndClarification(t *testing.T) {
 	}
 	c := testContext()
 	c.Dates[c.Today] = DateContext{}
-	wantInvalid(t, c, "preview", plan("p"))
+	mustValidate(t, c, plan("p"))
 	c = testContext()
 	p := ask("q", "clarify").Payload.(Ask)
 	p.Choices = []Choice{{SelectorID: "s1", ItemID: "i1", Label: "ignored label"}}
@@ -322,5 +322,125 @@ func TestDatesAndClarification(t *testing.T) {
 	a.ContextID = "other"
 	if n, errs := Validate(a, c); n != nil || len(errs) == 0 {
 		t.Fatal("context mismatch accepted")
+	}
+}
+
+func TestLiveRelogSources(t *testing.T) {
+	for _, kind := range []string{"item", "recent"} {
+		for _, tc := range []struct {
+			name  string
+			edit  func(*Context, *Relog)
+			valid bool
+		}{
+			{"no selection", func(c *Context, p *Relog) { c.Selectors = nil }, true},
+			{"stale", func(c *Context, p *Relog) { p.Source.Version = "stale" }, false},
+			{"missing", func(c *Context, p *Relog) { p.Source.Key = "missing" }, false},
+			{"hidden", func(c *Context, p *Relog) {
+				it := c.Items["i1"]
+				it.Hidden = true
+				c.Items["i1"] = it
+				s := c.Recent["r1"]
+				s.Item = it
+				c.Recent["r1"] = s
+			}, false},
+			{"yesterday", func(c *Context, p *Relog) { it := c.Items["i1"]; it.When.Date = "2026-11-24"; c.Items["i1"] = it }, true},
+			{"old item", func(c *Context, p *Relog) {
+				if p.Source.Kind == "item" {
+					it := c.Items["i1"]
+					it.When.Date = "2026-11-23"
+					c.Items["i1"] = it
+				}
+			}, kind == "recent"},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				c := testContext()
+				c.Recent["r1"] = Source{Version: "v1", Item: c.Items["i1"]}
+				key := "i1"
+				if kind == "recent" {
+					key = "r1"
+				}
+				p := relog("r", kind, key, 1).Payload.(Relog)
+				p.Source.SelectorID = nil
+				tc.edit(&c, &p)
+				if tc.valid {
+					mustSimulate(t, mustValidate(t, c, op("r", RelogKind, p)))
+				} else {
+					wantInvalid(t, c, "", op("r", RelogKind, p))
+				}
+			})
+		}
+	}
+}
+
+func TestLiveEmptyDuplicateNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		name, choice                  string
+		ids                           []string
+		span                          *string
+		incomplete, unresolved, valid bool
+	}{
+		{"no candidate", "no_candidate", []string{}, nil, false, false, true},
+		{"redundant span", "no_candidate", []string{}, sp("another beans"), false, false, true},
+		{"additional without candidate", "additional_serving", []string{}, sp("another beans"), false, false, true},
+		{"confirmed without candidate", "confirmed_second_serving", []string{}, sp("another beans"), false, false, true},
+		{"invented candidate", "additional_serving", []string{"invented"}, sp("another beans"), false, false, false},
+		{"incomplete", "additional_serving", []string{}, sp("another beans"), true, false, false},
+		{"pending", "additional_serving", []string{}, sp("another beans"), false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testContext()
+			c.Message = "another beans"
+			c.DuplicateSets = []DuplicateSet{{Name: "beans", Date: c.Today, Complete: !tc.incomplete, Unresolved: tc.unresolved}}
+			p := add("a", "beans").Payload.(Add)
+			p.Duplicate = DuplicateEvidence{Choice: tc.choice, CandidateIDs: tc.ids, UserSpan: tc.span}
+			if !tc.valid {
+				wantInvalid(t, c, "duplicate", op("a", AddKind, p))
+				return
+			}
+			r := mustSimulate(t, mustValidate(t, c, op("a", AddKind, p)))
+			writes := WriteIntents(r)
+			d := writes[0].NewItem.Duplicate
+			if d.Choice != "no_candidate" || d.UserSpan != nil || len(d.CandidateIDs) != 0 {
+				t.Fatalf("not normalized: %+v", d)
+			}
+		})
+	}
+}
+
+func TestLivePhotoEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, purpose, missing string
+		photo, selection, valid      bool
+	}{
+		{"photo item", "auto", "clarify", "item", true, false, false},
+		{"menu source", "question", "clarify", "source", true, false, false},
+		{"present photo", "auto", "clarify", "photo", true, false, false},
+		{"menu answer", "question", "answer", "", true, false, true},
+		{"no visible food", "auto", "no_food", "", true, false, true},
+		{"missing amount", "auto", "clarify", "amount", true, false, true},
+		{"ambiguous old item", "auto", "clarify", "item", true, true, true},
+		{"absent photo", "auto", "clarify", "photo", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testContext()
+			c.Mode = tc.mode
+			if !tc.selection {
+				c.Selectors = nil
+			}
+			if tc.photo {
+				c.PhotoIDs = []string{"current"}
+			}
+			p := ask("q", tc.purpose).Payload.(Ask)
+			if tc.missing != "" {
+				p.Missing = []string{tc.missing}
+			} else {
+				p.Missing = []string{}
+			}
+			if tc.valid {
+				mustValidate(t, c, op("q", AskKind, p))
+			} else {
+				wantInvalid(t, c, "photo", op("q", AskKind, p))
+			}
+		})
 	}
 }

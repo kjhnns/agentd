@@ -185,6 +185,13 @@ func validateSequence(n *Normalized) []Issue {
 		stage := 0
 		switch p := o.Payload.(type) {
 		case Ask:
+			if p.Purpose == "clarify" && len(c.PhotoIDs) > 0 && len(p.Choices) == 0 && len(c.Selectors) == 0 {
+				for _, missing := range p.Missing {
+					if missing == "photo" || missing == "source" || missing == "item" {
+						return fail(o.OpID, issue("missing", "photo", "current photos already supply the food or source"))
+					}
+				}
+			}
 			if p.Purpose == "answer" {
 				answeringAsks++
 				if c.Mode == "later" && answeringAsks > 1 {
@@ -278,8 +285,8 @@ func validateSequence(n *Normalized) []Issue {
 			}
 		case Plan:
 			d, ok := c.Dates[p.Date]
-			if !ok || !d.TargetsAvailable || (p.Date > c.Today && !d.Projected) {
-				return fail(o.OpID, issue("date", "preview", "preview needs supplied targets and explicit future projections"))
+			if !ok || (p.Date > c.Today && !d.Projected) {
+				return fail(o.OpID, issue("date", "preview", "preview needs a supplied date and explicit future projections"))
 			}
 		case ProposeGoals:
 			if p.BaseRevision != c.GoalsRevision {

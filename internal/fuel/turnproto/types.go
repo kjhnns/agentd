@@ -169,16 +169,37 @@ type Unit struct {
 	G      *float64 `json:"g"`
 	ML     *float64 `json:"ml"`
 }
+
+// DishNutrients holds template values. Item-only metrics stay on Food.
+type DishNutrients struct {
+	Kcal       float64  `json:"kcal"`
+	ProteinG   float64  `json:"protein_g"`
+	CarbsG     float64  `json:"carbs_g"`
+	FatG       float64  `json:"fat_g"`
+	SatFatG    float64  `json:"sat_fat_g"`
+	NetCarbsG  *float64 `json:"net_carbs_g"`
+	FiberG     *float64 `json:"fiber_g"`
+	CaffeineMG *float64 `json:"caffeine_mg"`
+	AlcoholG   *float64 `json:"alcohol_g"`
+}
+
+func (n Nutrients) DishValues() DishNutrients {
+	return DishNutrients{n.Kcal, n.ProteinG, n.CarbsG, n.FatG, n.SatFatG, n.NetCarbsG, n.FiberG, n.CaffeineMG, n.AlcoholG}
+}
+
+func (n DishNutrients) nutrients() Nutrients {
+	return Nutrients{Kcal: n.Kcal, ProteinG: n.ProteinG, CarbsG: n.CarbsG, FatG: n.FatG, SatFatG: n.SatFatG, NetCarbsG: n.NetCarbsG, FiberG: n.FiberG, CaffeineMG: n.CaffeineMG, AlcoholG: n.AlcoholG}
+}
+
 type Dish struct {
-	Name       string              `json:"name"`
-	Kind       string              `json:"kind"`
-	PhotoIndex int                 `json:"photo_index"`
-	X          *float64            `json:"x"`
-	Y          *float64            `json:"y"`
-	Unit       Unit                `json:"unit"`
-	PerUnit    Nutrients           `json:"per_unit"`
-	Levers     *LegacyLevers       `json:"levers"`
-	Custom     map[string]*float64 `json:"custom"`
+	Name       string        `json:"name"`
+	Kind       string        `json:"kind"`
+	PhotoIndex int           `json:"photo_index"`
+	X          *float64      `json:"x"`
+	Y          *float64      `json:"y"`
+	Unit       Unit          `json:"unit"`
+	PerUnit    DishNutrients `json:"per_unit"`
+	Levers     *LegacyLevers `json:"levers"`
 }
 
 type Reply struct {

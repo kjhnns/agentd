@@ -1,6 +1,7 @@
 package turnproto
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"testing"
@@ -106,7 +107,6 @@ func TestCustomPrecisionOperationPaths(t *testing.T) {
 			case "save":
 				c.PhotoIDs = []string{"photo"}
 				p := save("o").Payload.(SaveDishes)
-				p.Dishes[0].Custom = f.Custom
 				o = op("o", SaveDishesKind, p)
 			case "revised":
 				p := fix("o", "share", 1).Payload.(Fix)
@@ -128,7 +128,11 @@ func TestCustomPrecisionOperationPaths(t *testing.T) {
 			case "plan":
 				got = r.Plans["o"].Totals.Values["x_value"]
 			case "save":
-				got = val(r.Spreads["o"].Dishes[0].Custom["x_value"])
+				raw := mustJSON(t, r.Spreads["o"].Dishes[0])
+				if bytes.Contains(raw, []byte(`"custom"`)) || bytes.Contains(raw, []byte(`"sugar_g"`)) {
+					t.Fatal("template contains item metrics")
+				}
+				return
 			default:
 				got = r.Days[c.Today].After.Values["x_value"]
 			}

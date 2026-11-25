@@ -119,7 +119,7 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			defer legacy.svc.turnClose(turn)
 			var mi ModelItem
 			_ = protocolCopyJSON(f, &mi)
-			dish := turnproto.Dish{Name: f.Item, Kind: f.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: f.Nutrients, Custom: map[string]*float64{}}
+			dish := turnproto.Dish{Name: f.Item, Kind: f.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: f.Nutrients.DishValues()}
 			key := recentKey(f.Kind, f.Item, f.PortionG, f.VolumeML)
 			if kind == "relog" {
 				req.Context.SelectedRecentKeys = []string{key}
@@ -200,7 +200,7 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			}
 			replyEqual(t, "item cards", old.Items, out.Log.Items)
 			lead := out.Log.Blocks[0].Text
-			expected := map[string]string{"add": "Logged \"Rice\".", "fix": "Changed \"Rice\" to 50 g.", "remove": "Removed \"Rice\".", "move": "Moved \"Rice\" to 2026-09-30.", "relog": "Relogged \"Rice\".", "save_dishes": "Saved 1 dish for later.", "save_add": "Saved 1 dish for later. Logged \"Rice\"."}[kind]
+			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" to 50 g.", "remove": "Removed \"Rice\".", "move": "Moved \"Rice\" to 2026-09-30.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Saved 1 dish for later. Logged \"Rice\" (100 g, 100 kcal)."}[kind]
 			if lead != expected {
 				t.Fatalf("lead %q != %q", lead, expected)
 			}
@@ -243,7 +243,7 @@ func TestProtocolRenderPlanAndRouting(t *testing.T) {
 			r.Reply = replyRawParts(t, replyTextPart("note", "values"))
 			out := replyRender(t, r, replySnapshot(t, h, r))
 			text := strings.Join(textBlocks(out.Log.Blocks), " ")
-			want := map[string]string{"plan": "Nothing logged.", "mixed": "The planned items were not logged.", "answer": protocolNoAnswerText, "clarify": "What amount?", "scope": protocolScopeText, "identity": "This turn uses \"fake\" model \"test\".", "no_food": noFoodText, "clinical": chatClinicalNoLog, "clinical_food": "Logged \"Rice\"."}[tc]
+			want := map[string]string{"plan": "Nothing logged.", "mixed": "The planned items were not logged.", "answer": protocolNoAnswerText, "clarify": "What amount?", "scope": protocolScopeText, "identity": "This turn uses \"fake\" model \"test\".", "no_food": noFoodText, "clinical": chatClinicalNoLog, "clinical_food": "Logged \"Rice\" (100 g, 100 kcal)."}[tc]
 			if !strings.Contains(text, want) {
 				t.Fatalf("%q missing %q", text, want)
 			}
@@ -302,7 +302,7 @@ func TestProtocolRenderLanguageAndNumbers(t *testing.T) {
 			r.Changes = []ProtocolChange{{Kind: turnproto.AddKind, OpID: "add", ItemID: "rice", Date: r.Entry.Date, After: &f}}
 			r.Reply = json.RawMessage(`{"parts":[{"kind":"note","template":"values","text":"Logged 999999 kcal.","refs":[]}],"widgets":[]}`)
 			out := replyRender(t, r, s)
-			if out.Log.Blocks[0].Text != "Logged \"Rice\"." {
+			if out.Log.Blocks[0].Text != "Logged \"Rice\" (100 g, 100 kcal)." {
 				t.Fatal(out.Log.Blocks)
 			}
 			if len(out.Dropped) == 0 {
@@ -411,6 +411,32 @@ func TestProtocolRenderUnchangedAndUnknown(t *testing.T) {
 				added := w.Data.(map[string]any)["added"].(map[string]*float64)
 				if added["fiber_g"] != nil {
 					t.Fatal("unknown became zero")
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolConfirmationAmounts(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		grams, ml  *float64
+		amount     string
+	}{
+		{"food", "food", protocolFloat(100), nil, "100 g"},
+		{"drink", "drink", nil, protocolFloat(250), "250 ml"},
+		{"drink volume first", "drink", protocolFloat(100), protocolFloat(150), "150 ml"},
+		{"unknown", "supplement", nil, nil, "amount unspecified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := executorFood("Food")
+			f.Kind, f.PortionG, f.VolumeML = tc.kind, tc.grams, tc.ml
+			for _, kind := range []turnproto.Kind{turnproto.AddKind, turnproto.RelogKind} {
+				text := protocolConfirmation(ProtocolReceipt{Changes: []ProtocolChange{{Kind: kind, After: &f}}})
+				for _, want := range []string{`"Food"`, tc.amount, "100 kcal"} {
+					if !strings.Contains(text, want) {
+						t.Fatalf("missing %q: %s", want, text)
+					}
 				}
 			}
 		})

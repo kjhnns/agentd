@@ -172,7 +172,7 @@ func TestProtocolReplyMalformedParts(t *testing.T) {
 			f := executorFood("Rice")
 			r.Changes = []ProtocolChange{{Kind: turnproto.AddKind, Date: r.Entry.Date, After: &f}}
 			out := replyRender(t, r, s)
-			if out.Log.Blocks[0].Text != "Logged \"Rice\"." {
+			if out.Log.Blocks[0].Text != "Logged \"Rice\" (100 g, 100 kcal)." {
 				t.Fatal("optional fault lost confirmation")
 			}
 		})

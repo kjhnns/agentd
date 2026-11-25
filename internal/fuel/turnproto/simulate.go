@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 )
 
 type NewItem struct {
@@ -124,6 +125,12 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					return fail(o.OpID, err)
 				}
 				p.Item = f
+				if noDuplicateCandidates(f, p.When, c, written) {
+					if len(p.Duplicate.CandidateIDs) != 0 {
+						return fail(o.OpID, issue("duplicate", "duplicate", "claimed duplicate candidate does not exist"))
+					}
+					p.Duplicate = DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}
+				}
 				n.operations[oi].Payload = p
 			}
 			if why := hardPlausibility(f); why != "" {
@@ -169,8 +176,9 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 			}
 			for i, d := range p.Dishes {
 				portion, volume := d.Unit.G, d.Unit.ML
-				f := Food{Item: d.Name, Kind: d.Kind, PortionG: portion, VolumeML: volume, PortionBasis: "photo_estimate", FoodClass: "other", Nutrients: d.PerUnit, Custom: d.Custom, Levers: d.Levers, Assumption: "portion_estimate"}
+				f := Food{Item: d.Name, Kind: d.Kind, PortionG: portion, VolumeML: volume, PortionBasis: "photo_estimate", FoodClass: "other", Nutrients: d.PerUnit.nutrients(), Levers: d.Levers, Assumption: "portion_estimate"}
 				if normalize {
+					fillActive(&f, c)
 					nf, err := normalizedFood(f, c)
 					if err != nil {
 						return fail(o.OpID, err)
@@ -178,8 +186,7 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					f = nf
 					p.Dishes[i].Unit.G = f.PortionG
 					p.Dishes[i].Unit.ML = f.VolumeML
-					p.Dishes[i].PerUnit = f.Nutrients
-					p.Dishes[i].Custom = f.Custom
+					p.Dishes[i].PerUnit = f.Nutrients.DishValues()
 					p.Dishes[i].Levers = f.Levers
 				}
 				if val(f.PortionG)+val(f.VolumeML) <= 0 {
@@ -315,22 +322,23 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 			confirmed := false
 			switch p.Source.Kind {
 			case "item":
-				if p.Source.SelectorID == nil {
-					return fail(o.OpID, issue("source", "selector", "item relog requires a selector"))
+				it, ok := c.Items[p.Source.Key]
+				today, _ := time.Parse("2006-01-02", c.Today)
+				yesterday := today.AddDate(0, 0, -1).Format("2006-01-02")
+				if !ok || it.ID == "" || it.Hidden || it.Version != p.Source.Version || (it.When.Date != c.Today && it.When.Date != yesterday) {
+					return fail(o.OpID, issue("source", "source", "item source is missing, stale or outside today and yesterday"))
 				}
-				ref := ItemRef{p.Source.Key, p.Source.Version, *p.Source.SelectorID}
-				if _, err := selected(ref, c, false); err != nil {
-					return fail(o.OpID, err)
+				if contains(r.Removed, it.ID) {
+					return fail(o.OpID, issue("source", "removed", "item was already removed"))
 				}
-				it, err := get(ref)
-				if err != nil {
-					return fail(o.OpID, err)
+				if cur, ok := state[it.ID]; ok {
+					it = cur
 				}
 				items = append(items, it)
 			case "recent":
 				src, ok := c.Recent[p.Source.Key]
-				if !ok || !src.Selected || src.Version != p.Source.Version || p.Source.SelectorID != nil || src.Item.Hidden {
-					return fail(o.OpID, issue("source", "source", "recent source is not selected or its version changed"))
+				if !ok || src.Version != p.Source.Version || p.Source.SelectorID != nil || src.Item.Hidden {
+					return fail(o.OpID, issue("source", "source", "recent source is missing or its version changed"))
 				}
 				items = append(items, src.Item)
 			case "plan":
@@ -584,4 +592,22 @@ func checkDuplicates(items []Item, w When, e DuplicateEvidence, c Context, writt
 		}
 	}
 	return nil
+}
+
+// Empty complete sets make the model's choice and span redundant.
+func noDuplicateCandidates(f Food, w When, c Context, written map[string]string) bool {
+	name := NameKey(f.Item)
+	for _, set := range c.DuplicateSets {
+		if (set.Name == "" || NameKey(set.Name) == name) && (set.Date == "" || set.Date == w.Date) {
+			if !set.Complete || set.Unresolved || len(set.CandidateIDs) > 0 {
+				return false
+			}
+		}
+	}
+	for _, key := range written {
+		if key == name+"\x00"+w.Date {
+			return false
+		}
+	}
+	return true
 }

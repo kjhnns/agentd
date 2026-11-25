@@ -156,7 +156,7 @@ func TestMoveClockAndLargeDishCount(t *testing.T) {
 	c.PhotoIDs = []string{"photo"}
 	s := save("s").Payload.(SaveDishes)
 	s.Dishes[0].Unit.G = ptr(.1)
-	s.Dishes[0].PerUnit = Nutrients{}
+	s.Dishes[0].PerUnit = DishNutrients{}
 	a := add("a", "beans").Payload.(Add)
 	a.Item.Nutrients = Nutrients{}
 	a.Item.PortionG = ptr(1000)
