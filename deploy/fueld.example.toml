@@ -12,6 +12,17 @@ body_var       = "Body composition"
 model_provider = "openai"
 model          = "gpt-5.1"
 model_key      = "env:OPENAI_API_KEY"          # pass openai/api-key (also used for Whisper)
+# model_base_url = ""                          # empty uses OpenAI; https or http on loopback only
+# model_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+# Base URLs cannot contain credentials, a query or a fragment.
+# HTTP accepts localhost or a literal loopback IP, without DNS lookup.
+# Codex uses a ChatGPT login instead of model_key (consumer contract C5).
+# model_provider = "codex"
+# codex_bin = "codex"                          # default executable, resolved through PATH
+# codex_home = "/absolute/path/to/codex-home"  # required for codex; contains the ChatGPT login
+# Codex uses model, model_effort and the optional model_chat/model_chat_effort.
+# Empty effort uses the CLI default. model_timeout limits each process group.
+# model_key is optional for codex but remains necessary for Whisper audio.
 # model_effort = ""                            # optional reasoning_effort
 # model_chat  = ""                            # optional: a second model for non-log turns (correct, undo, move, question)
 # model_chat_effort = ""

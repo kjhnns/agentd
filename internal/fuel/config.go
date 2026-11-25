@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,6 +32,9 @@ type DaemonConfig struct {
 	Model         string
 	ModelKey      string // literal or "env:VAR"
 	ModelEffort   string
+	ModelBaseURL  string
+	CodexBin      string
+	CodexHome     string
 	// ModelChat / ModelChatEffort: the model for non-log intents (spec 17
 	// G). Both empty = the fast model answers everything.
 	ModelChat       string
@@ -98,6 +102,7 @@ func DefaultDaemonConfig() DaemonConfig {
 		BodyVar:         "Body composition",
 		ModelProvider:   "openai",
 		Model:           "gpt-5.1",
+		CodexBin:        "codex",
 		WhisperModel:    "whisper-1",
 		TargetsFile:     "~/.agentd/fuel-targets.json",
 		StaplesFile:     "~/.agentd/fuel-staples.json",
@@ -193,6 +198,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			"bp_var": &c.BPVar, "symptom_var": &c.SymptomVar,
 			"model_provider": &c.ModelProvider, "model": &c.Model, "model_key": &c.ModelKey,
 			"model_effort": &c.ModelEffort, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
+			"model_base_url": &c.ModelBaseURL, "codex_bin": &c.CodexBin, "codex_home": &c.CodexHome,
 			"log_budget": &c.LogBudget, "model_timeout": &c.ModelTimeout,
 			"whisper_model": &c.WhisperModel,
 			"targets_file":  &c.TargetsFile, "staples_file": &c.StaplesFile,
@@ -297,8 +303,27 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 	if err := (WebOptions{Enabled: c.WebEnabled, PublicOrigin: c.PublicOrigin, InsecureTestCookie: c.WebInsecureTestCookie}).validate(c.TestMode); err != nil {
 		return c, errors.New(strings.TrimPrefix(err.Error(), "fuel: "))
 	}
-	if c.ModelProvider != "openai" {
-		return c, fmt.Errorf("model_provider %q is not supported (openai)", c.ModelProvider)
+	if c.ModelBaseURL != "" {
+		u, err := url.Parse(c.ModelBaseURL)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return c, errors.New("model_base_url must be an https base URL or http on loopback, without credentials, query or fragment")
+		}
+		host := strings.ToLower(u.Hostname())
+		loopback := strings.TrimSuffix(host, ".") == "localhost" || net.ParseIP(host).IsLoopback()
+		if u.Scheme != "https" && (u.Scheme != "http" || !loopback) {
+			return c, errors.New("model_base_url must use https or http on loopback")
+		}
+	}
+	if c.ModelProvider != "openai" && c.ModelProvider != "codex" {
+		return c, fmt.Errorf("model_provider %q is not supported (openai, codex)", c.ModelProvider)
+	}
+	if c.ModelProvider == "codex" {
+		if !filepath.IsAbs(c.CodexHome) {
+			return c, errors.New("codex provider needs an absolute codex_home")
+		}
+		if c.CodexBin == "" {
+			return c, errors.New("codex provider needs codex_bin")
+		}
 	}
 	return c, nil
 }
