@@ -141,7 +141,7 @@ func (s *Service) gate(next http.Handler) http.Handler {
 					return
 				}
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(&accountResponse{ResponseWriter: w, ctx: r.Context()}, r)
 			return
 		}
 		if r.URL.Path == "/fuel/admin/store-status" {
@@ -188,6 +188,10 @@ func (s *Service) gate(next http.Handler) http.Handler {
 			writeErr(w, errf(http.StatusBadRequest, "bad_input", false, "X-Fuel-Turn is for the agent token only"))
 			return
 		}
+		if r.URL.Path == "/fuel/account" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		s.mu.Lock()
 		ready := s.ready
 		s.mu.Unlock()
@@ -209,6 +213,11 @@ func (s *Service) gate(next http.Handler) http.Handler {
 // token gate, and the API bearer is neither required nor accepted.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.o.AccountID == "" {
+		mux.HandleFunc("GET /fuel/account", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, map[string]string{"account_id": s.legacyAccountID})
+		})
+	}
 	mux.HandleFunc("POST /fuel/spreads", s.turnBound(s.handleSpreadCreate))
 	mux.HandleFunc("GET /fuel/spreads", s.handleSpreads)
 	mux.HandleFunc("GET /fuel/spread/{id}", s.handleSpread)
@@ -719,6 +728,13 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		foodText = strings.TrimSpace(*transcript)
 		if in.Text != "" {
 			foodText += "\n" + in.Text
+		}
+	}
+
+	if s.o.AdmitLog != nil {
+		if err := s.o.AdmitLog(ctx, len(imgs) != 0); err != nil {
+			accountError(w, err)
+			return
 		}
 	}
 

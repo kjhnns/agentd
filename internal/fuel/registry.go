@@ -39,6 +39,7 @@ type Registry struct {
 	idle    time.Duration
 	slots   chan struct{}
 	factory ServiceFactory
+	state   func(context.Context, string) (accounts.LifecycleState, error)
 	closed  bool
 	stop    chan struct{}
 	done    chan struct{}
@@ -113,7 +114,17 @@ func (r *Registry) Acquire(ctx context.Context, id string) (AccountService, func
 		e := &registryEntry{busy: true, used: time.Now()}
 		r.entries[id] = e
 		r.mu.Unlock()
-		svc, err := r.factory(ctx, id, dir, r.slots)
+		var svc AccountService
+		if r.state != nil {
+			var state accounts.LifecycleState
+			state, err = r.state(ctx, id)
+			if err == nil && (state.Status != accounts.StatusActive || state.CleanupPending) {
+				err = accounts.ErrUnauthorized
+			}
+		}
+		if err == nil {
+			svc, err = r.factory(ctx, id, dir, r.slots)
+		}
 		r.mu.Lock()
 		if err != nil {
 			delete(r.entries, id)

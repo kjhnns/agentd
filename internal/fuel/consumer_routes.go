@@ -11,13 +11,18 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 )
 
 // consumerWrite is the shared boundary for consumer commits.
 func (s *Service) consumerWrite(ctx context.Context, fn func() error) error {
-	return fn()
+	err := s.commitStore(ctx, func(context.Context) error { return fn() })
+	if errors.Is(err, accounts.ErrUnauthorized) {
+		return errf(401, "unauthorized", false, "missing or wrong token")
+	}
+	return err
 }
 
 type consumerIssues []goals.Issue
@@ -74,27 +79,26 @@ func (s *Service) consumerRoute(handler consumerHandler) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), s.o.Budget)
 		defer cancel()
 		r = r.WithContext(ctx)
-		// Share the lock across repeated Handler calls on the same Service.
-		lock, _ := s.itemLocks.LoadOrStore("consumer:routes", &sync.Mutex{})
-		mu := lock.(*sync.Mutex)
-		mu.Lock()
-		defer mu.Unlock()
 		var result any
 		run := func() error {
+			lock, _ := s.itemLocks.LoadOrStore("consumer:routes", &sync.Mutex{})
+			mu := lock.(*sync.Mutex)
+			mu.Lock()
+			defer mu.Unlock()
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// The Service's existing handle does not enable consumer accessors.
-			db, err := sqlstore.Open(s.o.StorePath, sqlstore.WithConsumerSchema())
-			if err != nil {
-				return err
+			if s.local == nil {
+				return errf(503, "busy", true, "consumer store unavailable")
 			}
-			defer db.Close()
-			result, err = handler(r, db, raw)
+			result, err = handler(r, s.local.db, raw)
 			return err
 		}
-		// Opening a handle can migrate, so reads also cross the write boundary.
-		err = s.consumerWrite(ctx, run)
+		if writing {
+			err = s.consumerWrite(ctx, run)
+		} else {
+			err = run()
+		}
 		if err != nil {
 			consumerError(w, err)
 			return

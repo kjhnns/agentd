@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel"
+	"github.com/kjhnns/agentd/internal/fuel/accounts"
 	"github.com/kjhnns/agentd/internal/media"
 )
 
@@ -45,6 +46,11 @@ func main() {
 		}
 		return
 	}
+	stateOwner, err := acquireDaemonState(cfg)
+	if err != nil {
+		log.Fatalf("fueld: state owner: %v", err)
+	}
+	defer stateOwner.Close()
 	if cfg.AccountsEnabled {
 		if err := runAccountDaemon(cfg); err != nil {
 			log.Fatalf("fueld: %v", err)
@@ -227,12 +233,22 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 		}
 		chat = &fuel.OpenAI{Key: modelKey, BaseURL: cfg.ModelBaseURL, Model: cm, Effort: cfg.ModelChatEffort, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}}
 		if cfg.ModelProvider == "codex" {
-			chat = &fuel.Codex{Bin: cfg.CodexBin, Home: cfg.CodexHome, Model: cm, Effort: cfg.ModelChatEffort}
+			chatConfig := cfg
+			chatConfig.Model, chatConfig.ModelEffort = cm, cfg.ModelChatEffort
+			var err error
+			chat, err = fuel.NewCodex(context.Background(), chatConfig)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	var model fuel.Model = &fuel.OpenAI{Key: modelKey, BaseURL: cfg.ModelBaseURL, Model: cfg.Model, Effort: cfg.ModelEffort, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}}
 	if cfg.ModelProvider == "codex" {
-		model = &fuel.Codex{Bin: cfg.CodexBin, Home: cfg.CodexHome, Model: cfg.Model, Effort: cfg.ModelEffort}
+		var err error
+		model, err = fuel.NewCodex(context.Background(), cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var asr media.Transcriber
 	if key := cfg.ResolvedWhisperKey(); key != "" {
@@ -300,4 +316,24 @@ func writeError(w http.ResponseWriter, code int, c, msg string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": c, "message": msg, "retryable": code >= 500}})
+}
+
+func acquireDaemonState(cfg fuel.DaemonConfig) (*accounts.Owner, error) {
+	stateDir := cfg.StateDir
+	if strings.HasPrefix(stateDir, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		stateDir = filepath.Join(home, stateDir[2:])
+	}
+	owner, err := accounts.AcquireOwner(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fuel.EnsureAccountID(stateDir); err != nil {
+		owner.Close()
+		return nil, err
+	}
+	return owner, nil
 }

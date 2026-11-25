@@ -79,7 +79,11 @@ func localValue(op Op, food string) sqlstore.LocalValue {
 	return sqlstore.LocalValue{ID: op.ID, Variable: food, Date: op.Date, At: op.CreatedAt, OpID: op.WireID(), Own: true, Food: true, Raw: string(b)}
 }
 func (s *Service) initLocal() error {
-	db, err := sqlstore.Open(s.o.StorePath)
+	var options []sqlstore.OpenOption
+	if s.o.Consumer {
+		options = append(options, sqlstore.WithConsumerSchema())
+	}
+	db, err := sqlstore.Open(s.o.StorePath, options...)
 	if err != nil {
 		return err
 	}
@@ -244,7 +248,9 @@ func (s *Service) initLocal() error {
 		}
 		// The journal projection also inserts a spread in this transaction;
 		// the turn reference and template cannot become durable separately.
-		return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "journal", Data: b}}, values, l.export)
+		return s.commitStore(ctx, func(ctx context.Context) error {
+			return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "journal", Data: b}}, values, l.export)
+		})
 	}
 	s.journal.publishLocal = func(r journalRec) {
 		if len(r.Ops) == 0 || s.cache == nil {
@@ -256,10 +262,14 @@ func (s *Service) initLocal() error {
 		}
 	}
 	s.idem.local = func(b []byte) error {
-		return db.CommitLocal(context.Background(), []sqlstore.LocalEvent{{Stream: "idem", Data: b}}, nil, false)
+		return s.commitStore(context.Background(), func(ctx context.Context) error {
+			return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "idem", Data: b}}, nil, false)
+		})
 	}
 	s.feed.local = func(b []byte) error {
-		return db.CommitLocal(context.Background(), []sqlstore.LocalEvent{{Stream: "feed", Data: b}}, nil, false)
+		return s.commitStore(context.Background(), func(ctx context.Context) error {
+			return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "feed", Data: b}}, nil, false)
+		})
 	}
 	s.records.local = func(op *recOp) error {
 		v := s.localRecordValue(*op)
@@ -274,7 +284,9 @@ func (s *Service) initLocal() error {
 		if err != nil {
 			return err
 		}
-		return db.CommitLocal(context.Background(), []sqlstore.LocalEvent{{Stream: "records", Data: b}}, []sqlstore.LocalValue{v}, l.export)
+		return s.commitStore(context.Background(), func(ctx context.Context) error {
+			return db.CommitLocal(ctx, []sqlstore.LocalEvent{{Stream: "records", Data: b}}, []sqlstore.LocalValue{v}, l.export)
+		})
 	}
 	return nil
 }

@@ -6,10 +6,13 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -182,8 +185,12 @@ func TestC6AccountDaemonWiring(t *testing.T) {
 	defer func() { http.DefaultTransport = original }()
 	h, store, err := buildAccounts(cfg)
 	if err != nil {
-		t.Fatal(err)
+		if !strings.Contains(err.Error(), "writers still lack request leases") {
+			t.Fatal(err)
+		}
+		return
 	}
+	t.Error("daemon admitted unfenced legacy writers")
 	defer store.Close()
 	defer h.Close()
 	for _, tc := range []struct {
@@ -251,11 +258,20 @@ func TestC6AdminUsageAcrossStatuses(t *testing.T) {
 			if err := store.AddUsage(context.Background(), account.ID, "2026-11-25", true); err != nil {
 				t.Fatal(err)
 			}
+			owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer owner.Close()
+			lifecycle, err := accounts.NewLifecycle(context.Background(), store, owner, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
 			switch status {
 			case "disabled":
-				err = store.Disable(context.Background(), account.ID)
+				err = lifecycle.Disable(context.Background(), account.ID)
 			case "deleted":
-				err = store.Delete(context.Background(), account.ID)
+				_, err = lifecycle.Delete(context.Background(), account.ID)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -271,6 +287,329 @@ func TestC6AdminUsageAcrossStatuses(t *testing.T) {
 				if err := runAdmin(context.Background(), cfg, []string{"usage", account.ID, day}, &out); err == nil {
 					t.Fatal("invalid day accepted")
 				}
+			}
+		})
+	}
+}
+
+func TestC6AdminOnlineCoordinator(t *testing.T) {
+	cfg := adminConfig(t)
+	ctx := context.Background()
+	store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	lifecycle, err := accounts.NewLifecycle(ctx, store, owner, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.CreateAccount(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"disable", account.ID}, {"enable", account.ID}, {"bind-apple", account.ID, "verified-sub"}} {
+		t.Run(args[0], func(t *testing.T) {
+			result := make(chan error, 1)
+			go func() { var out bytes.Buffer; result <- runAdmin(ctx, cfg, args, &out) }()
+			deadline := time.After(2 * time.Second)
+			for {
+				if err := lifecycle.RunPending(ctx); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case err := <-result:
+					if err != nil {
+						t.Fatal(err)
+					}
+					return
+				case <-deadline:
+					t.Fatal("admin request not completed")
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+	}
+	for _, args := range [][]string{{"create-account"}, {"invite", "create", "1"}} {
+		if err := runAdmin(ctx, cfg, args, &bytes.Buffer{}); err == nil {
+			t.Fatal("non-owner provisioned credentials")
+		}
+	}
+	if _, err := accounts.AcquireOwner(cfg.AccountsRoot); !errors.Is(err, accounts.ErrOwnerHeld) {
+		t.Fatalf("second owner: %v", err)
+	}
+}
+
+func TestC6AdminInviteCreate(t *testing.T) {
+	for _, tc := range []struct {
+		n    string
+		want int
+	}{{"2", 2}, {"0", 0}, {"-1", 0}, {"bad", 0}} {
+		t.Run(tc.n, func(t *testing.T) {
+			cfg := adminConfig(t)
+			var out bytes.Buffer
+			err := runAdmin(context.Background(), cfg, []string{"invite", "create", tc.n}, &out)
+			if tc.want == 0 {
+				if err == nil {
+					t.Fatal("invalid invite count accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var codes []string
+			if err := json.Unmarshal(out.Bytes(), &codes); err != nil || len(codes) != tc.want {
+				t.Fatal("invite response", err)
+			}
+			store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			for i, code := range codes {
+				if len(code) != 12 {
+					t.Fatal("code length")
+				}
+				if _, err := store.SignInAppleWithInvite(context.Background(), fmt.Sprint(i), "", code); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestC6ImportLockAndDryRun(t *testing.T) {
+	for _, locked := range []bool{false, true} {
+		for _, dry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("locked=%v/dry=%v", locked, dry), func(t *testing.T) {
+				cfg := adminConfig(t)
+				source := t.TempDir()
+				if err := os.WriteFile(filepath.Join(source, "journal.jsonl"), []byte("legacy-data"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				id, err := fuel.EnsureAccountID(source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if locked {
+					owner, err := accounts.AcquireOwner(source)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer owner.Close()
+				}
+				before, err := os.ReadDir(source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := []string{"create-account", "--import-state", source}
+				if dry {
+					args = append(args, "--dry-run")
+				}
+				var out bytes.Buffer
+				err = runAdmin(context.Background(), cfg, args, &out)
+				if locked {
+					if !errors.Is(err, accounts.ErrOwnerHeld) {
+						t.Fatalf("lock bypass: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dry {
+					after, err := os.ReadDir(source)
+					if err != nil || len(after) != len(before) {
+						t.Fatal("dry run changed source", err)
+					}
+					root, err := os.ReadDir(cfg.AccountsRoot)
+					if err != nil || len(root) != 0 {
+						t.Fatal("dry run changed account root", err)
+					}
+					if !strings.Contains(out.String(), "11 bytes") {
+						t.Fatal("missing sizes", out.String())
+					}
+					return
+				}
+				var result struct {
+					ID string `json:"account_id"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.ID != id {
+					t.Fatal("legacy id lost", err)
+				}
+				out.Reset()
+				if err := runAdmin(context.Background(), cfg, args, &out); err != nil {
+					t.Fatal("cannot resume moved source", err)
+				}
+			})
+		}
+	}
+}
+
+func TestC6ImportCrashBoundaries(t *testing.T) {
+	for _, step := range []string{"record", "account", "move", "token"} {
+		t.Run(step, func(t *testing.T) {
+			cfg := adminConfig(t)
+			source := t.TempDir()
+			id, err := fuel.EnsureAccountID(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "private"), []byte("health"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dir, _ := accounts.AccountDir(cfg.AccountsRoot, id)
+			sum := sha256.Sum256([]byte(source))
+			recordPath := filepath.Join(cfg.AccountsRoot, fmt.Sprintf("import-%x.json", sum[:16]))
+			raw, _ := json.Marshal(importRecord{source, id})
+			if err := os.WriteFile(recordPath, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			args := []string{"create-account", "--import-state", source}
+			if step == "account" {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := runAdmin(context.Background(), cfg, args, &out); err == nil {
+					t.Fatal("expected destination conflict")
+				}
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "move" {
+				store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.Close()
+				db, err := sql.Open("sqlite", filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if _, err := db.Exec(`CREATE TRIGGER stop_import_token BEFORE INSERT ON tokens BEGIN SELECT RAISE(FAIL,'crash before token'); END`); err != nil {
+					t.Fatal(err)
+				}
+				if err := runAdmin(context.Background(), cfg, args, &out); err == nil {
+					t.Fatal("expected token failure")
+				}
+				if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("move did not precede token", err)
+				}
+				if _, err := db.Exec("DROP TRIGGER stop_import_token"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step == "token" {
+				if err := runAdmin(context.Background(), cfg, args, &out); err != nil {
+					t.Fatal(err)
+				}
+				out.Reset()
+			}
+			if err := runAdmin(context.Background(), cfg, args, &out); err != nil {
+				t.Fatal(err)
+			}
+			var result struct {
+				ID    string `json:"account_id"`
+				Token string `json:"token"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.ID != id {
+				t.Fatal("resume changed identity", err, out.String())
+			}
+			raw, err = os.ReadFile(filepath.Join(dir, "private"))
+			if err != nil || string(raw) != "health" {
+				t.Fatal("lost data", err)
+			}
+			store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			list, err := store.ListAccounts(context.Background())
+			if err != nil || len(list) != 1 {
+				t.Fatal("duplicate import accounts", err)
+			}
+			if _, _, _, err := store.Resolve(context.Background(), result.Token); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestC6DaemonStateOwnership(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			cfg := adminConfig(t)
+			cfg.AccountsEnabled = enabled
+			cfg.StateDir = t.TempDir()
+			owner, err := acquireDaemonState(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer owner.Close()
+			id, err := os.ReadFile(filepath.Join(cfg.StateDir, "account-id"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if second, err := acquireDaemonState(cfg); !errors.Is(err, accounts.ErrOwnerHeld) {
+				if second != nil {
+					second.Close()
+				}
+				t.Fatal("second daemon acquired state", err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := acquireDaemonState(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Close()
+			after, err := os.ReadFile(filepath.Join(cfg.StateDir, "account-id"))
+			if err != nil || !bytes.Equal(id, after) {
+				t.Fatal("restart changed identity", err)
+			}
+		})
+	}
+}
+
+func TestC6AccountStartupOwnerGate(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprint(held), func(t *testing.T) {
+			cfg := adminConfig(t)
+			if held {
+				owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer owner.Close()
+			}
+			h, store, err := buildAccounts(cfg)
+			if err == nil {
+				h.Close()
+				store.Close()
+				t.Fatal("unsafe account daemon started")
+			}
+			if held && !errors.Is(err, accounts.ErrOwnerHeld) {
+				t.Fatal("did not enforce root ownership", err)
+			}
+			if !held {
+				if !strings.Contains(err.Error(), "writers still lack request leases") {
+					t.Fatal(err)
+				}
+				owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+				if err != nil {
+					t.Fatal("failed startup leaked owner lock", err)
+				}
+				owner.Close()
 			}
 		})
 	}

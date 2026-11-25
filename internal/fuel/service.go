@@ -28,6 +28,10 @@ type Options struct {
 	// Consumer turns on the consumer routes (contract C7: goals, buttons,
 	// workouts, weights). Off by default. It needs the consumer schema.
 	Consumer bool
+	// Commit wraps each local store commit when configured.
+	Commit func(context.Context, func(context.Context) error) error
+	// AdmitLog charges a new validated log after replay detection.
+	AdmitLog func(context.Context, bool) error
 	// DisableRemote uses local storage without remote imports or exports.
 	DisableRemote bool
 	// AccountID requires the authenticated principal to name this account.
@@ -82,6 +86,8 @@ type Options struct {
 
 // Service is the fast path. Construct with New, then Start, then Handler.
 type Service struct {
+	legacyAccountID string
+
 	o       Options
 	shadow  *shadowStore
 	local   *localStore
@@ -262,6 +268,13 @@ func New(o Options) (*Service, error) {
 		return nil, err
 	}
 	var err error
+	var legacyID string
+	if o.AccountID == "" {
+		legacyID, err = EnsureAccountID(o.StateDir)
+		if err != nil {
+			return nil, err
+		}
+	}
 	j := newJournalState()
 	if o.StoreMode != "local" {
 		j, err = OpenJournal(filepath.Join(o.StateDir, "journal.jsonl"))
@@ -288,7 +301,7 @@ func New(o Options) (*Service, error) {
 		return nil, fmt.Errorf("fuel: photos: %w", err)
 	}
 	s := &Service{
-		o: o, journal: j, idem: idem, feed: feed, photos: ph,
+		legacyAccountID: legacyID, o: o, journal: j, idem: idem, feed: feed, photos: ph,
 		strava:  newStravaIndex(o.StravaDir),
 		inflReq: map[string]*inflightReq{},
 		slots:   make(chan struct{}, 2),
@@ -1912,3 +1925,15 @@ func sortedKeys(m map[string]bool) []string {
 }
 
 var _ = json.Marshal
+
+func (s *Service) commitStore(ctx context.Context, fn func(context.Context) error) error {
+	if s.o.Commit != nil {
+		return s.o.Commit(ctx, fn)
+	}
+	return fn(ctx)
+}
+
+// ValidateAccountWriters prevents serving accounts with unfenced legacy writers.
+func ValidateAccountWriters() error {
+	return errors.New("account mode unavailable: photo, calibration, steps, coach, feed, idempotency and background writers still lack request leases")
+}

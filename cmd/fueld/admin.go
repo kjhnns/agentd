@@ -2,18 +2,21 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -53,17 +56,89 @@ func runAdmin(ctx context.Context, cfg fuel.DaemonConfig, args []string, out io.
 	if len(args) == 0 {
 		return errors.New("admin command required")
 	}
+	if args[0] == "create-account" {
+		flags := flag.NewFlagSet("create-account", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		source := flags.String("import-state", "", "move a stopped legacy state directory")
+		dry := flags.Bool("dry-run", false, "print planned moves without changing files")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 {
+			return errors.New("unexpected create-account arguments")
+		}
+		if *dry {
+			return importDryRun(cfg, *source, out)
+		}
+		if *source != "" {
+			return importAccount(ctx, cfg, *source, out)
+		}
+	}
 	store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	var owner *accounts.Owner
+	var lifecycle *accounts.Lifecycle
+	if args[0] != "list" && args[0] != "usage" {
+		owner, err = accounts.AcquireOwner(cfg.AccountsRoot)
+		if err == nil {
+			defer owner.Close()
+			lifecycle, err = accounts.NewLifecycle(ctx, store, owner, 5*time.Second)
+		}
+		if err != nil && !errors.Is(err, accounts.ErrOwnerHeld) {
+			return err
+		}
+		if owner == nil && args[0] != "disable" && args[0] != "enable" && args[0] != "bind-apple" {
+			return errors.New("command requires offline account owner")
+		}
+	}
+	transition := func(kind, id, argument string) error {
+		if owner == nil {
+			request, err := store.Submit(ctx, kind, id, argument)
+			if err != nil {
+				return err
+			}
+			result, err := store.Wait(ctx, request, 5*time.Second)
+			if err != nil {
+				return err
+			}
+			if result.Error != "" {
+				return errors.New(result.Error)
+			}
+			return nil
+		}
+		switch kind {
+		case accounts.AdminDisable:
+			return lifecycle.Disable(ctx, id)
+		case accounts.AdminEnable:
+			return lifecycle.Enable(ctx, id)
+		case accounts.AdminBindApple:
+			return lifecycle.BindAppleSub(ctx, id, argument)
+		}
+		return accounts.ErrInvalid
+	}
 	emit := func(value any) error { return json.NewEncoder(out).Encode(value) }
 	switch args[0] {
+	case "invite":
+		if len(args) != 3 || args[1] != "create" {
+			return errors.New("invite create needs N")
+		}
+		count, err := strconv.Atoi(args[2])
+		if err != nil {
+			return accounts.ErrInvalid
+		}
+		codes, err := store.CreateInvites(ctx, count)
+		if err != nil {
+			return err
+		}
+		return emit(codes)
 	case "create-account":
 		flags := flag.NewFlagSet("create-account", flag.ContinueOnError)
 		flags.SetOutput(io.Discard)
 		source := flags.String("import-state", "", "move a stopped legacy state directory")
+		flags.Bool("dry-run", false, "print planned moves")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -103,7 +178,7 @@ func runAdmin(ctx context.Context, cfg fuel.DaemonConfig, args []string, out io.
 			}
 		}
 		if err != nil {
-			_ = store.Disable(ctx, account.ID)
+			_ = lifecycle.Disable(ctx, account.ID)
 			return fmt.Errorf("account %s disabled after import failure: %w", account.ID, err)
 		}
 		_, token, err := store.CreateToken(ctx, account.ID, "admin bootstrap", accounts.KindApp, accounts.ScopeFull)
@@ -115,7 +190,7 @@ func runAdmin(ctx context.Context, cfg fuel.DaemonConfig, args []string, out io.
 		if len(args) != 3 {
 			return errors.New("bind-apple needs ACCOUNT SUB")
 		}
-		return store.BindAppleSub(ctx, args[1], args[2])
+		return transition(accounts.AdminBindApple, args[1], args[2])
 	case "list":
 		if len(args) != 1 {
 			return errors.New("list takes no arguments")
@@ -130,9 +205,9 @@ func runAdmin(ctx context.Context, cfg fuel.DaemonConfig, args []string, out io.
 			return errors.New("status command needs ACCOUNT")
 		}
 		if args[0] == "disable" {
-			return store.Disable(ctx, args[1])
+			return transition(accounts.AdminDisable, args[1], "")
 		}
-		return store.Enable(ctx, args[1])
+		return transition(accounts.AdminEnable, args[1], "")
 	case "usage":
 		if len(args) > 3 {
 			return errors.New("usage accepts [ACCOUNT [YYYY-MM-DD]]")
@@ -202,12 +277,35 @@ func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store
 	if cfg.ModelProvider != "codex" && fuel.ResolveSecret(cfg.ModelKey) == "" {
 		return nil, nil, errors.New("model_key resolves to empty")
 	}
+	owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	owned := true
+	defer func() {
+		if owned {
+			_ = owner.Close()
+		}
+	}()
 	store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
 	if err != nil {
 		return nil, nil, err
 	}
+	lifecycle, err := accounts.NewLifecycle(context.Background(), store, owner, 5*time.Second)
+	if err != nil {
+		store.Close()
+		return nil, nil, err
+	}
+	var handler *fuel.AccountHandler
 	idle, _ := time.ParseDuration(cfg.ServiceIdle)
 	registry, err := fuel.NewRegistry(cfg.AccountsRoot, cfg.ServicesMaxOpen, idle, cfg.ModelSlots, func(ctx context.Context, id, dir string, slots chan struct{}) (fuel.AccountService, error) {
+		state, err := lifecycle.State(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if state.Status != accounts.StatusActive || state.CleanupPending {
+			return nil, accounts.ErrUnauthorized
+		}
 		local := cfg
 		local.StateDir, local.StorePath, local.StoreMode = dir, filepath.Join(dir, "fuel.sqlite"), "local"
 		local.TargetsFile, local.StaplesFile = filepath.Join(dir, "targets.json"), filepath.Join(dir, "staples.json")
@@ -215,7 +313,14 @@ func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store
 		local.WebEnabled, local.TelegramEnabled, local.RecalibrateEnabled = false, false, false
 		local.WebInsecureTestCookie = false
 		local.QuestionBackend, local.ChatBackend, local.AgentOpToken = "model", "estimator", ""
-		svc, err := build(local, func(o *fuel.Options) { o.DisableRemote = true; o.AccountID = id; o.ModelSlots = slots })
+		svc, err := build(local, func(o *fuel.Options) {
+			o.DisableRemote = true
+			o.AccountID = id
+			o.ModelSlots = slots
+			o.Consumer = true
+			o.Commit = fuel.AccountCommit
+			o.AdmitLog = handler.AdmitTurn
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -233,9 +338,15 @@ func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store
 	}
 	keys := accounts.NewHTTPKeySource(nil)
 	apple := &accounts.AppleClient{TeamID: cfg.AppleTeamID, KeyID: cfg.AppleKeyID, ClientID: cfg.AppleAudience, PrivateKey: key, Keys: keys}
-	handler, err := fuel.NewAccountHandler(cfg, store, registry, keys, apple)
+	handler, err = fuel.NewAccountHandler(cfg, store, registry, keys, apple, owner)
 	if err != nil {
 		registry.Close()
+		store.Close()
+		return nil, nil, err
+	}
+	owned = false
+	if err := fuel.ValidateAccountWriters(); err != nil {
+		handler.Close()
 		store.Close()
 		return nil, nil, err
 	}
@@ -269,4 +380,259 @@ func runAccountDaemon(cfg fuel.DaemonConfig) error {
 		return err
 	}
 	return nil
+}
+
+// importRecord is durable before an account or its directory changes.
+type importRecord struct {
+	Source    string `json:"source"`
+	AccountID string `json:"account_id"`
+}
+
+func importSource(cfg fuel.DaemonConfig, source string) (string, error) {
+	source, err := filepath.Abs(source)
+	if err != nil {
+		return "", err
+	}
+	root := filepath.Clean(cfg.AccountsRoot)
+	for _, pair := range [][2]string{{source, root}, {root, source}} {
+		rel, err := filepath.Rel(pair[0], pair[1])
+		if err != nil || rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
+			return "", errors.New("import-state must be outside accounts_root")
+		}
+	}
+	return source, nil
+}
+
+func importDryRun(cfg fuel.DaemonConfig, source string, out io.Writer) error {
+	if source == "" {
+		_, err := fmt.Fprintln(out, "would create an empty account")
+		return err
+	}
+	source, err := importSource(cfg, source)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("import-state must be a directory")
+	}
+	// Open the existing inode without creating anything during a dry run.
+	lock, err := os.OpenFile(filepath.Join(source, "owner.lock"), os.O_RDWR, 0)
+	if err == nil {
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			return accounts.ErrOwnerHeld
+		}
+		defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("import-state refuses symlinks")
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s -> accounts/<account-id>/%s (%d bytes)\n", path, rel, info.Size())
+		return err
+	})
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, out io.Writer) error {
+	source, err := importSource(cfg, source)
+	if err != nil {
+		return err
+	}
+	owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+	if err != nil {
+		return err
+	}
+	defer owner.Close()
+	sum := sha256.Sum256([]byte(source))
+	recordPath := filepath.Join(cfg.AccountsRoot, fmt.Sprintf("import-%x.json", sum[:16]))
+	var record importRecord
+	raw, err := os.ReadFile(recordPath)
+	if err == nil {
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return err
+		}
+		if record.Source != source {
+			return errors.New("migration source mismatch")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var stateOwner *accounts.Owner
+	if info, err := os.Lstat(source); err == nil {
+		if !info.IsDir() {
+			return errors.New("import-state must be a directory")
+		}
+		stateOwner, err = accounts.AcquireOwner(source)
+		if err != nil {
+			return err
+		}
+		defer stateOwner.Close()
+		// Validate the tree before writing the migration record.
+		if err := filepath.WalkDir(source, func(_ string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				return errors.New("import-state refuses symlinks")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		id, err := fuel.EnsureAccountID(source)
+		if err != nil {
+			return err
+		}
+		if record.AccountID != "" && record.AccountID != id {
+			return errors.New("migration account id mismatch")
+		}
+		record = importRecord{source, id}
+	} else if !errors.Is(err, os.ErrNotExist) || record.AccountID == "" {
+		return err
+	}
+	dir, err := accounts.AccountDir(cfg.AccountsRoot, record.AccountID)
+	if err != nil {
+		return err
+	}
+	if stateOwner == nil {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return errors.New("migration destination must be a directory")
+		}
+		// A resumed move keeps using the same lock inode at its destination.
+		stateOwner, err = accounts.AcquireOwner(dir)
+		if err != nil {
+			return err
+		}
+		defer stateOwner.Close()
+		raw, err := os.ReadFile(filepath.Join(dir, "account-id"))
+		if err != nil || strings.TrimSpace(string(raw)) != record.AccountID {
+			return errors.New("migration destination identity mismatch")
+		}
+	}
+	if _, err := os.Stat(recordPath); errors.Is(err, os.ErrNotExist) {
+		raw, _ := json.Marshal(record)
+		file, err := os.CreateTemp(cfg.AccountsRoot, ".import-record-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(file.Name())
+		_, err = file.Write(raw)
+		err = errors.Join(err, file.Sync(), file.Close())
+		if err != nil {
+			return err
+		}
+		if err := os.Rename(file.Name(), recordPath); err != nil {
+			return err
+		}
+		if err := syncDirectory(cfg.AccountsRoot); err != nil {
+			return err
+		}
+	}
+	store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if _, err := accounts.NewLifecycle(ctx, store, owner, 5*time.Second); err != nil {
+		return err
+	}
+	// The public provisioning API generates IDs. Import must preserve the legacy ID.
+	databaseURL := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))}
+	databaseURL.RawQuery = url.Values{"_pragma": {"foreign_keys(ON)", "busy_timeout(5000)", "synchronous(FULL)"}}.Encode()
+	db, err := sql.Open("sqlite", databaseURL.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fuel_admin_imports(source TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE)`); err != nil {
+		return err
+	}
+	var recordedID string
+	err = tx.QueryRowContext(ctx, "SELECT account_id FROM fuel_admin_imports WHERE source = ?", source).Scan(&recordedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO accounts(id, created_at, status, email) VALUES (?, ?, ?, '')", record.AccountID, time.Now().UTC().Format(time.RFC3339Nano), accounts.StatusActive); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admin_imports(source, account_id) VALUES (?, ?)", source, record.AccountID); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if recordedID != record.AccountID {
+		return errors.New("migration identity mismatch")
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	account, err := store.GetAccount(ctx, record.AccountID)
+	if err != nil {
+		return err
+	}
+	if account.Status != accounts.StatusActive || account.AppleSub != "" {
+		return errors.New("migration account is no longer unbound and active")
+	}
+	if _, err := os.Stat(source); err == nil {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("migration destination already exists")
+		}
+		if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+			return err
+		}
+		if err := syncDirectory(cfg.AccountsRoot); err != nil {
+			return err
+		}
+		if err := os.Rename(source, dir); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(source)); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, token, err := store.CreateToken(ctx, record.AccountID, "admin import", accounts.KindApp, accounts.ScopeFull)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(map[string]string{"account_id": record.AccountID, "token": token})
 }

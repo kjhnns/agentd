@@ -5,15 +5,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -38,7 +41,7 @@ type accountFixture struct {
 	aid, bid     string
 }
 
-func newAccountFixture(t *testing.T) *accountFixture {
+func newAccountFixture(t *testing.T, options ...func(*Options)) *accountFixture {
 	t.Helper()
 	cfg := DefaultDaemonConfig()
 	cfg.AccountsEnabled = true
@@ -80,9 +83,13 @@ func newAccountFixture(t *testing.T) *accountFixture {
 		model := &fakeModel{fn: func(ModelInput) string {
 			return strings.ReplaceAll(strings.ReplaceAll(skyrWalnuts, "skyr", prefix+"-skyr"), "walnuts", prefix+"-walnuts")
 		}}
-		svc, err := New(Options{AccountID: id, DisableRemote: true, ModelSlots: slots, Model: model, StateDir: dir,
+		opts := Options{AdmitLog: func(ctx context.Context, photo bool) error { return f.h.AdmitTurn(ctx, photo) }, AccountID: id, DisableRemote: true, ModelSlots: slots, Model: model, StateDir: dir,
 			FoodVar: "Food", BodyVar: "Body", BPVar: "BP", SymptomVar: "Symptom", Now: func() time.Time { return time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC) },
-			Vars: &VariablesHTTP{Base: "https://no-outbound.invalid", Client: &http.Client{Transport: failOutbound{t}}}})
+			Vars: &VariablesHTTP{Base: "https://no-outbound.invalid", Client: &http.Client{Transport: failOutbound{t}}}}
+		for _, option := range options {
+			option(&opts)
+		}
+		svc, err := New(opts)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +104,11 @@ func newAccountFixture(t *testing.T) *accountFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.h, err = NewAccountHandler(cfg, store, registry, noAppleKeys{}, nil)
+	owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h, err = NewAccountHandler(cfg, store, registry, noAppleKeys{}, nil, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +196,9 @@ func TestC6AuthenticationAndAccountRoutes(t *testing.T) {
 			case "revoked":
 				err = f.store.RevokeToken(context.Background(), a.ID, tok.ID)
 			case "disabled":
-				err = f.store.Disable(context.Background(), a.ID)
+				err = f.h.lifecycle.Disable(context.Background(), a.ID)
 			case "deleted":
-				err = f.store.Delete(context.Background(), a.ID)
+				_, err = f.h.lifecycle.Delete(context.Background(), a.ID)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -279,16 +290,19 @@ func TestC6AppleSignup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAccountFixture(t)
 			f.h.cfg.Signup = tc.policy
-			f.h.cfg.InviteCodesFile = filepath.Join(f.cfg.AccountsRoot, "invites")
-			if err := os.WriteFile(f.h.cfg.InviteCodesFile, []byte("INVITE\nSECOND\n"), 0600); err != nil {
+			codes, err := f.store.CreateInvites(context.Background(), 2)
+			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.invite != "" {
+				tc.invite = codes[0]
+			}
 			if tc.known {
-				if err := f.store.BindAppleSub(context.Background(), f.a.ID, tc.sub); err != nil {
+				if err := f.h.lifecycle.BindAppleSub(context.Background(), f.a.ID, tc.sub); err != nil {
 					t.Fatal(err)
 				}
 				if tc.disabled {
-					if err := f.store.Disable(context.Background(), f.a.ID); err != nil {
+					if err := f.h.lifecycle.Disable(context.Background(), f.a.ID); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -363,7 +377,16 @@ func TestC6Quotas(t *testing.T) {
 					r := httptest.NewRequest("POST", "/fuel/log", &buf)
 					r.Header.Set("Content-Type", typ)
 					w := httptest.NewRecorder()
-					err := f.h.reserveTurn(w, r, Principal{f.b.ID, f.bid, "full"})
+					lease, leaseErr := f.h.lifecycle.Begin(context.Background(), f.b.ID, f.bid)
+					if leaseErr != nil {
+						t.Error(leaseErr)
+						return
+					}
+					defer lease.Done()
+					p := Principal{f.b.ID, f.bid, "full"}
+					ctx := context.WithValue(WithPrincipal(lease.Context(), p), accountLeaseKey{}, &requestLease{lease, f.h.lifecycle, p})
+					r = r.WithContext(ctx)
+					err := f.h.reserveTurn(w, r, p)
 					if err == nil {
 						mu.Lock()
 						accepted++
@@ -479,8 +502,10 @@ func TestC6DeletionAndExport(t *testing.T) {
 func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 	f := newAccountFixture(t)
 	type owned struct{ item, entry, photo, spread, record, recent string }
+	seedIndex := 0
 	seed := func(token, id string) owned {
-		w := f.do("POST", "/fuel/log", token, map[string]string{"client_id": "isolation-seed-001", "text": "private meal"})
+		seedIndex++
+		w := f.do("POST", "/fuel/log", token, map[string]string{"client_id": fmt.Sprintf("isolation-seed-%03d", seedIndex), "text": "private meal"})
 		requireCode(t, w, 200)
 		logged := decode[LogResponse](t, w)
 		v := owned{item: logged.Items[0].ItemID, entry: logged.EntryID}
@@ -503,7 +528,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		v.spread = sp.ID
-		w = f.do("POST", "/fuel/record", token, map[string]any{"client_id": "isolation-record-001", "type": "blood_pressure", "data": bp(128, 82)})
+		w = f.do("POST", "/fuel/record", token, map[string]any{"client_id": fmt.Sprintf("isolation-record-%03d", seedIndex), "type": "blood_pressure", "data": bp(128, 82)})
 		requireCode(t, w, 200)
 		record := decode[recResp](t, w)
 		if record.Record == nil {
@@ -531,17 +556,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 	}
 	svcA, releaseA := f.service(t, f.a.ID)
 	defer releaseA()
-	snapshotA := func() string {
-		rows, err := svcA.local.db.LocalValues(context.Background(), "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := json.Marshal(rows)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(raw)
-	}
+	snapshotA := func() string { return accountDataSnapshot(t, svcA) + accountControlSnapshot(t, f, f.a.ID) }
 	before := snapshotA()
 	patterns := serviceRegistrations(t)
 	for _, pattern := range f.h.patterns {
@@ -703,12 +718,67 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				if absent.Code < 400 && pattern != "POST /fuel/move" {
 					t.Fatalf("foreign object accepted: %d %s", absent.Code, absent.Body)
 				}
+				if method != "GET" {
+					var restoreModel func()
+					if pattern == "POST /fuel/fraction" {
+						svc, release := f.service(t, f.b.ID)
+						previous := svc.o.Model
+						svc.o.Model = &fakeModel{fn: func(ModelInput) string {
+							return strings.ReplaceAll(skyrWalnuts, `"needs_fraction":false`, `"needs_fraction":true`)
+						}}
+						restoreModel = func() { svc.o.Model = previous; release() }
+					}
+					control := seed(f.bt, f.b.ID)
+					if restoreModel != nil {
+						restoreModel()
+					}
+					switch pattern {
+					case "POST /fuel/recalibration/revert":
+						svc, release := f.service(t, f.b.ID)
+						item, ok := svc.journal.Item(control.item)
+						if !ok {
+							t.Fatal("control item missing")
+						}
+						op := svc.newCorrectionOp(item, requiredKnown(Macros{Kcal: known(1000)}), "recalibrate", nil)
+						svc.stateMu.Lock()
+						err := svc.journal.Append(journalRec{T: "txn", Ops: []Op{op}})
+						svc.stateMu.Unlock()
+						release()
+						if err != nil {
+							t.Fatal(err)
+						}
+						requireCode(t, request(control.item), 200)
+					case "DELETE /fuel/tokens/{id}":
+						token, _, err := f.store.CreateToken(context.Background(), f.b.ID, "own deletion control", "api", "full")
+						if err != nil {
+							t.Fatal(err)
+						}
+						requireCode(t, request(token.ID), 204)
+					case "POST /fuel/record/void":
+						requireCode(t, request(control.record), 200)
+					case "POST /fuel/relog":
+						requireCode(t, request(control.recent), 200)
+					case "POST /fuel/spread/{id}/tap", "POST /fuel/spread/{id}/apply":
+						requireCode(t, request(control.spread), 200)
+					default:
+						requireCode(t, request(control.item), 200)
+					}
+				}
 				if ownMarker != "" {
 					requireCode(t, request(ownMarker), 200)
 				}
 			} else {
 				w := f.do(method, path, f.bt, body)
 				requireCode(t, w, want)
+				if pattern == "POST /fuel/account/apple" {
+					if err := f.h.lifecycle.BindAppleSub(context.Background(), f.b.ID, "beta-subject"); err != nil {
+						t.Fatal(err)
+					}
+					previous := f.h.verify
+					f.h.verify = func(context.Context, string, string) (string, string, error) { return "beta-subject", "", nil }
+					requireCode(t, f.do("POST", path, "", map[string]string{"identity_token": "signed", "nonce": "nonce"}), 200)
+					f.h.verify = previous
+				}
 				for _, secret := range forbidden {
 					if bytes.Contains(w.Body.Bytes(), []byte(secret)) {
 						t.Fatalf("foreign account data in %s response: %s", class, secret)
@@ -759,6 +829,10 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				t.Fatal("request with B token changed A's rows")
 			}
 		})
+	}
+	requireCode(t, f.do("DELETE", "/fuel/account", f.bt, map[string]string{"authorization_code": "fresh"}), 204)
+	if after := snapshotA(); after != before {
+		t.Fatal("deleting B changed A")
 	}
 }
 
@@ -904,7 +978,7 @@ func TestC6AppleRevocationNeverBlocksDeletion(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {
 			f := newAccountFixture(t)
-			if err := f.store.BindAppleSub(context.Background(), f.b.ID, "apple-sub"); err != nil {
+			if err := f.h.lifecycle.BindAppleSub(context.Background(), f.b.ID, "apple-sub"); err != nil {
 				t.Fatal(err)
 			}
 			started, finish := make(chan struct{}), make(chan struct{})
@@ -967,4 +1041,469 @@ func TestC6RechecksTokenAfterRegistryWait(t *testing.T) {
 			requireCode(t, <-done, 401)
 		})
 	}
+}
+
+type pausedAccountBody struct {
+	io.Reader
+	entered chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (b *pausedAccountBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.entered); <-b.resume })
+	return b.Reader.Read(p)
+}
+func (*pausedAccountBody) Close() error { return nil }
+
+func TestC6RevokedBodyCannotCreateCredentials(t *testing.T) {
+	for _, route := range []struct{ path, body string }{
+		{"/fuel/tokens", `{"name":"late","scope":"full"}`},
+		{"/fuel/link", `{"purpose":"telegram"}`},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			f := newAccountFixture(t)
+			body := &pausedAccountBody{Reader: strings.NewReader(route.body), entered: make(chan struct{}), resume: make(chan struct{})}
+			r := httptest.NewRequest("POST", route.path, nil)
+			r.Body = body
+			r.Header.Set("Authorization", "Bearer "+f.bt)
+			result := make(chan *httptest.ResponseRecorder, 1)
+			go func() { w := httptest.NewRecorder(); f.h.Handler().ServeHTTP(w, r); result <- w }()
+			<-body.entered
+			_, other, err := f.store.CreateToken(context.Background(), f.b.ID, "replacement", "app", "full")
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireCode(t, f.do("DELETE", "/fuel/tokens/"+f.bid, other, nil), 204)
+			before, err := f.store.ListTokens(context.Background(), f.b.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			close(body.resume)
+			requireCode(t, <-result, 401)
+			after, err := f.store.ListTokens(context.Background(), f.b.ID)
+			if err != nil || len(before) != len(after) {
+				t.Fatal("revoked request created a token", err)
+			}
+			var codes int
+			if err := f.h.reads.QueryRow("SELECT count(*) FROM link_codes WHERE account_id = ?", f.b.ID).Scan(&codes); err != nil || codes != 0 {
+				t.Fatal("revoked request created a code", err)
+			}
+		})
+	}
+}
+
+func TestC6ModelCannotCommitAfterTransition(t *testing.T) {
+	for _, change := range []string{"disable", "delete", "disable-enable", "revoke-replace"} {
+		t.Run(change, func(t *testing.T) {
+			f := newAccountFixture(t)
+			svc, release := f.service(t, f.b.ID)
+			defer release()
+			svc.o.Commit = AccountCommit
+			entered, resume := make(chan struct{}), make(chan struct{})
+			svc.o.Model = &fakeModel{fn: func(ModelInput) string { close(entered); <-resume; return skyrWalnuts }}
+			response := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				response <- f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "fenced-model-001", "text": "meal"})
+			}()
+			<-entered
+			transition := make(chan error, 1)
+			switch change {
+			case "revoke-replace":
+				err := f.h.lifecycle.RevokeToken(context.Background(), f.b.ID, f.bid)
+				if err == nil {
+					_, _, err = f.store.CreateToken(context.Background(), f.b.ID, "replacement", "app", "full")
+				}
+				transition <- err
+			default:
+				go func() {
+					if change == "delete" {
+						_, err := f.h.lifecycle.Delete(context.Background(), f.b.ID)
+						transition <- err
+					} else {
+						transition <- f.h.lifecycle.Disable(context.Background(), f.b.ID)
+					}
+				}()
+				deadline := time.After(time.Second)
+				for {
+					a, err := f.store.GetAccount(context.Background(), f.b.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if a.Status != accounts.StatusActive {
+						break
+					}
+					select {
+					case <-deadline:
+						t.Fatal("status did not change")
+					case <-time.After(time.Millisecond):
+					}
+				}
+				if change == "disable-enable" {
+					if err := f.h.lifecycle.Enable(context.Background(), f.b.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			close(resume)
+			requireCode(t, <-response, 401)
+			if err := <-transition; err != nil {
+				t.Fatal(err)
+			}
+			rows, err := svc.local.db.LocalValues(context.Background(), "")
+			if err != nil || len(rows) != 0 {
+				t.Fatal("late model wrote food", err)
+			}
+			events, err := svc.local.db.LocalEvents(context.Background(), "journal")
+			if err != nil || len(events) != 0 {
+				t.Fatal("late model journaled", err)
+			}
+		})
+	}
+}
+
+func TestC6QuotaReplayAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		concurrent bool
+	}{{"sequential", false}, {"concurrent", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountFixture(t)
+			f.h.cfg.QuotaTurnsDay = 1
+			body := map[string]string{"client_id": "quota-replay-0001", "text": "meal"}
+			results := make(chan *httptest.ResponseRecorder, 4)
+			run := func() { results <- f.do("POST", "/fuel/log", f.bt, body) }
+			for i := 0; i < 4; i++ {
+				if tc.concurrent {
+					go run()
+				} else {
+					run()
+				}
+			}
+			for i := 0; i < 4; i++ {
+				requireCode(t, <-results, 200)
+			}
+			usage, err := f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+			if err != nil || usage.Turns != 1 {
+				t.Fatalf("usage %+v: %v", usage, err)
+			}
+			requireCode(t, f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "quota-replay-0002", "text": "meal"}), 429)
+		})
+	}
+	for _, body := range []map[string]string{
+		{"client_id": "invalid-log-001"},
+		{"client_id": "invalid-log-002", "text": "meal", "local_time": "bad"},
+	} {
+		f := newAccountFixture(t)
+		w := f.do("POST", "/fuel/log", f.bt, body)
+		if w.Code < 400 {
+			t.Fatalf("invalid request succeeded: %s", w.Body)
+		}
+		usage, err := f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+		if err != nil || usage.Turns != 0 {
+			t.Fatalf("invalid request charged: %+v %v", usage, err)
+		}
+	}
+}
+
+func TestC6CleanupCrashBoundaries(t *testing.T) {
+	for _, step := range []int{0, 1, 2, 3, 4} {
+		t.Run(fmt.Sprint(step), func(t *testing.T) {
+			f := newAccountFixture(t)
+			f.h.stop()
+			<-f.h.done
+			ctx := context.Background()
+			dir, _ := accounts.AccountDir(f.cfg.AccountsRoot, f.b.ID)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "private"), []byte("health"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cleanup, err := f.h.lifecycle.Delete(ctx, f.b.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step >= 1 {
+				if err := cleanup.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step >= 2 {
+				if err := cleanup.Close(ctx, func(context.Context) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step >= 3 {
+				if err := cleanup.Remove(ctx, func(context.Context) error { return os.RemoveAll(dir) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step >= 4 {
+				if err := cleanup.Done(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.h.Close()
+			if err := f.store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err := accounts.Open(filepath.Join(f.cfg.AccountsRoot, "accounts.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			owner, err := accounts.AcquireOwner(f.cfg.AccountsRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry, err := NewRegistry(f.cfg.AccountsRoot, 2, time.Hour, 1, func(context.Context, string, string, chan struct{}) (AccountService, error) {
+				t.Error("cleanup opened a Service")
+				return nil, errors.New("unexpected open")
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := NewAccountHandler(f.cfg, store, registry, noAppleKeys{}, nil, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			pending, err := h.lifecycle.PendingCleanups(ctx)
+			if err != nil || len(pending) != 0 {
+				t.Fatal("cleanup obligation remains", err)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("private files remain", err)
+			}
+			if _, _, err := registry.Acquire(ctx, f.b.ID); !errors.Is(err, accounts.ErrUnauthorized) && !errors.Is(err, accounts.ErrInactive) {
+				t.Fatal("deleted service reopened", err)
+			}
+		})
+	}
+}
+
+// accountDataSnapshot compares every logical SQLite table and every auxiliary file.
+func accountDataSnapshot(t *testing.T, svc *Service) string {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(svc.o.StorePath)+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := map[string]any{}
+	for _, table := range tables {
+		rows, err := db.Query(`SELECT * FROM "` + strings.ReplaceAll(table, `"`, `""`) + `"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		columns, err := rows.Columns()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var records []string
+		for rows.Next() {
+			values := make([]any, len(columns))
+			dest := make([]any, len(columns))
+			for i := range dest {
+				dest[i] = &values[i]
+			}
+			if err := rows.Scan(dest...); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, string(raw))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		sort.Strings(records)
+		snapshot["table:"+table] = records
+	}
+	err = filepath.WalkDir(svc.o.StateDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || path == svc.o.StorePath || strings.HasPrefix(path, svc.o.StorePath+"-") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(svc.o.StateDir, path)
+		if err != nil {
+			return err
+		}
+		snapshot["file:"+rel] = string(raw)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestC6ConsumerStoreAndIsolation(t *testing.T) {
+	f := newAccountFixture(t, func(o *Options) { o.Consumer = true; o.Commit = AccountCommit })
+	a, releaseA := f.service(t, f.a.ID)
+	defer releaseA()
+	b, releaseB := f.service(t, f.b.ID)
+	defer releaseB()
+	if _, err := a.local.db.ListButtons(context.Background()); err != nil {
+		t.Fatal("Service handle lacks consumer option", err)
+	}
+	for _, tc := range []struct{ path, body, list string }{
+		{"/fuel/workout-buttons", `{"label":"Run","kcal":100,"minutes":10}`, "/fuel/buttons"},
+		{"/fuel/workouts", `{"client_id":"workout-isolation","label":"Run","kcal":100,"minutes":10}`, "/fuel/workouts"},
+		{"/fuel/weights", `{"client_id":"weight-isolation","kg":80}`, "/fuel/weights"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			create := func(token string) string {
+				var body map[string]any
+				if err := json.Unmarshal([]byte(tc.body), &body); err != nil {
+					t.Fatal(err)
+				}
+				w := f.do("POST", tc.path, token, body)
+				requireCode(t, w, 200)
+				var obj map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &obj); err != nil {
+					t.Fatal(err)
+				}
+				id, ok := obj["id"].(string)
+				if !ok {
+					t.Fatal("missing object id", w.Body.String())
+				}
+				return id
+			}
+			aid, bid := create(f.at), create(f.bt)
+			before := accountDataSnapshot(t, a)
+			foreign := f.do("DELETE", tc.path+"/"+aid, f.bt, nil)
+			absent := f.do("DELETE", tc.path+"/missing", f.bt, nil)
+			if foreign.Code != absent.Code || foreign.Body.String() != absent.Body.String() {
+				t.Fatal("foreign object differs from absent")
+			}
+			requireCode(t, f.do("DELETE", tc.path+"/"+bid, f.bt, nil), 200)
+			w := f.do("GET", tc.list, f.bt, nil)
+			requireCode(t, w, 200)
+			if strings.Contains(w.Body.String(), aid) {
+				t.Fatal("foreign object leaked")
+			}
+			if after := accountDataSnapshot(t, a); before != after {
+				t.Fatal("mutated foreign account store")
+			}
+		})
+	}
+	for _, route := range []struct {
+		method, path string
+		body         any
+	}{
+		{"PUT", "/fuel/goals", map[string]any{"goals": map[string]string{"schema": "fuel.goals/1"}, "base_revision": nil}},
+		{"PUT", "/fuel/buttons/owned-key", map[string]any{"pin_rank": 1}},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			before := accountDataSnapshot(t, a)
+			requireCode(t, f.do(route.method, route.path, f.bt, route.body), 200)
+			if after := accountDataSnapshot(t, a); before != after {
+				t.Fatal("mutated foreign account store")
+			}
+		})
+	}
+	raw, _, err := consumerGoals(context.Background(), b.local.db)
+	if err != nil || raw == "" {
+		t.Fatal("consumer route did not use Service store", err)
+	}
+	metadata := f.do("GET", "/fuel/account", f.bt, nil)
+	requireCode(t, metadata, 200)
+	if !strings.Contains(metadata.Body.String(), `"has_goals":true`) {
+		t.Fatal("account metadata ignored consumer goals", metadata.Body.String())
+	}
+	revision := consumerRevision(raw)
+	before := accountDataSnapshot(t, a)
+	requireCode(t, f.do("DELETE", "/fuel/goals", f.bt, map[string]any{"base_revision": revision}), 200)
+	if after := accountDataSnapshot(t, a); before != after {
+		t.Fatal("goals deletion mutated A")
+	}
+}
+
+func TestC6PendingAdminRunsAutomatically(t *testing.T) {
+	f := newAccountFixture(t)
+	request, err := f.store.Submit(context.Background(), accounts.AdminDisable, f.b.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.store.Wait(context.Background(), request, 3*time.Second)
+	if err != nil || result.Error != "" {
+		t.Fatal("owner did not process queue", err, result.Error)
+	}
+	requireCode(t, f.do("GET", "/fuel/account", f.bt, nil), 401)
+}
+
+func accountControlSnapshot(t *testing.T, f *accountFixture, id string) string {
+	t.Helper()
+	snapshot := map[string][]string{}
+	for _, table := range []string{"accounts", "tokens", "link_codes", "telegram_links", "usage", "account_lifecycle", "apple_revocations"} {
+		key := "account_id"
+		if table == "accounts" {
+			key = "id"
+		}
+		rows, err := f.h.reads.Query("SELECT * FROM "+table+" WHERE "+key+" = ?", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		columns, err := rows.Columns()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var records []string
+		for rows.Next() {
+			values := make([]any, len(columns))
+			dest := make([]any, len(columns))
+			for i := range dest {
+				dest[i] = &values[i]
+			}
+			if err := rows.Scan(dest...); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, string(raw))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		sort.Strings(records)
+		snapshot[table] = records
+	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }

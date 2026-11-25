@@ -3,11 +3,14 @@ package fuel
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +26,10 @@ import (
 
 // AccountHandler authenticates before selecting an account Service.
 type AccountHandler struct {
+	owner        *accounts.Owner
+	lifecycle    *accounts.Lifecycle
+	stop         context.CancelFunc
+	done         chan struct{}
 	cfg          DaemonConfig
 	store        *accounts.Store
 	registry     *Registry
@@ -37,12 +44,16 @@ type AccountHandler struct {
 	verify       func(context.Context, string, string) (string, string, error)
 }
 
-func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Registry, keys accounts.KeySource, apple accounts.AppleRevoker) (*AccountHandler, error) {
+func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Registry, keys accounts.KeySource, apple accounts.AppleRevoker, owner *accounts.Owner) (*AccountHandler, error) {
 	if err := cfg.ValidateAccounts(); err != nil {
 		return nil, err
 	}
 	if !cfg.AccountsEnabled || store == nil || registry == nil || keys == nil {
 		return nil, accounts.ErrInvalid
+	}
+	lifecycle, err := accounts.NewLifecycle(context.Background(), store, owner, 5*time.Second)
+	if err != nil {
+		return nil, err
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))}
 	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(ON)", "busy_timeout(5000)"}}
@@ -52,7 +63,13 @@ func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Regist
 		return nil, err
 	}
 	reads.SetMaxOpenConns(2)
-	a := &AccountHandler{cfg: cfg, store: store, registry: registry, keys: keys, apple: apple, reads: reads}
+	a := &AccountHandler{cfg: cfg, store: store, registry: registry, keys: keys, apple: apple, reads: reads, owner: owner, lifecycle: lifecycle, done: make(chan struct{})}
+	a.public.trusted = cfg.TrustedProxies
+	registry.state = lifecycle.State
+	if err := a.RunPending(context.Background()); err != nil {
+		reads.Close()
+		return nil, err
+	}
 	a.verify = func(ctx context.Context, token, nonce string) (string, string, error) {
 		return accounts.VerifyAppleIdentityToken(ctx, token, cfg.AppleAudience, keys, time.Now(), nonce)
 	}
@@ -73,11 +90,65 @@ func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Regist
 	register("GET /fuel/export", a.export)
 	register("/fuel/", a.dispatch)
 	a.handler = a.authenticate(mux)
+	ctx, cancel := context.WithCancel(context.Background())
+	a.stop = cancel
+	go func() {
+		defer close(a.done)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if err := a.RunPending(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("fueld: account lifecycle: %v", err)
+				}
+			}
+		}
+	}()
 	return a, nil
 }
 
 func (a *AccountHandler) Handler() http.Handler { return a.handler }
-func (a *AccountHandler) Close()                { a.registry.Close(); a.appleWorkers.Wait(); _ = a.reads.Close() }
+func (a *AccountHandler) Close() {
+	a.stop()
+	<-a.done
+	a.registry.Close()
+	a.appleWorkers.Wait()
+	_ = a.reads.Close()
+	_ = a.owner.Close()
+}
+
+// RunPending finishes durable admin requests and interrupted file cleanup.
+func (a *AccountHandler) RunPending(ctx context.Context) error {
+	runErr := a.lifecycle.RunPending(ctx)
+	pending, err := a.lifecycle.PendingCleanups(ctx)
+	if err != nil {
+		return errors.Join(runErr, err)
+	}
+	for _, cleanup := range pending {
+		err = errors.Join(err, a.finishCleanup(ctx, cleanup))
+	}
+	return errors.Join(runErr, err)
+}
+
+func (a *AccountHandler) finishCleanup(ctx context.Context, cleanup *accounts.Cleanup) error {
+	if err := cleanup.Drain(ctx); err != nil {
+		return err
+	}
+	if err := cleanup.Close(ctx, func(ctx context.Context) error { return a.registry.Remove(ctx, cleanup.AccountID) }); err != nil {
+		return err
+	}
+	dir, err := accounts.AccountDir(a.cfg.AccountsRoot, cleanup.AccountID)
+	if err != nil {
+		return err
+	}
+	if err := cleanup.Remove(ctx, func(context.Context) error { return os.RemoveAll(dir) }); err != nil {
+		return err
+	}
+	return cleanup.Done(ctx)
+}
 
 func accountJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -126,21 +197,20 @@ func (a *AccountHandler) signIn(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if !known {
-		allowed := a.cfg.Signup == "open"
-		if a.cfg.Signup == "invite" {
-			allowed, err = consumeInvite(a.cfg.InviteCodesFile, in.InviteCode)
-			if err != nil {
-				accountError(w, err)
-				return
-			}
-		}
-		if !allowed {
-			writeErr(w, errf(403, "signup_closed", false, "signup is closed"))
-			return
-		}
+	if !known && a.cfg.Signup == "closed" {
+		writeErr(w, errf(403, "signup_closed", false, "signup is closed"))
+		return
 	}
-	account, err := a.store.SignInApple(r.Context(), sub, email)
+	var account accounts.Account
+	if a.cfg.Signup == "invite" {
+		account, err = a.store.SignInAppleWithInvite(r.Context(), sub, email, in.InviteCode)
+	} else {
+		account, err = a.store.SignInApple(r.Context(), sub, email)
+	}
+	if errors.Is(err, accounts.ErrInvite) {
+		writeErr(w, errf(403, "signup_closed", false, "signup is closed"))
+		return
+	}
 	if err != nil {
 		accountError(w, err)
 		return
@@ -153,6 +223,7 @@ func (a *AccountHandler) signIn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"account_id": account.ID, "token": token})
 }
 
+// consumeInvite remains for source compatibility. Signup uses database invites.
 // Invite files contain one unused code per line. Consume before creating an identity.
 // A crash may burn a code, but cannot allow a consumed code to be reused.
 func consumeInvite(path, code string) (bool, error) {
@@ -224,6 +295,20 @@ func (a *AccountHandler) account(w http.ResponseWriter, r *http.Request) {
 		accountError(w, err)
 		return
 	}
+	svc, release, err := a.registry.Acquire(r.Context(), p.AccountID)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	defer release()
+	if service, ok := svc.(*Service); ok && service.o.Consumer && service.local != nil {
+		_, doc, err := consumerGoals(r.Context(), service.local.db)
+		if err != nil {
+			accountError(w, err)
+			return
+		}
+		hasGoals = doc != nil
+	}
 	var linked bool
 	if err := a.reads.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM telegram_links WHERE account_id = ?)", p.AccountID).Scan(&linked); err != nil {
 		accountError(w, err)
@@ -259,30 +344,30 @@ func (a *AccountHandler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		accountError(w, accounts.ErrInvalid)
 		return
 	}
-	// LIFECYCLE SEAM: replace admission and teardown with the shared accounts lease.
-	// Delete marks credentials first; Remove drains requests before files disappear.
-	if err := a.store.Delete(r.Context(), p.AccountID); err != nil {
+	lease, ok := r.Context().Value(accountLeaseKey{}).(*requestLease)
+	if !ok {
+		accountError(w, accounts.ErrUnauthorized)
+		return
+	}
+	cleanup, err := lease.lease.Delete()
+	if err != nil {
 		accountError(w, err)
 		return
 	}
-	// DeleteWithApple reuses the durable obligation and never resurrects credentials.
-	a.appleWorkers.Add(1)
-	go func() {
-		defer a.appleWorkers.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = a.store.DeleteWithApple(ctx, p.AccountID, in.Code, a.apple)
-	}()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 135*time.Second)
 	defer cancel()
-	if err := a.registry.Remove(ctx, p.AccountID); err != nil {
+	if err := a.finishCleanup(ctx, cleanup); err != nil {
 		accountError(w, err)
 		return
 	}
-	dir, _ := accounts.AccountDir(a.cfg.AccountsRoot, p.AccountID)
-	if err := os.RemoveAll(dir); err != nil {
-		accountError(w, err)
-		return
+	if cleanup.AppleRevocationID != 0 {
+		a.appleWorkers.Add(1)
+		go func() {
+			defer a.appleWorkers.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = a.store.RetryAppleRevocation(ctx, cleanup.AppleRevocationID, in.Code, a.apple)
+		}()
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -317,7 +402,12 @@ func (a *AccountHandler) createToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := PrincipalFromContext(r.Context())
-	t, plain, err := a.store.CreateToken(r.Context(), p.AccountID, in.Name, accounts.KindAPI, in.Scope)
+	var t accounts.Token
+	var plain string
+	err := AccountCommit(r.Context(), func(ctx context.Context) (err error) {
+		t, plain, err = a.store.CreateToken(ctx, p.AccountID, in.Name, accounts.KindAPI, in.Scope)
+		return err
+	})
 	if err != nil {
 		accountError(w, err)
 		return
@@ -332,7 +422,7 @@ func (a *AccountHandler) deleteToken(w http.ResponseWriter, r *http.Request) {
 		accountError(w, accounts.ErrInvalid)
 		return
 	}
-	if err := a.store.RevokeToken(r.Context(), p.AccountID, r.PathValue("id")); err != nil {
+	if err := AccountCommit(r.Context(), func(ctx context.Context) error { return a.store.RevokeToken(ctx, p.AccountID, r.PathValue("id")) }); err != nil {
 		accountError(w, err)
 		return
 	}
@@ -351,7 +441,11 @@ func (a *AccountHandler) link(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := PrincipalFromContext(r.Context())
-	code, err := a.store.CreateLinkCode(r.Context(), p.AccountID, in.Purpose)
+	var code string
+	err := AccountCommit(r.Context(), func(ctx context.Context) (err error) {
+		code, err = a.store.CreateLinkCode(ctx, p.AccountID, in.Purpose)
+		return err
+	})
 	if err != nil {
 		accountError(w, err)
 		return
@@ -363,6 +457,9 @@ func (a *AccountHandler) export(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	svc, release, err := a.registry.Acquire(r.Context(), p.AccountID)
 	if err != nil {
+		if r.Context().Err() != nil {
+			err = accounts.ErrUnauthorized
+		}
 		accountError(w, err)
 		return
 	}
@@ -478,4 +575,50 @@ func (a *AccountHandler) static(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Security-Policy", webCSP)
 	http.ServeContent(w, r, name, time.Time{}, strings.NewReader(string(raw)))
+}
+
+// EnsureAccountID creates the stable legacy identity once.
+func EnsureAccountID(dir string) (string, error) {
+	path := filepath.Join(dir, "account-id")
+	read := func() (string, error) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		id := strings.TrimSpace(string(raw))
+		if _, err := accounts.AccountDir(dir, id); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
+	if id, err := read(); !errors.Is(err, os.ErrNotExist) {
+		return id, err
+	}
+	var entropy [10]byte
+	if _, err := rand.Read(entropy[:]); err != nil {
+		return "", err
+	}
+	id := "ac_" + hex.EncodeToString(entropy[:])
+	temp, err := os.CreateTemp(dir, ".account-id-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(temp.Name())
+	_, err = temp.WriteString(id + "\n")
+	err = errors.Join(err, temp.Sync(), temp.Close())
+	if err != nil {
+		return "", err
+	}
+	if err = os.Link(temp.Name(), path); errors.Is(err, os.ErrExist) {
+		return read()
+	}
+	if err != nil {
+		return "", err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	err = errors.Join(d.Sync(), d.Close())
+	return id, err
 }

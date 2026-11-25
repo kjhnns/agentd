@@ -2,6 +2,7 @@ package fuel
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 // section 15). Flat TOML: `key = "string"` or `test_mode = true|false`,
 // comments with #. Unknown keys are refused.
 type DaemonConfig struct {
+	TrustedProxies     []string
 	AccountsEnabled    bool
 	AccountsRoot       string
 	AppleAudience      string
@@ -216,6 +218,19 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			*dst = v
 			continue
 		}
+		if key == "trusted_proxies" {
+			if err := json.Unmarshal([]byte(raw), &c.TrustedProxies); err != nil || strings.TrimSpace(raw) == "null" {
+				return c, fmt.Errorf("line %d: trusted_proxies expects a list of quoted addresses", n)
+			}
+			for _, value := range c.TrustedProxies {
+				if net.ParseIP(value) == nil {
+					if _, _, err := net.ParseCIDR(value); err != nil {
+						return c, errors.New("trusted_proxies contains an invalid address or CIDR")
+					}
+				}
+			}
+			continue
+		}
 		if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 			return c, fmt.Errorf("line %d: %s expects a quoted string", n, key)
 		}
@@ -407,6 +422,16 @@ func (c DaemonConfig) ValidateAccounts() error {
 	if !c.AccountsEnabled {
 		return nil
 	}
+	for _, value := range c.TrustedProxies {
+		if net.ParseIP(value) == nil {
+			if _, _, err := net.ParseCIDR(value); err != nil {
+				return errors.New("trusted_proxies contains an invalid address or CIDR")
+			}
+		}
+	}
+	if c.InviteCodesFile != "" {
+		return errors.New("invite_codes_file is obsolete; use admin invite create N")
+	}
 	if !filepath.IsAbs(c.AccountsRoot) {
 		return errors.New("accounts_root must be absolute")
 	}
@@ -415,9 +440,6 @@ func (c DaemonConfig) ValidateAccounts() error {
 	}
 	if c.Signup != "open" && c.Signup != "invite" && c.Signup != "closed" {
 		return errors.New("signup must be open, invite or closed")
-	}
-	if c.Signup == "invite" && !filepath.IsAbs(c.InviteCodesFile) {
-		return errors.New("invite signup needs an absolute invite_codes_file")
 	}
 	if c.QuotaTurnsDay < 0 || c.QuotaPhotoTurnsDay < 0 || c.ModelSlots <= 0 || c.ServicesMaxOpen <= 0 {
 		return errors.New("quotas must be nonnegative; model_slots and services_max_open must be positive")

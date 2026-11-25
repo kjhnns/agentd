@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -60,7 +61,19 @@ func serviceRegistrations(t *testing.T) []string {
 
 func TestC6DisabledRoutesAndGate(t *testing.T) {
 	patterns := serviceRegistrations(t)
-	sum := sha256.Sum256([]byte(strings.Join(patterns, "\n")))
+	var legacy []string
+	added := 0
+	for _, pattern := range patterns {
+		if pattern == "GET /fuel/account" {
+			added++
+		} else {
+			legacy = append(legacy, pattern)
+		}
+	}
+	if added != 1 {
+		t.Fatal("legacy account route must be added exactly once")
+	}
+	sum := sha256.Sum256([]byte(strings.Join(legacy, "\n")))
 	// This digest pins the route table at base commit 73ef5cc.
 	const baseline = "73cb7fbeae33bd1d5fd8dbbffb36ba53eb63824b3cdff813cd09a72d9d9b8d26"
 	if got := hex.EncodeToString(sum[:]); got != baseline {
@@ -144,10 +157,10 @@ func TestC6Config(t *testing.T) {
 		name, extra string
 		bad         bool
 	}{
-		{"defaults", "", false}, {"all keys", "signup = \"invite\"\ninvite_codes_file = \"/tmp/invites\"\nquota_turns_day = 12\nquota_photo_turns_day = 8\nmodel_slots = 2\nservices_max_open = 5\nservice_idle = \"5m\"", false},
+		{"defaults", "", false}, {"all keys", "signup = \"invite\"\nquota_turns_day = 12\nquota_photo_turns_day = 8\nmodel_slots = 2\nservices_max_open = 5\nservice_idle = \"5m\"", false},
 		{"relative root", "accounts_root = \"relative\"", true}, {"missing audience", "apple_audience = \"\"", true},
 		{"missing team", "apple_team_id = \"\"", true}, {"missing key id", "apple_key_id = \"\"", true}, {"missing secret", "apple_private_key = \"env:MISSING_FUEL_TEST_KEY\"", true},
-		{"signup", "signup = \"yes\"", true}, {"invite missing file", "signup = \"invite\"", true},
+		{"signup", "signup = \"yes\"", true}, {"invite without file", "signup = \"invite\"", false},
 		{"invite relative", "signup = \"invite\"\ninvite_codes_file = \"relative\"", true},
 		{"negative quota", "quota_turns_day = -1", true}, {"negative photos", "quota_photo_turns_day = -1", true},
 		{"unlimited", "quota_turns_day = 0\nquota_photo_turns_day = 0", false},
@@ -197,5 +210,93 @@ func TestC6PublicAddressLimiter(t *testing.T) {
 		if allowed != tc.want {
 			t.Fatalf("%s allowed %d", tc.addr, allowed)
 		}
+	}
+}
+
+func TestC6TrustedProxyChain(t *testing.T) {
+	for _, tc := range []struct {
+		name, peer, forwarded, want string
+		trusted                     []string
+	}{
+		{"untrusted peer", "192.0.2.1:10", "198.51.100.1", "192.0.2.1", nil},
+		{"trusted address", "192.0.2.1:10", "198.51.100.1", "198.51.100.1", []string{"192.0.2.1"}},
+		{"last untrusted", "192.0.2.1:10", "203.0.113.1, 198.51.100.1, 192.0.2.2", "198.51.100.1", []string{"192.0.2.0/24"}},
+		{"malformed suffix", "192.0.2.1:10", "198.51.100.1, garbage", "192.0.2.1", []string{"192.0.2.1"}},
+		{"IPv6", "[::1]:10", "2001:db8::2", "2001:db8::2", []string{"::1/128"}},
+		{"empty header", "192.0.2.1:10", "", "192.0.2.1", []string{"192.0.2.1"}},
+		{"all trusted", "192.0.2.1:10", "192.0.2.2, 192.0.2.3", "192.0.2.1", []string{"192.0.2.0/24"}},
+		{"malformed through trusted hop", "192.0.2.1:10", "bad, 192.0.2.2", "192.0.2.1", []string{"192.0.2.0/24"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/fuel/account/apple", nil)
+			r.RemoteAddr = tc.peer
+			r.Header.Set("X-Forwarded-For", tc.forwarded)
+			if got := proxyClientIP(r, tc.trusted); got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		value string
+		bad   bool
+	}{
+		{`[]`, false}, {`["192.0.2.1", "2001:db8::/32"]`, false}, {`["bad"]`, true}, {`null`, true}, {`"192.0.2.1"`, true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			_, err := ParseDaemonConfig([]byte("trusted_proxies = " + tc.value))
+			if (err != nil) != tc.bad {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestC6StaticDoesNotConsumeQuota(t *testing.T) {
+	f := newAccountFixture(t)
+	f.h.cfg.WebEnabled = true
+	for _, path := range []string{"/fuel/web", "/fuel/web/", "/fuel/web/missing"} {
+		for i := 0; i < 35; i++ {
+			w := f.do("GET", path, "", nil)
+			if w.Code == 429 {
+				t.Fatal("static rate limited")
+			}
+		}
+	}
+	if len(f.h.public.peers) != 0 {
+		t.Fatal("static requests consumed public rate limits")
+	}
+}
+
+func TestC6LegacyStableIdentity(t *testing.T) {
+	for _, mode := range []string{"off", "local"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarnessMode(t, true, func(o *Options) { o.StoreMode = mode })
+			var id string
+			for _, credential := range []struct {
+				token  string
+				status int
+			}{{"", 401}, {"wrong", 401}, {testToken, 200}, {testToken, 200}} {
+				r := httptest.NewRequest("GET", "/fuel/account", nil)
+				r.Header.Set("Authorization", "Bearer "+credential.token)
+				w := httptest.NewRecorder()
+				h.svc.Handler().ServeHTTP(w, r)
+				requireCode(t, w, credential.status)
+				if w.Code != 200 {
+					continue
+				}
+				var value map[string]string
+				if err := json.Unmarshal(w.Body.Bytes(), &value); err != nil || len(value) != 1 {
+					t.Fatal("legacy account response", err)
+				}
+				if id != "" && id != value["account_id"] {
+					t.Fatal("identity changed")
+				}
+				id = value["account_id"]
+			}
+			onDisk, err := EnsureAccountID(h.svc.o.StateDir)
+			if err != nil || onDisk != id {
+				t.Fatal("identity not persisted", err)
+			}
+		})
 	}
 }
