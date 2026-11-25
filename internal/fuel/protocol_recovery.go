@@ -516,4 +516,3 @@ func protocolBusyLine(f *ProtocolFailure) string {
 	}
 	return ""
 }
-
