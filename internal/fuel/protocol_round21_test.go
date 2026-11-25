@@ -403,8 +403,16 @@ func TestProtocolRound21RouteGuards(t *testing.T) {
 							t.Fatal("route replay changed")
 						}
 						allowed := goalProposal(first) != nil || goalReply(first) == "Goals saved."
-						if allowed != tc.allowed {
+						adjusted := !tc.minor && !tc.allowed && (route == "chat" || route == "paste")
+						if allowed != (tc.allowed || adjusted) {
 							t.Fatalf("allowed=%t reply=%s", allowed, goalReply(first))
+						}
+						if adjusted {
+							floor := 2020.0
+							if tc.weight == 100 {
+								floor = 2250
+							}
+							round26CheckAdjustedProposal(t, goalProposal(first), floor)
 						}
 					})
 				}

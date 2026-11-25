@@ -1,0 +1,241 @@
+package fuel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/kjhnns/agentd/internal/fuel/goals"
+)
+
+// Overlay replaces each template metric and period with the requested targets.
+func protocolOverlayGoals(base, delta goals.Doc) (goals.Doc, error) {
+	if delta.Updated != "" || delta.TZ != "" || delta.Profile != nil || delta.Energy != nil || delta.EatingWindow != nil || delta.Notes != "" {
+		return goals.Doc{}, errors.New("completing proposal must contain only schema, targets and metrics")
+	}
+	if err := protocolCheckProposalStructure(delta); err != nil {
+		return goals.Doc{}, err
+	}
+	period := func(t goals.Target) string {
+		if t.Period == "" {
+			return "day"
+		}
+		return t.Period
+	}
+	targets := []goals.Target{}
+	for _, target := range base.Targets {
+		replaced := false
+		for _, requested := range delta.Targets {
+			if target.Metric == requested.Metric && period(target) == period(requested) {
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			targets = append(targets, target)
+		}
+	}
+	base.Targets = append(targets, delta.Targets...)
+	base.Metrics = append(base.Metrics, delta.Metrics...)
+	for i, target := range delta.Targets {
+		if target.Metric != "kcal" {
+			continue
+		}
+		value, ok := protocolGoalEnergy(base, target, goals.Input{})
+		if !ok {
+			return goals.Doc{}, errors.New("explicit energy target cannot be resolved")
+		}
+		base.Targets[len(targets)+i].Value = goals.Value{Abs: &value}
+	}
+	for _, target := range base.Targets[len(targets):] {
+		if target.Metric != "kcal" {
+			continue
+		}
+		value := *target.Value.Abs
+		if period(target) == "week" {
+			value /= 7
+		}
+		base.Energy = &goals.Energy{Mode: "fixed", BaselineKcal: &value}
+		break
+	}
+	return base, nil
+}
+
+func protocolRequestedGoalsSentence(delta goals.Doc) string {
+	labels := []string{}
+	seen := map[string]bool{}
+	for _, target := range delta.Targets {
+		if seen[target.Metric] {
+			continue
+		}
+		seen[target.Metric] = true
+		for _, metric := range goals.FixedMetrics() {
+			if metric.ID == target.Metric {
+				labels = append(labels, metric.Label)
+			}
+		}
+		for _, metric := range delta.Metrics {
+			if metric.ID == target.Metric {
+				labels = append(labels, metric.Label)
+			}
+		}
+	}
+	if len(labels) == 0 {
+		return "Here is a starting point. Save it, or tell me what to change."
+	}
+	return "I used your requested targets for " + strings.Join(labels, ", ") + "."
+}
+
+// Numeric energy bounds are repaired only after every structural rule passes.
+func protocolCheckProposalStructure(doc goals.Doc) error {
+	adjustable := map[string]bool{}
+	finite := func(p *float64) bool { return p != nil && !math.IsNaN(*p) && !math.IsInf(*p, 0) }
+	if doc.Energy != nil && finite(doc.Energy.BaselineKcal) {
+		adjustable["energy.baseline_kcal"] = true
+	}
+	for i, target := range doc.Targets {
+		if target.Metric == "kcal" && finite(target.Value.Abs) {
+			adjustable[fmt.Sprintf("targets[%d].value.abs", i)] = true
+		}
+	}
+	issues, _ := goals.Validate(doc)
+	for _, issue := range issues {
+		if issue.Code == "bounds" && adjustable[issue.Path] {
+			continue
+		}
+		return fmt.Errorf("invalid document: %s: %s", issue.Path, issue.Message)
+	}
+	return nil
+}
+
+func (e *ProtocolExecutor) prepareGoalProposal(ctx context.Context, doc goals.Doc, raw json.RawMessage, revision *string, facts goals.Facts, message string, pasted bool, at time.Time) (*ProtocolGoalsProposal, string, string, error) {
+	if err := protocolCheckProposalStructure(doc); err != nil {
+		return nil, "", "", err
+	}
+	definitions, err := e.Service.local.db.ListMetricDefinitions(ctx)
+	if err != nil {
+		return nil, "", "", err
+	}
+	old := goals.Doc{Schema: goals.Schema}
+	for _, m := range definitions {
+		old.Metrics = append(old.Metrics, goals.Metric{ID: m.ID, Unit: m.Unit, Describe: m.Describe})
+	}
+	if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
+		return nil, "", "", errors.New("custom metric meaning changed")
+	}
+	input, err := e.Service.protocolGoalInput(ctx, doc, at)
+	if err != nil {
+		return nil, "", "", err
+	}
+	effective, err := e.Service.protocolEffectiveGoalFacts(ctx, facts, doc, at)
+	if err != nil {
+		return nil, "", "", err
+	}
+	date, _ := time.Parse("2006-01-02", input.Date)
+	line := protocolAdjustGoalEnergy(&doc, effective, input, message, pasted, date)
+	if issues, _ := goals.Validate(doc); len(issues) > 0 {
+		return nil, "", "", fmt.Errorf("invalid document: %s: %s", issues[0].Path, issues[0].Message)
+	}
+	if refusal, err := e.Service.protocolGoalsGuard(ctx, e.Service.local.db, doc, facts, message, pasted || line != "", input); err != nil || refusal != "" {
+		return nil, refusal, "", err
+	}
+	if line != "" {
+		raw, err = json.Marshal(doc)
+		if err != nil {
+			return nil, "", "", err
+		}
+	}
+	p := &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: revision, Document: raw, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now()}
+	return p, line, input.Date, nil
+}
+
+// Adjust proposals before display. Saves still check the exact displayed document.
+func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Input, message string, pasted bool, at time.Time) string {
+	complete := goals.Basis(facts).Complete
+	if !complete && !pasted {
+		if doc.Energy != nil && !goalHasNumber(message, *doc.Energy.BaselineKcal) {
+			return ""
+		}
+		for _, target := range doc.Targets {
+			if target.Metric == "kcal" {
+				value, ok := protocolGoalEnergy(*doc, target, input)
+				if !ok || !goalHasNumber(message, value) {
+					return ""
+				}
+			}
+		}
+	}
+	minimum := protocolGoalMinimum(*doc, facts, at)
+	lines := []string{}
+	seen := map[string]bool{}
+	clamp := func(value, low, high, days float64) float64 {
+		adjusted := math.Max(low, math.Min(high, value))
+		if adjusted == value {
+			return value
+		}
+		bound := "lowest"
+		if value > high {
+			bound = "highest"
+		}
+		line := fmt.Sprintf("The %s energy target I can propose for you is %.0f kcal per day. I used that.", bound, adjusted/days)
+		if !seen[line] {
+			lines = append(lines, line)
+			seen[line] = true
+		}
+		return adjusted
+	}
+	original := *doc
+	if doc.Energy != nil {
+		low := 800.0
+		if complete {
+			low = minimum
+		}
+		value := clamp(*doc.Energy.BaselineKcal, low, 6000, 1)
+		energy := *doc.Energy
+		energy.BaselineKcal = &value
+		doc.Energy = &energy
+	}
+	for i, target := range doc.Targets {
+		if target.Metric != "kcal" {
+			continue
+		}
+		value, ok := protocolGoalEnergy(*doc, target, input)
+		if !ok {
+			continue
+		}
+		days := 1.0
+		if target.Period == "week" {
+			days = 7
+		}
+		low := minimum * days
+		if !complete {
+			low = 0
+			if days == 1 && (target.Kind == "cap" || target.Kind == "range") {
+				low = minimum
+				if target.Kind == "range" {
+					tolerance := .1
+					if target.Tolerance != nil {
+						tolerance = *target.Tolerance
+					}
+					if value*(1+tolerance) >= minimum {
+						low = 0
+					}
+				}
+			}
+		}
+		high := 8000 * days
+		originalValue, _ := protocolGoalEnergy(original, target, input)
+		if original.Energy != nil && *original.Energy.BaselineKcal == originalValue/days {
+			high = 6000 * days
+		}
+		adjusted := clamp(value, low, high, days)
+		if adjusted != value {
+			doc.Targets[i].Value = goals.Value{Abs: &adjusted}
+		}
+	}
+	return strings.Join(lines, " ")
+}

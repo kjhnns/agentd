@@ -79,8 +79,11 @@ func TestProtocolRound20SafetyReplay(t *testing.T) {
 					raw, _ = json.Marshal(energy)
 					first := goalRun(t, h, "unsafe", string(raw), tr)
 					replay := goalRun(t, h, "unsafe", string(raw), tr)
-					if goalProposal(first) != nil || !bytes.Equal(first.LogJSON, replay.LogJSON) {
+					if (goalProposal(first) == nil) != minor || !bytes.Equal(first.LogJSON, replay.LogJSON) {
 						t.Fatal("unsafe proposal or replay")
+					}
+					if !minor {
+						round26CheckAdjustedProposal(t, goalProposal(first), goals.EnergyFloor(goals.Basis(facts)))
 					}
 					if minor && goalReply(first) != goalMinorReply {
 						t.Fatal(goalReply(first))

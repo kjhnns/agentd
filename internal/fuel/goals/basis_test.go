@@ -97,7 +97,7 @@ func TestTemplateHandComputed(t *testing.T) {
 			if *result.States[1].Target != tc.protein*80 || *result.States[2].Target != float64(int(*d.Energy.BaselineKcal*14/1000*10+.5))/10 {
 				t.Fatal(result)
 			}
-			if tc.kind == "range" && (*result.States[0].Low != 2550 || *result.States[0].High != 2820) {
+			if tc.kind == "range" && (*result.States[0].Low != 2551 || *result.States[0].High != 2819) {
 				t.Fatal(result)
 			}
 			if tc.aim == "health" && *d.Targets[3].Value.EnergyFrac != .1 {
@@ -146,7 +146,7 @@ func TestSummaryTargets(t *testing.T) {
 		{Target{Metric: "protein_g", Kind: "floor", Value: Value{PerKg: fp(1.6)}, Period: "week"}, "Protein: at least seven times 1.6 g per kg of reference weight per week."},
 		{Target{Metric: "fiber_g", Kind: "floor", Value: Value{Per1000Kcal: fp(14.0)}, When: &When{45}}, "Fibre: at least 14 g per 1000 kcal per day when workouts reach 45 minutes."},
 		{Target{Metric: "sat_fat_g", Kind: "cap", Value: Value{EnergyFrac: fp(.1)}}, "Saturated fat: at most 10% of energy per day."},
-		{Target{Metric: "kcal", Kind: "range", Value: Value{OfEnergy: fp(1.0)}}, "Energy: centred on 100% of energy per day with 10% tolerance."},
+		{Target{Metric: "kcal", Kind: "range", Value: Value{OfEnergy: fp(1.0)}}, "Energy: range unavailable (no energy)."},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			got := Summary(Doc{Schema: Schema, Targets: []Target{tc.target}})

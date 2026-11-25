@@ -195,8 +195,12 @@ func TestProtocolRound22WeightChronology(t *testing.T) {
 						t.Fatal("route replay changed")
 					}
 					allowed := goalProposal(first) != nil || goalReply(first) == "Goals saved."
-					if allowed != safe {
-						t.Fatalf("allowed=%t want=%t reply=%s", allowed, safe, goalReply(first))
+					adjusted := !safe && (route == "chat" || route == "paste")
+					if allowed != (safe || adjusted) {
+						t.Fatalf("allowed=%t want=%t reply=%s", allowed, safe || adjusted, goalReply(first))
+					}
+					if adjusted {
+						round26CheckAdjustedProposal(t, goalProposal(first), floor)
 					}
 				}
 			})

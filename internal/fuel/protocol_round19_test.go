@@ -230,6 +230,13 @@ func TestProtocolRound19EnergyWeights(t *testing.T) {
 			c := ProtocolGoalsContext{ContextID: "ctx", Draft: ProtocolGoalDraft{Facts: goals.Facts{WeightKG: gp(120.0)}}}
 			a := turnproto.GoalsAnswer{ContextID: c.ContextID, Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: raw})}}
 			r, err := e.checkGoalsAnswer(ctx, c, a, "UTC", true, h.clk.Now())
+			if tc.name == "logged overrides reference" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				round26CheckAdjustedProposal(t, r.Proposal, 1200)
+				return
+			}
 			if err != nil || (r.Proposal != nil) != tc.want {
 				t.Fatalf("proposal: %+v %v", r, err)
 			}

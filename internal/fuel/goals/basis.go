@@ -3,6 +3,8 @@ package goals
 import (
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -202,7 +204,7 @@ func Template(f Facts, b GoalBasis) Doc {
 		high := math.Round(b.TDEEKcal*1.05/10) * 10
 		centre := (low + high) / 2
 		target.Value.Abs = number(centre)
-		target.Tolerance = number((high - low) / (2 * centre))
+		target.Tolerance = number(math.Round((high-low)/(2*centre)*1000) / 1000)
 	}
 	protein := 1.2
 	if aim == "lose" || aim == "gain" || aim == "performance" {
@@ -220,18 +222,22 @@ func Summary(d Doc) []string {
 	out := []string{}
 	for _, t := range d.Targets {
 		m, _ := metricInfo(d, t.Metric)
+		unit := m.Unit
+		if unit == "count" {
+			unit = ""
+		}
 		v := ""
 		switch {
 		case t.Value.Abs != nil:
-			v = fmt.Sprintf("%g %s", *t.Value.Abs, m.Unit)
+			v = strings.TrimSpace(summaryNumber(*t.Value.Abs) + " " + unit)
 		case t.Value.PerKg != nil:
-			v = fmt.Sprintf("%g %s per kg of reference weight", *t.Value.PerKg, m.Unit)
+			v = strings.TrimSpace(summaryNumber(*t.Value.PerKg)+" "+unit) + " per kg of reference weight"
 		case t.Value.Per1000Kcal != nil:
-			v = fmt.Sprintf("%g %s per 1000 kcal", *t.Value.Per1000Kcal, m.Unit)
+			v = strings.TrimSpace(summaryNumber(*t.Value.Per1000Kcal)+" "+unit) + " per 1000 kcal"
 		case t.Value.EnergyFrac != nil:
-			v = fmt.Sprintf("%g%% of energy", *t.Value.EnergyFrac*100)
+			v = summaryNumber(*t.Value.EnergyFrac*100) + "% of energy"
 		case t.Value.OfEnergy != nil:
-			v = fmt.Sprintf("%g%% of energy", *t.Value.OfEnergy*100)
+			v = summaryNumber(*t.Value.OfEnergy*100) + "% of energy"
 		}
 		if period(t) == "week" && t.Value.Abs == nil {
 			v = "seven times " + v
@@ -243,7 +249,17 @@ func Summary(d Doc) []string {
 			if t.Tolerance != nil {
 				tol = *t.Tolerance
 			}
-			line += fmt.Sprintf(" with %g%% tolerance", tol*100)
+			value, _, reason := ResolveTarget(d, t, Input{})
+			if value == nil {
+				line = fmt.Sprintf("%s: range unavailable (%s)", m.Label, strings.ReplaceAll(reason, "_", " "))
+			} else {
+				low, high := *value*(1-tol), *value*(1+tol)
+				if t.Metric == "kcal" {
+					low, high = math.Round(low/10)*10, math.Round(high/10)*10
+				}
+				bounds := strings.TrimSpace(summaryNumber(low) + " and " + summaryNumber(high) + " " + unit)
+				line = fmt.Sprintf("%s: between %s per %s", m.Label, bounds, period(t))
+			}
 		}
 		if t.When != nil {
 			line += fmt.Sprintf(" when workouts reach %d minutes", t.When.WorkoutMinutesMin)
@@ -251,4 +267,8 @@ func Summary(d Doc) []string {
 		out = append(out, line+".")
 	}
 	return out
+}
+
+func summaryNumber(value float64) string {
+	return strconv.FormatFloat(math.Round(value*10)/10, 'f', -1, 64)
 }

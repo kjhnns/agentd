@@ -183,8 +183,12 @@ func TestProtocolRound23CalendarCallers(t *testing.T) {
 						result := round23Execute(t, h, "decision", message, "Asia/Tokyo", tr)
 						r := result.Receipt.Goals
 						allowed := r.Proposal != nil || r.Save != nil
-						if allowed != safe {
-							t.Fatalf("allowed=%t want=%t reply=%s", allowed, safe, r.Reply)
+						adjusted := !safe && (route == "chat" || route == "paste")
+						if allowed != (safe || adjusted) {
+							t.Fatalf("allowed=%t want=%t reply=%s", allowed, safe || adjusted, r.Reply)
+						}
+						if adjusted {
+							round26CheckAdjustedProposal(t, r.Proposal, value+10)
 						}
 						if allowed && r.DecisionDate != date {
 							t.Fatalf("receipt date=%s want=%s", r.DecisionDate, date)

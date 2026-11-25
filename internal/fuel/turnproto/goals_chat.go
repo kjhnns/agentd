@@ -51,7 +51,7 @@ func GoalsSchema() map[string]any {
 		"operations": array(fields{"anyOf": []any{
 			op("goal_facts", obj(fields{"facts": facts})),
 			op("ask", obj(fields{"fact": enum("aim", "sex", "age_years", "height_cm", "weight_kg", "activity", "pace"), "question": str(500)})),
-			op("propose_goals", obj(fields{"base_revision": nullable(str(128)), "document": goalsSchema()})),
+			op("propose_goals", obj(fields{"base_revision": nullable(str(128)), "document": goalsProposalSchema()})),
 			op("accept_proposal", obj(fields{"proposal_id": str(128)})),
 		}}, 0, 3),
 	})
@@ -77,4 +77,12 @@ func DecodeGoals(raw []byte) (GoalsAnswer, error) {
 		}
 	}
 	return a, nil
+}
+
+// Goals chat accepts energy numbers for code to clamp before proposing them.
+func goalsProposalSchema() fields {
+	schema := goalsSchema()
+	energy := schema["properties"].(fields)["energy"].(fields)
+	energy["properties"].(fields)["baseline_kcal"] = number(0, 7000000)
+	return schema
 }

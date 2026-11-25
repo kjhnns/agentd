@@ -3,6 +3,7 @@ package turnproto
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -67,5 +68,20 @@ func TestGoalsFactsWire(t *testing.T) {
 				t.Fatal("decline lost")
 			}
 		})
+	}
+}
+
+func TestRound26EnergySchemaBounds(t *testing.T) {
+	for _, value := range []float64{0, 900, 6000, 9000} {
+		goalsDoc := goalsProposalSchema()
+		foodDoc := goalsSchema()
+		chat := goalsDoc["properties"].(fields)["energy"].(fields)["properties"].(fields)["baseline_kcal"].(fields)
+		food := foodDoc["properties"].(fields)["energy"].(fields)["properties"].(fields)["baseline_kcal"].(fields)
+		if err := check(json.Number(strconv.FormatFloat(value, 'f', -1, 64)), chat, fields{}, "baseline"); err != nil {
+			t.Fatal(value, err)
+		}
+		if err := check(json.Number(strconv.FormatFloat(value, 'f', -1, 64)), food, fields{}, "baseline"); (err == nil) != (value >= 800 && value <= 6000) {
+			t.Fatal("food schema changed", value, err)
+		}
 	}
 }
