@@ -438,3 +438,122 @@ func TestAccountTranscriptionScratchCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexQueueDoesNotHoldModelSlot(t *testing.T) {
+	for _, adapter := range []string{"legacy", "transport", "optimized"} {
+		t.Run(adapter, func(t *testing.T) {
+			bin, home := fakeCodex(t, `printf '{}' > "$output"`)
+			c := newTestCodex(t, bin, home, "test", "")
+			c.pacer.closeFor(time.Second)
+			slots := make(chan struct{}, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				if adapter == "legacy" {
+					_, err := (slotModel{Model: c, slots: slots}).Estimate(ctx, ModelInput{})
+					done <- err
+					return
+				}
+				var tr Transport = &CodexTransport{codex: c}
+				if adapter == "optimized" {
+					tr = &ProtocolOptimizedTransport{Transport: tr}
+				}
+				_, _, err := (slotTransport{Transport: tr, slots: slots}).Call(ctx, transportTestRequest())
+				done <- err
+			}()
+			waitCodexQueue(t, c.pacer, 1)
+			if len(slots) != 0 {
+				t.Fatal("queued call holds a model slot")
+			}
+			if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline: %v", err)
+			}
+			if len(slots) != 0 {
+				t.Fatal("slot leaked")
+			}
+		})
+	}
+}
+
+func TestCodexSharedBudgetAcrossAdapters(t *testing.T) {
+	for _, first := range []string{"legacy", "transport"} {
+		t.Run(first, func(t *testing.T) {
+			bin, home := fakeCodex(t, `echo call >> "$HOME/calls"; printf '{}' > "$output"`)
+			a := newTestCodex(t, bin, home, "test", "")
+			b := newTestCodex(t, bin, home, "test", "")
+			a.pacer = newCodexPacer(1, time.Second, time.Second)
+			b.pacer = a.pacer
+			if first == "legacy" {
+				_, _ = a.Estimate(context.Background(), ModelInput{})
+			} else {
+				_, _, _ = (&CodexTransport{codex: a}).Call(context.Background(), transportTestRequest())
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			var err error
+			if first == "legacy" {
+				_, _, err = (&CodexTransport{codex: b}).Call(ctx, transportTestRequest())
+			} else {
+				_, err = b.Estimate(ctx, ModelInput{})
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("shared budget: %v", err)
+			}
+			if got := string(codexTestRead(t, filepath.Join(home, "calls"))); got != "call\n" {
+				t.Fatalf("extra call: %q", got)
+			}
+		})
+	}
+}
+
+func TestCodexCooldownWhileWaitingForSlot(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprint(fallback), func(t *testing.T) {
+			bin, home := fakeCodex(t, `printf '{}' > "$output"`)
+			c := newTestCodex(t, bin, home, "test", "")
+			slots := make(chan struct{}, 1)
+			slots <- struct{}{}
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), codexSlotsKey{}, slots), 100*time.Millisecond)
+			defer cancel()
+			fallbackAt := time.Time{}
+			if fallback {
+				fallbackAt = time.Now().Add(50 * time.Millisecond)
+			}
+			done := make(chan error, 1)
+			go func() {
+				release, err := c.acquire(ctx, fallbackAt)
+				if release != nil {
+					release()
+				}
+				done <- err
+			}()
+			deadline := time.Now().Add(time.Second)
+			for {
+				c.pacer.mu.Lock()
+				consumed := c.pacer.tokens < 5
+				c.pacer.mu.Unlock()
+				if consumed {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("permit not acquired")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			c.pacer.closeFor(time.Second)
+			<-slots
+			err := <-done
+			want := error(context.DeadlineExceeded)
+			if fallback {
+				want = errCodexFallback
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("cooldown bypassed: %v", err)
+			}
+			if len(slots) != 0 {
+				t.Fatal("slot leaked")
+			}
+		})
+	}
+}

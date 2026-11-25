@@ -225,6 +225,10 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 	}
 	logBudget, _ := time.ParseDuration(cfg.LogBudget)
 	modelTimeout, _ := time.ParseDuration(cfg.ModelTimeout)
+	if cfg.ModelProvider == "codex" {
+		// Codex applies its text or photo deadline inside the shared queue.
+		modelTimeout = logBudget
+	}
 	var chat fuel.Model
 	if cfg.ModelChat != "" || cfg.ModelChatEffort != "" {
 		cm := cfg.ModelChat

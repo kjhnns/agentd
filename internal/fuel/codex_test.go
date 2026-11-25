@@ -74,18 +74,19 @@ func TestCodexEstimate(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want, errText, exit string
 	}{
-		{"success", `printf ' {"text":"PRIVATE-ANSWER"}\n' > "$output"`, `{"text":"PRIVATE-ANSWER"}`, "", "exit status 0"},
-		{"empty_object", `printf '{}' > "$output"`, `{}`, "", "exit status 0"},
-		{"nonzero", `printf '{}' > "$output"; echo PRIVATE-STDERR >&2; echo PRIVATE-STDOUT; exit 7`, "", "execution failed", "exit status 7"},
-		{"missing_output", `printf '{}'`, "", "read output", "exit status 0"},
-		{"array", `printf '[]' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"null", `printf 'null' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"string", `printf '"PRIVATE-ANSWER"' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"number", `printf '42' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"bool", `printf 'true' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"invalid", `printf '{PRIVATE-ANSWER' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"trailing", `printf '{} {}' > "$output"`, "", "not a JSON object", "exit status 0"},
-		{"empty", `: > "$output"`, "", "not a JSON object", "exit status 0"},
+		{"success", `printf ' {"text":"PRIVATE-ANSWER"}\n' > "$output"`, `{"text":"PRIVATE-ANSWER"}`, "", "0"},
+		{"empty_object", `printf '{}' > "$output"`, `{}`, "", "0"},
+		{"large_stdout", `head -c 4194305 /dev/zero; printf '{}' > "$output"`, `{}`, "", "0"},
+		{"nonzero", `printf '{}' > "$output"; echo PRIVATE-STDERR >&2; echo PRIVATE-STDOUT; exit 7`, "", "failed", "7"},
+		{"missing_output", `printf '{}'`, "", "failed", "0"},
+		{"array", `printf '[]' > "$output"`, "", "failed", "0"},
+		{"null", `printf 'null' > "$output"`, "", "failed", "0"},
+		{"string", `printf '"PRIVATE-ANSWER"' > "$output"`, "", "failed", "0"},
+		{"number", `printf '42' > "$output"`, "", "failed", "0"},
+		{"bool", `printf 'true' > "$output"`, "", "failed", "0"},
+		{"invalid", `printf '{PRIVATE-ANSWER' > "$output"`, "", "failed", "0"},
+		{"trailing", `printf '{} {}' > "$output"`, "", "failed", "0"},
+		{"empty", `: > "$output"`, "", "failed", "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin, home := fakeCodex(t, tc.body)
@@ -103,7 +104,7 @@ func TestCodexEstimate(t *testing.T) {
 				t.Fatalf("got %s, %v; want %s", raw, err, tc.errText)
 			}
 			line := logs.String()
-			if strings.Count(line, "\n") != 1 || !strings.Contains(line, "duration=") || !strings.Contains(line, "exit="+tc.exit) || !strings.Contains(line, "photos=1") {
+			if strings.Count(line, "\n") != 1 || !strings.Contains(line, "duration=") || !strings.Contains(line, "exit="+tc.exit) {
 				t.Fatalf("unexpected log: %s", line)
 			}
 			for _, secret := range []string{"PRIVATE-PROMPT", "PRIVATE-ANSWER", "PRIVATE-STDERR", "PRIVATE-STDOUT"} {
@@ -148,6 +149,16 @@ func TestCodexInvocation(t *testing.T) {
 			want := []string{"exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
 				"--skip-git-repo-check", "-s", "read-only", "-C", work, "-m", "test-model",
 				"-c", "web_search=disabled"}
+			want = append(want,
+				"-c", `model_provider="fuel_transport"`,
+				"-c", `model_providers.fuel_transport.name="Fuel single call"`,
+				"-c", `model_providers.fuel_transport.base_url="https://chatgpt.com/backend-api/codex"`,
+				"-c", `model_providers.fuel_transport.wire_api="responses"`,
+				"-c", "model_providers.fuel_transport.requires_openai_auth=true",
+				"-c", "model_providers.fuel_transport.request_max_retries=0",
+				"-c", "model_providers.fuel_transport.stream_max_retries=0",
+				"-c", "model_providers.fuel_transport.stream_idle_timeout_ms=5000",
+				"-c", "model_providers.fuel_transport.supports_websockets=false")
 			if tc.effort != "" {
 				want = append(want, "-c", "model_reasoning_effort="+strconv.Quote(tc.effort))
 			}
@@ -294,7 +305,7 @@ func TestCodexBeforeStart(t *testing.T) {
 			if raw, err := c.Estimate(ctx, ModelInput{}); err == nil || raw != nil {
 				t.Fatalf("got %s, %v", raw, err)
 			}
-			if strings.Count(logs.String(), "\n") != 1 || !strings.Contains(logs.String(), "exit=not_started photos=0") {
+			if strings.Count(logs.String(), "\n") != 1 || !strings.Contains(logs.String(), "exit=-1") {
 				t.Fatalf("unexpected log: %s", logs.String())
 			}
 		})
@@ -565,6 +576,7 @@ func newTestCodex(t *testing.T, bin, home, model, effort string) *Codex {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.pacer = newCodexPacer(5, 30*time.Second, 60*time.Second)
 	return c
 }
 
@@ -622,5 +634,350 @@ func TestCodexModelGate(t *testing.T) {
 		if err := checkCodexModel(model); err == nil || !strings.Contains(err.Error(), "TestCodexToolInventory") {
 			t.Fatalf("model %q: %v", model, err)
 		}
+	}
+}
+
+func TestCodexLoadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, class string
+		deadline          time.Duration
+	}{
+		{"rate_stderr", `echo 'ERROR: exceeded retry limit, last status: 429 Too Many Requests' >&2; exit 1`, "rate_limited", 0},
+		{"usage_stdout", `echo 'usage limit reached'; exit 1`, "rate_limited", 0},
+		{"rate_event", `printf '%s\n' '{"type":"error","message":"HTTP 429"}'; printf '{}' > "$output"`, "rate_limited", 0},
+		{"rate_answer", `echo 'HTTP 429' > "$output"`, "rate_limited", 0},
+		{"deadline", `sleep 30`, "timeout", 80 * time.Millisecond},
+		{"login", `echo 'not logged in' >&2; exit 1`, "auth", 0},
+		{"401", `echo 'HTTP 401' >&2; exit 1`, "auth", 0},
+		{"403", `echo '403 Forbidden' >&2; exit 1`, "auth", 0},
+		{"500", `echo 'HTTP 500' >&2; exit 1`, "unavailable", 0},
+		{"503", `echo 'HTTP 503' >&2; exit 1`, "unavailable", 0},
+		{"network", `echo 'network connection reset' >&2; exit 1`, "unavailable", 0},
+		{"unknown", `echo 'PRIVATE-PROMPT /home/private/file sk-secret abcDEF123456 failed 731' >&2; exit 7`, "failed", 0},
+	} {
+		for _, adapter := range []string{"legacy", "transport"} {
+			if adapter == "legacy" && tc.name == "rate_event" {
+				continue
+			}
+			t.Run(tc.name+"/"+adapter, func(t *testing.T) {
+				bin, home := fakeCodex(t, tc.body)
+				c := newTestCodex(t, bin, home, "test", "")
+				if tc.deadline != 0 {
+					c.timeout = tc.deadline
+				}
+				var logs bytes.Buffer
+				old := log.Writer()
+				log.SetOutput(&logs)
+				defer log.SetOutput(old)
+				start := time.Now()
+				var err error
+				if adapter == "legacy" {
+					_, err = c.Estimate(context.Background(), ModelInput{Text: "PRIVATE-PROMPT"})
+				} else {
+					_, _, err = (&CodexTransport{codex: c}).Call(context.Background(), transportTestRequest())
+				}
+				elapsed := time.Since(start)
+				var failure *CodexFailure
+				if !errors.As(err, &failure) || failure.Class != tc.class || failure.DurationMS <= 0 {
+					t.Fatalf("failure: %#v (%v)", failure, err)
+				}
+				if elapsed > 5*time.Second {
+					t.Fatalf("slow failure: %s", elapsed)
+				}
+				if strings.Count(logs.String(), "\n") != 1 || !strings.Contains(logs.String(), "class="+tc.class) || !strings.Contains(logs.String(), "queue=0 oldest_wait=0s") {
+					t.Fatalf("logs: %s", logs.String())
+				}
+				stored, _ := json.Marshal(failure)
+				for _, secret := range []string{"PRIVATE-PROMPT", "/home/private/file", "sk-secret", "abcDEF123456"} {
+					if strings.Contains(logs.String()+string(stored)+err.Error(), secret) {
+						t.Fatalf("leaked %s", secret)
+					}
+				}
+				if tc.name == "unknown" && (!strings.Contains(failure.Detail, "731") || failure.ExitCode != 7) {
+					t.Fatalf("diagnostics: %+v", failure)
+				}
+				t.Logf("fake binary elapsed=%s class=%s exit=%d", elapsed, failure.Class, failure.ExitCode)
+			})
+		}
+	}
+}
+
+func TestCodexSafeDetail(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{"earlier secret\nERROR: failed 429", "ERROR: failed 429"},
+		{"failed /srv/file C:\\secret\\file ./file ../file ~/file file.json 731", "failed [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] 731"},
+		{"failed https://private/token sk-secret token=value eyJhbGciOiJIUzI1NiJ9.abc.def 731", "failed [redacted] [redacted] [redacted] [redacted] 731"},
+		{strings.Repeat("x", 120) + " 731", "[redacted]"},
+		{"failed 12345678901234567890", "failed 12345678901234567890"},
+		{"", ""},
+		{"PRIVATE-PROMPT PRIVATE-ANSWER PRIVATE-STDERR", "[redacted] [redacted] [redacted]"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			want := []rune(tc.want)
+			if len(want) > 120 {
+				want = want[:120]
+			}
+			if got := codexSafeDetail([]byte(tc.line)); got != string(want) {
+				t.Fatalf("got %q want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestCodexLoadConfig(t *testing.T) {
+	for _, tc := range []struct {
+		setting string
+		valid   bool
+	}{
+		{"", true},
+		{`codex_call_timeout = "12s"`, true},
+		{`codex_call_timeout = "0s"`, false},
+		{`codex_call_timeout = "bad"`, false},
+		{`codex_rate_calls = 0`, false},
+		{`codex_rate_calls = -1`, false},
+		{`codex_rate_calls = 3`, true},
+		{`codex_rate_window = "0s"`, false},
+		{`codex_rate_window = "1m"`, true},
+		{`codex_rate_cooldown = "-1s"`, false},
+		{`codex_rate_cooldown = "2m"`, true},
+		{`model_fallback_provider = "openai"`, false},
+		{`model_fallback_provider = "other"`, false},
+		{"model_provider = \"codex\"\ncodex_experimental = true\ncodex_home = \"/srv/codex\"\nmodel_fallback_provider = \"openai\"\nmodel_key = \"test-key\"", true},
+		{"model_provider = \"codex\"\ncodex_experimental = true\ncodex_home = \"/srv/codex\"\nmodel_fallback_provider = \"openai\"", false},
+	} {
+		t.Run(tc.setting, func(t *testing.T) {
+			_, err := ParseDaemonConfig([]byte(tc.setting))
+			if (err == nil) != tc.valid {
+				t.Fatalf("config: %v", err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		timeout time.Duration
+		photos  bool
+		want    time.Duration
+	}{
+		{0, false, 45 * time.Second}, {0, true, 75 * time.Second}, {12 * time.Second, false, 12 * time.Second}, {12 * time.Second, true, 12 * time.Second},
+	} {
+		if got := (&Codex{timeout: tc.timeout}).callTimeout(tc.photos); got != tc.want {
+			t.Fatalf("timeout: %s", got)
+		}
+	}
+	a, err := processCodexPacer(DefaultDaemonConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := processCodexPacer(DefaultDaemonConfig())
+	if err != nil || a != b {
+		t.Fatal("bucket is not process-wide")
+	}
+	cfg := DefaultDaemonConfig()
+	cfg.CodexRateCalls++
+	if _, err := processCodexPacer(cfg); err == nil {
+		t.Fatal("conflicting rate accepted")
+	}
+}
+
+func waitCodexQueue(t *testing.T, p *codexPacer, count int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		n, _ := p.status()
+		if n == count {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue=%d, want %d", n, count)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCodexBucketOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		accounts, want []string
+	}{
+		{"fifo", []string{"a", "a", "a"}, []string{"a0", "a1", "a2"}},
+		{"last_account", []string{"a", "a", "b"}, []string{"b2", "a0", "a1"}},
+		{"fair", []string{"a", "a", "a", "b", "b"}, []string{"a0", "b3", "a1", "b4", "a2"}},
+		{"three_accounts", []string{"a", "a", "b", "b", "c", "c"}, []string{"a0", "b2", "c4", "a1", "b3", "c5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newCodexPacer(1, 30*time.Millisecond, time.Second)
+			if tc.name == "last_account" {
+				if err := p.wait(WithPrincipal(context.Background(), Principal{AccountID: "a"}), time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p.closeFor(150 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			got := make(chan string, len(tc.accounts))
+			for i, a := range tc.accounts {
+				go func(i int, a string) {
+					err := p.wait(WithPrincipal(ctx, Principal{AccountID: a}), time.Time{})
+					if err != nil {
+						got <- err.Error()
+					} else {
+						got <- fmt.Sprintf("%s%d", a, i)
+					}
+				}(i, a)
+				waitCodexQueue(t, p, i+1)
+			}
+			n, oldest := p.status()
+			if n != len(tc.accounts) || oldest <= 0 {
+				t.Fatalf("status=%d,%s", n, oldest)
+			}
+			for _, want := range tc.want {
+				if v := <-got; v != want {
+					t.Fatalf("order got %s want %s", v, want)
+				}
+			}
+			waitCodexQueue(t, p, 0)
+		})
+	}
+}
+
+func TestCodexBucketDeadlineAndCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		cooldown, timeout time.Duration
+		want              error
+	}{
+		{"refill", 0, 200 * time.Millisecond, nil},
+		{"deadline", 0, 10 * time.Millisecond, context.DeadlineExceeded},
+		{"cooldown", 80 * time.Millisecond, 200 * time.Millisecond, nil},
+		{"cooldown_deadline", time.Second, 20 * time.Millisecond, context.DeadlineExceeded},
+		{"cancel", 0, time.Second, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newCodexPacer(2, 100*time.Millisecond, time.Second)
+			for i := 0; i < 2; i++ {
+				if err := p.wait(context.Background(), time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cooldown > 0 {
+				p.closeFor(tc.cooldown)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+			if tc.name == "cancel" {
+				cancel()
+			}
+			start := time.Now()
+			err := p.wait(ctx, time.Time{})
+			elapsed := time.Since(start)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("wait: %v", err)
+			}
+			if tc.want == nil {
+				min := 45 * time.Millisecond
+				if tc.cooldown > 0 {
+					min = tc.cooldown
+				}
+				if elapsed < min {
+					t.Fatalf("early permit: %s", elapsed)
+				}
+			}
+			if n, _ := p.status(); n != 0 {
+				t.Fatalf("waiter leaked: %d", n)
+			}
+			t.Logf("wait=%s", elapsed)
+		})
+	}
+}
+
+func TestCodexRetryAfter(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		line string
+		want time.Duration
+	}{
+		{"Retry-After: 17", 17 * time.Second},
+		{`{"retry_after":3}`, 3 * time.Second},
+		{"Retry-After: 0", 0},
+		{"Retry-After: Wed, 25 Nov 2026 12:01:00 GMT", time.Minute},
+		{"Retry-After: Wed, 25 Nov 2026 11:59:00 GMT", 0},
+		{"Retry-After: nope", -1},
+		{"Retry-After: -2", -1},
+		{"Retry-After: 999999999999999999999999", -1},
+		{"no header", -1},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			if got := codexRetryDelay(tc.line, now); got != tc.want {
+				t.Fatalf("got %s want %s", got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		body string
+		want time.Duration
+	}{
+		{`echo 'HTTP 429' >&2; exit 1`, time.Second},
+		{`echo 'HTTP 429' >&2; echo 'Retry-After: 2'; exit 1`, 2 * time.Second},
+		{`echo 'HTTP 429' >&2; echo 'Retry-After: 0' >&2; exit 1`, 0},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			bin, home := fakeCodex(t, tc.body)
+			c := newTestCodex(t, bin, home, "test", "")
+			c.pacer = newCodexPacer(5, time.Second, time.Second)
+			_, _, err := (&CodexTransport{codex: c}).Call(context.Background(), transportTestRequest())
+			if err == nil {
+				t.Fatal("missing failure")
+			}
+			left := time.Until(c.pacer.closedUntil)
+			if left > tc.want || left < tc.want-100*time.Millisecond {
+				t.Fatalf("cooldown=%s want %s", left, tc.want)
+			}
+		})
+	}
+}
+
+func TestCodexDiagnosticTail(t *testing.T) {
+	for _, tc := range []struct{ prefix, class string }{
+		{"HTTP 429\n", "rate_limited"}, {"HTTP 401\n", "auth"}, {"HTTP 503\n", "unavailable"},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			var b codexDiagnosticBuffer
+			_, _ = b.Write([]byte(tc.prefix[:5]))
+			_, _ = b.Write([]byte(tc.prefix[5:]))
+			_, _ = b.Write([]byte(strings.Repeat("private ", 10000)))
+			if len(b.Bytes()) > 16<<10 {
+				t.Fatal("unbounded tail")
+			}
+			failure := codexFailure(errors.New("failed"), nil, 1, time.Second, b.Bytes(), b.signals())
+			if failure.Class != tc.class {
+				t.Fatalf("lost early status: %s", failure.Class)
+			}
+		})
+	}
+}
+
+func TestCodexFastFailureSettings(t *testing.T) {
+	for _, adapter := range []string{"legacy", "transport"} {
+		t.Run(adapter, func(t *testing.T) {
+			bin, home := fakeCodex(t, `for setting in request_max_retries=0 stream_max_retries=0 stream_idle_timeout_ms=5000; do
+    grep -aq "model_providers.fuel_transport.$setting" "$HOME/args" || sleep 30
+done
+echo 'HTTP 429' >&2
+exit 1`)
+			c := newTestCodex(t, bin, home, "test", "")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			start := time.Now()
+			var err error
+			if adapter == "legacy" {
+				_, err = c.Estimate(ctx, ModelInput{})
+			} else {
+				_, _, err = (&CodexTransport{codex: c}).Call(ctx, transportTestRequest())
+			}
+			var failure *CodexFailure
+			if !errors.As(err, &failure) || failure.Class != "rate_limited" {
+				t.Fatalf("fast failure: %v", err)
+			}
+			t.Logf("fake binary fast failure=%s", time.Since(start))
+		})
 	}
 }

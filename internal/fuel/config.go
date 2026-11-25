@@ -69,6 +69,12 @@ type DaemonConfig struct {
 	ModelBaseURL        string
 	CodexBin            string
 	CodexHome           string
+	// Empty selects 45s for text and 75s for photos.
+	CodexCallTimeout      string
+	CodexRateCalls        int
+	CodexRateWindow       string
+	CodexRateCooldown     string
+	ModelFallbackProvider string
 
 	CodexExperimental bool
 	// ModelChat / ModelChatEffort: the model for non-log intents (spec 17
@@ -138,6 +144,7 @@ func DefaultDaemonConfig() DaemonConfig {
 
 		Signup: "closed", QuotaTurnsDay: 60, QuotaPhotoTurnsDay: 30,
 		ModelSlots: 4, ServicesMaxOpen: 50, ServiceIdle: "30m",
+		CodexRateCalls: 5, CodexRateWindow: "30s", CodexRateCooldown: "60s",
 
 		Listen:          "100.120.65.8:8796",
 		VariablesURL:    "https://app.logvariables.com/api/ext",
@@ -231,7 +238,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			*b = v
 			continue
 		}
-		if dst := map[string]*int{"site_backup_days": &c.SiteBackupDays, "quota_turns_day": &c.QuotaTurnsDay, "quota_photo_turns_day": &c.QuotaPhotoTurnsDay, "model_slots": &c.ModelSlots, "services_max_open": &c.ServicesMaxOpen}[key]; dst != nil {
+		if dst := map[string]*int{"codex_rate_calls": &c.CodexRateCalls, "site_backup_days": &c.SiteBackupDays, "quota_turns_day": &c.QuotaTurnsDay, "quota_photo_turns_day": &c.QuotaPhotoTurnsDay, "model_slots": &c.ModelSlots, "services_max_open": &c.ServicesMaxOpen}[key]; dst != nil {
 			v, err := strconv.Atoi(raw)
 			if err != nil {
 				return c, fmt.Errorf("line %d: %s expects an integer", n, key)
@@ -268,6 +275,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			"bp_var": &c.BPVar, "symptom_var": &c.SymptomVar,
 			"model_provider": &c.ModelProvider, "model": &c.Model, "model_key": &c.ModelKey,
 			"model_effort": &c.ModelEffort, "protocol_debug_dir": &c.ProtocolDebugDir, "protocol_effort_text": &c.ProtocolEffortText, "protocol_effort_photo": &c.ProtocolEffortPhoto, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
+			"codex_call_timeout": &c.CodexCallTimeout, "codex_rate_window": &c.CodexRateWindow, "codex_rate_cooldown": &c.CodexRateCooldown, "model_fallback_provider": &c.ModelFallbackProvider,
 			"model_base_url": &c.ModelBaseURL, "codex_bin": &c.CodexBin, "codex_home": &c.CodexHome,
 			"log_budget": &c.LogBudget, "model_timeout": &c.ModelTimeout,
 			"whisper_key":   &c.WhisperKey,
@@ -393,6 +401,20 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 	}
 	if c.ModelProvider != "openai" && c.ModelProvider != "codex" {
 		return c, fmt.Errorf("model_provider %q is not supported (openai, codex)", c.ModelProvider)
+	}
+	if c.ModelFallbackProvider != "" && (c.ModelFallbackProvider != "openai" || c.ModelProvider != "codex" || ResolveSecret(c.ModelKey) == "") {
+		return c, errors.New("model_fallback_provider requires codex, openai and a model_key")
+	}
+	if c.CodexRateCalls < 1 {
+		return c, errors.New("codex_rate_calls must be positive")
+	}
+	for key, value := range map[string]string{"codex_call_timeout": c.CodexCallTimeout, "codex_rate_window": c.CodexRateWindow, "codex_rate_cooldown": c.CodexRateCooldown} {
+		if key == "codex_call_timeout" && value == "" {
+			continue
+		}
+		if d, err := time.ParseDuration(value); err != nil || d <= 0 {
+			return c, fmt.Errorf("%s must be a positive duration", key)
+		}
 	}
 	if c.ModelProvider == "codex" {
 		if !c.CodexExperimental {

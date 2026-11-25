@@ -1398,3 +1398,72 @@ func TestRunProtocolTurnRechecksGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolCodexStoredFailure(t *testing.T) {
+	for _, class := range []string{"rate_limited", "timeout", "auth", "unavailable", "failed"} {
+		t.Run(class, func(t *testing.T) {
+			h, e := executorHarness(t)
+			failure := &CodexFailure{Class: class, ExitCode: 7, DurationMS: 123, err: errors.New("internal error")}
+			e.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+				return nil, TransportUsage{}, failure
+			})
+			out, err := e.Execute(context.Background(), executorRequest(h, "codex-"+class, "a meal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.State != sqlstore.TurnFailed || out.Failure.Code != class || out.Failure.Transport == nil || out.Failure.Transport.ExitCode != 7 || out.Failure.Transport.DurationMS != 123 {
+				t.Fatalf("failure: %+v", out)
+			}
+			saved, err := e.Store.GetTurn(context.Background(), out.TurnID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(saved.Failure), "internal error") || strings.Contains(string(saved.Failure), "a meal") {
+				t.Fatalf("unsafe failure: %s", saved.Failure)
+			}
+			replayed, err := e.Execute(context.Background(), executorRequest(h, "codex-"+class, "a meal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !replayed.Replay || replayed.Failure.Code != class {
+				t.Fatal("failure did not replay")
+			}
+		})
+	}
+}
+
+func TestProtocolCodexQueueStaysPending(t *testing.T) {
+	for _, adapter := range []string{"plain", "optimized"} {
+		t.Run(adapter, func(t *testing.T) {
+			h, e := executorHarness(t)
+			bin, home := fakeCodex(t, `echo 'HTTP 429' >&2; exit 1`)
+			c := newTestCodex(t, bin, home, "test", "")
+			c.pacer.closeFor(200 * time.Millisecond)
+			e.Transport = &CodexTransport{codex: c}
+			if adapter == "optimized" {
+				e.Transport = &ProtocolOptimizedTransport{Transport: e.Transport}
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := e.Execute(context.Background(), executorRequest(h, "queued-"+adapter, "a meal"))
+				done <- err
+			}()
+			waitCodexQueue(t, c.pacer, 1)
+			turns, err := e.Store.(*sqlstore.Store).ListAcceptedTurns(context.Background())
+			if err != nil || len(turns) != 1 {
+				t.Fatalf("accepted=%d error=%v", len(turns), err)
+			}
+			result, err := protocolStoredResult(turns[0], true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := e.protocolTurnResponse(context.Background(), result)
+			if err != nil || response.HTTPStatus != 202 || response.Log.Status != StatusPending {
+				t.Fatalf("pending: %+v error=%v", response, err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

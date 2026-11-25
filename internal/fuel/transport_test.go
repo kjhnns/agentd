@@ -167,6 +167,7 @@ func TestOpenAITransportResponses(t *testing.T) {
 				t.Fatalf("calls=%d usage=%+v err=%v (%T)", calls, usage, err, err)
 			}
 			usage.Duration = 0
+			usage.Provider = ""
 			if usage != tc.want {
 				t.Fatalf("usage=%+v want=%+v", usage, tc.want)
 			}
@@ -243,6 +244,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"test"}' '{"type":"turn.comp
 				t.Fatalf("raw=%s usage=%+v err=%v (%T)", raw, usage, err, err)
 			}
 			usage.Duration = 0
+			usage.Provider = ""
 			if usage != tc.want {
 				t.Fatalf("usage=%+v want=%+v", usage, tc.want)
 			}
@@ -437,6 +439,177 @@ func TestCodexTransportExitStatus(t *testing.T) {
 			var status *TransportStatusError
 			if raw != nil || !errors.As(err, &status) || status.ExitCode != tc.exitCode || status.Unwrap() == nil {
 				t.Fatalf("raw=%s err=%v", raw, err)
+			}
+		})
+	}
+}
+
+func TestCodexFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, body               string
+		enabled, queued, failAPI bool
+		wantAPI                  int
+		wantClass                string
+	}{
+		{"off", `echo 'HTTP 429' >&2; exit 1`, false, false, false, 0, "rate_limited"},
+		{"on", `echo 'HTTP 429' >&2; exit 1`, true, false, false, 1, ""},
+		{"queue", `exit 99`, true, true, false, 1, ""},
+		{"queue_off", `exit 99`, false, true, false, 0, "timeout"},
+		{"auth_no_fallback", `echo 'HTTP 401' >&2; exit 1`, true, false, false, 0, "auth"},
+		{"fallback_fails", `echo 'HTTP 429' >&2; exit 1`, true, false, true, 1, "rate_limited"},
+		{"queue_fallback_fails", `exit 99`, true, true, true, 1, "unavailable"},
+		{"primary_success", `printf '{}' > "$output"`, true, false, false, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, home := fakeCodex(t, tc.body)
+			c := newTestCodex(t, bin, home, "test", "")
+			c.timeout = 160 * time.Millisecond
+			if tc.queued {
+				c.pacer.closeFor(time.Second)
+			}
+			tr := &CodexTransport{codex: c}
+			calls := 0
+			if tc.enabled {
+				tr.fallback = &OpenAITransport{Key: "fallback-key", Model: "test", Client: &http.Client{Transport: codexTestTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if r.URL.String() != "https://api.openai.com/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fallback-key" {
+						t.Fatal("wrong fallback destination")
+					}
+					if tc.failAPI {
+						return transportTestResponse(429, "PRIVATE-ANSWER"), nil
+					}
+					return transportTestResponse(200, `{"choices":[{"message":{"content":"{}"}}]}`), nil
+				})}}
+			}
+			start := time.Now()
+			raw, usage, err := tr.Call(context.Background(), transportTestRequest())
+			elapsed := time.Since(start)
+			if calls != tc.wantAPI {
+				t.Fatalf("API calls=%d want %d", calls, tc.wantAPI)
+			}
+			var failure *CodexFailure
+			if tc.wantClass != "" {
+				if !errors.As(err, &failure) || failure.Class != tc.wantClass {
+					t.Fatalf("error=%v", err)
+				}
+			} else if err != nil || string(raw) != "{}" {
+				t.Fatalf("raw=%s err=%v", raw, err)
+			}
+			if calls > 0 && usage.Provider != "openai" {
+				t.Fatalf("provider=%s", usage.Provider)
+			}
+			if tc.queued {
+				if _, err := os.Stat(filepath.Join(home, "pid")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("queued binary started")
+				}
+			}
+			if tc.queued && tc.enabled && elapsed > 140*time.Millisecond {
+				t.Fatalf("late fallback: %s", elapsed)
+			}
+			t.Logf("elapsed=%s provider=%s", elapsed, usage.Provider)
+		})
+	}
+}
+
+func TestCodexFallbackOncePerTurn(t *testing.T) {
+	bin, home := fakeCodex(t, `echo 'HTTP 429' >&2; exit 1`)
+	c := newTestCodex(t, bin, home, "test", "")
+	c.timeout = 50 * time.Millisecond
+	calls := 0
+	tr := &CodexTransport{codex: c, fallback: protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+		calls++
+		return json.RawMessage(`{}`), TransportUsage{}, nil
+	})}
+	ctx := context.WithValue(context.Background(), protocolExecutionKey{}, &protocolExecutionClock{start: time.Now()})
+	for i := 0; i < 2; i++ {
+		_, _, _ = tr.Call(ctx, transportTestRequest())
+	}
+	if calls != 1 {
+		t.Fatalf("fallback calls=%d", calls)
+	}
+}
+
+func TestCodexFallbackConstructor(t *testing.T) {
+	t.Setenv("FUEL_FALLBACK_TEST_KEY", "private-key")
+	for _, tc := range []struct {
+		name, provider, key string
+		valid, fallback     bool
+	}{
+		{"off", "", "", true, false},
+		{"key_only", "", "private-key", true, false},
+		{"enabled", "openai", "private-key", true, true},
+		{"env_key", "openai", "env:FUEL_FALLBACK_TEST_KEY", true, true},
+		{"missing_key", "openai", "", false, false},
+		{"wrong_provider", "other", "private-key", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, home := fakeCodex(t, `printf '{}' > "$output"`)
+			script := codexTestRead(t, bin)
+			if err := os.WriteFile(bin, bytes.ReplaceAll(script, []byte("codex-cli fuel-test"), []byte("codex-cli 0.158.0")), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := DefaultDaemonConfig()
+			cfg.ModelProvider = "codex"
+			cfg.Model = "gpt-6-astra"
+			cfg.CodexExperimental = true
+			cfg.CodexHome = home
+			cfg.CodexBin = bin
+			cfg.ModelFallbackProvider, cfg.ModelKey = tc.provider, tc.key
+			cfg.ModelBaseURL = "https://must-not-receive-fallback.example/v1"
+			tr, err := NewCodexTransport(context.Background(), cfg)
+			if (err == nil) != tc.valid {
+				t.Fatalf("constructor: %v", err)
+			}
+			if !tc.valid {
+				return
+			}
+			if (tr.fallback != nil) != tc.fallback {
+				t.Fatal("fallback gate")
+			}
+			if tc.fallback {
+				api := tr.fallback.(*OpenAITransport)
+				if api.Key != "private-key" || api.BaseURL != "" || api.Model != "gpt-6-astra" {
+					t.Fatal("fallback configuration")
+				}
+			}
+		})
+	}
+}
+
+func TestCodexFallbackUsesTurnDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		queued  bool
+		wantAPI int
+	}{
+		{"wait_under_half_turn", true, 0}, {"api_uses_remaining_turn", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `echo 'HTTP 429' >&2; exit 1`
+			if tc.queued {
+				body = `printf '{}' > "$output"`
+			}
+			bin, home := fakeCodex(t, body)
+			c := newTestCodex(t, bin, home, "test", "")
+			c.timeout = 160 * time.Millisecond
+			if tc.queued {
+				c.pacer.closeFor(100 * time.Millisecond)
+			}
+			calls := 0
+			tr := &CodexTransport{codex: c, fallback: protocolTransportFunc(func(ctx context.Context, _ TransportRequest) (json.RawMessage, TransportUsage, error) {
+				calls++
+				select {
+				case <-time.After(180 * time.Millisecond):
+					return json.RawMessage(`{}`), TransportUsage{}, nil
+				case <-ctx.Done():
+					return nil, TransportUsage{}, ctx.Err()
+				}
+			})}
+			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			defer cancel()
+			raw, _, err := tr.Call(ctx, transportTestRequest())
+			if err != nil || string(raw) != "{}" || calls != tc.wantAPI {
+				t.Fatalf("call=%s err=%v API=%d", raw, err, calls)
 			}
 		})
 	}

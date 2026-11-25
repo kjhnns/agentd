@@ -648,7 +648,11 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 				return errf(409, "revision_conflict", false, "goals revision has changed")
 			}
 			out.Log.Status = StatusFailed
-			out.Log.Blocks = []Block{textBlock("I could not process this goals turn. Please send a new message to try again.")}
+			line := "I could not process this goals turn. Please send a new message to try again."
+			if busy := protocolBusyLine(current.Failure); busy != "" {
+				line = busy
+			}
+			out.Log.Blocks = []Block{textBlock(line)}
 		case sqlstore.TurnCommitted:
 			r := current.Receipt.Goals
 			if r == nil {

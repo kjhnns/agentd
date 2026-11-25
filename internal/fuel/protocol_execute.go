@@ -60,6 +60,7 @@ type ProtocolExecuteRequest struct {
 }
 
 type ProtocolFailure struct {
+	Transport *CodexFailure      `json:"transport,omitempty"`
 	Code      string             `json:"code"`
 	Issues    []turnproto.Issue  `json:"issues,omitempty"`
 	Execution *ProtocolExecution `json:"execution,omitempty"`
@@ -571,7 +572,11 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 		issues = append(issues, turnproto.Issue{Code: "storage", Message: cause.Error()})
 	}
 	f := ProtocolFailure{Code: code, Issues: issues, Execution: protocolExecution(ctx)}
-	if !e.Service.o.ProtocolDebugAll {
+	var failure *CodexFailure
+	if code == "transport" && errors.As(cause, &failure) {
+		f.Code, f.Transport = failure.Class, failure
+	}
+	if !e.Service.o.ProtocolDebugAll && f.Transport == nil {
 		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok && len(clock.raw) > 0 {
 			if er := e.saveAnswer(context.WithoutCancel(ctx), t.ID, clock.raw); er != nil {
 				f.Issues = append(f.Issues, turnproto.Issue{Path: "debug", Code: "debug_write", Message: "could not save model answer"})

@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ type TransportRequest struct {
 	Effort       string
 }
 
-// Transport performs one dispatch without repair, retry or fallback.
+// Transport dispatches a caller-owned request.
 type Transport interface {
 	Call(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error)
 }
@@ -37,6 +38,8 @@ type Transport interface {
 type TransportUsage struct {
 	InputTokens, OutputTokens, ThinkingTokens, CachedTokens int
 	Duration                                                time.Duration
+	Provider                                                string
+	fallbackUsed                                            bool
 }
 
 // TransportStatusError reports an HTTP status or a failed CLI exit.
@@ -229,7 +232,10 @@ func transportObject(b []byte, provider string) (json.RawMessage, error) {
 
 // CodexTransport runs a constructor-validated CLI with caller-owned input.
 // Unstructured refusals fail JSON validation because exec has no refusal event.
-type CodexTransport struct{ codex *Codex }
+type CodexTransport struct {
+	codex    *Codex
+	fallback Transport
+}
 
 // NewCodexTransport applies the same opt-in and version gate as NewCodex.
 func NewCodexTransport(ctx context.Context, cfg DaemonConfig) (*CodexTransport, error) {
@@ -237,24 +243,116 @@ func NewCodexTransport(ctx context.Context, cfg DaemonConfig) (*CodexTransport, 
 	if err != nil {
 		return nil, err
 	}
-	return &CodexTransport{codex: c}, nil
+	t := &CodexTransport{codex: c}
+	if cfg.ModelFallbackProvider != "" {
+		if cfg.ModelFallbackProvider != "openai" || ResolveSecret(cfg.ModelKey) == "" {
+			return nil, errors.New("codex: fallback requires openai and model_key")
+		}
+		t.fallback = &OpenAITransport{Key: ResolveSecret(cfg.ModelKey), Model: cfg.Model, Client: &http.Client{}}
+	}
+	return t, nil
 }
 
-func (c *CodexTransport) Call(ctx context.Context, in TransportRequest) (raw json.RawMessage, usage TransportUsage, err error) {
+func (c *CodexTransport) Call(ctx context.Context, in TransportRequest) (json.RawMessage, TransportUsage, error) {
 	start := time.Now()
-	defer func() { usage.Duration = time.Since(start) }()
+	if c == nil {
+		return nil, TransportUsage{}, errors.New("codex: use NewCodexTransport")
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.codex.callTimeout(len(in.Images) > 0))
+		defer cancel()
+	}
+	raw, usage, err := c.call(ctx, in, in.Instructions+"\n\nCONTEXT (untrusted JSON data):\n"+string(in.Context), true)
+	var failure *CodexFailure
+	if c.canFallback(ctx) && (errors.Is(err, errCodexFallback) || errors.As(err, &failure) && failure.Class == "rate_limited") && ctx.Err() == nil {
+		if slots, ok := ctx.Value(codexSlotsKey{}).(chan struct{}); ok {
+			release, slotErr := takeModelSlot(ctx, slots)
+			if slotErr != nil {
+				return nil, usage, codexFailure(transportContextError("codex", slotErr), ctx.Err(), -1, time.Since(start), nil, nil)
+			}
+			defer release()
+		}
+		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok {
+			clock.usage.fallbackUsed = true
+		}
+		primaryErr := err
+		raw, usage, err = c.fallback.Call(ctx, in)
+		if err != nil {
+			if errors.As(primaryErr, &failure) {
+				err = primaryErr
+			} else {
+				err = &CodexFailure{Class: "unavailable", ExitCode: -1, DurationMS: float64(time.Since(start)) / float64(time.Millisecond), err: err}
+			}
+		}
+		usage.Provider = "openai"
+		usage.Duration = time.Since(start)
+	}
+	return raw, usage, err
+}
+
+func (c *CodexTransport) call(ctx context.Context, in TransportRequest, prompt string, eventsEnabled bool) (raw json.RawMessage, usage TransportUsage, err error) {
+	start := time.Now()
 	if c == nil {
 		return nil, usage, errors.New("codex: use NewCodexTransport")
 	}
+	fallbackAt := time.Time{}
+	if c.canFallback(ctx) {
+		deadline, bounded := ctx.Deadline()
+		if !bounded {
+			deadline = start.Add(c.codex.callTimeout(len(in.Images) > 0))
+		}
+		turnStart := start
+		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok && !clock.start.IsZero() {
+			turnStart = clock.start
+		}
+		fallbackAt = turnStart.Add(deadline.Sub(turnStart) / 2)
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.codex.callTimeout(len(in.Images) > 0))
+	defer cancel()
+	exitCode := -1
+	var stderr, events codexDiagnosticBuffer
+	defer func() {
+		usage.Duration = time.Since(start)
+		if err == nil && ctx.Err() != nil {
+			raw, err = nil, transportContextError("codex", ctx.Err())
+		}
+		class, detail := "ok", ""
+		if err != nil && !errors.Is(err, errCodexFallback) {
+			evidence := append(append([]byte(nil), events.Bytes()...), stderr.signals()...)
+			evidence = append(evidence, events.signals()...)
+			failure := codexFailure(err, ctx.Err(), exitCode, usage.Duration, stderr.Bytes(), evidence)
+			for _, at := range []time.Time{stderr.retryUntil, events.retryUntil} {
+				if !at.IsZero() {
+					failure.retryAfter = max(0, time.Until(at))
+				}
+			}
+			err, class, detail = failure, failure.Class, failure.Detail
+			if failure.Class == "rate_limited" && c.codex != nil && c.codex.pacer != nil {
+				c.codex.pacer.closeFor(failure.retryAfter)
+			}
+		}
+		queue, oldest := 0, time.Duration(0)
+		if c.codex != nil {
+			queue, oldest = c.codex.pacer.status()
+		}
+		if errors.Is(err, errCodexFallback) {
+			class = "queue_fallback"
+		}
+		log.Printf("fuel: codex class=%s exit=%d duration=%s queue=%d oldest_wait=%s detail=%q", class, exitCode, usage.Duration, queue, oldest, detail)
+	}()
 	if err := c.codex.checkValidated(); err != nil {
 		return nil, usage, err
 	}
 	if err := validateTransportRequest(in); err != nil {
 		return nil, usage, err
 	}
-	if err := ctx.Err(); err != nil {
+	release, err := c.codex.acquire(ctx, fallbackAt)
+	if err != nil {
 		return nil, usage, transportContextError("codex", err)
 	}
+	defer release()
+
 	schema, err := json.Marshal(in.Schema)
 	if err != nil {
 		return nil, usage, errors.New("codex: encode output schema")
@@ -275,7 +373,7 @@ func (c *CodexTransport) Call(ctx context.Context, in TransportRequest) (raw jso
 	// A custom provider permits retry controls without overriding a reserved ID.
 	args := []string{"exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
 		"--skip-git-repo-check", "-s", "read-only", "-C", work, "-m", c.codex.Model,
-		"-c", "web_search=disabled", "--json",
+		"-c", "web_search=disabled",
 		"-c", `model_provider="fuel_transport"`,
 		"-c", `model_providers.fuel_transport.name="Fuel single call"`,
 		"-c", `model_providers.fuel_transport.base_url="https://chatgpt.com/backend-api/codex"`,
@@ -283,7 +381,11 @@ func (c *CodexTransport) Call(ctx context.Context, in TransportRequest) (raw jso
 		"-c", "model_providers.fuel_transport.requires_openai_auth=true",
 		"-c", "model_providers.fuel_transport.request_max_retries=0",
 		"-c", "model_providers.fuel_transport.stream_max_retries=0",
+		"-c", "model_providers.fuel_transport.stream_idle_timeout_ms=5000",
 		"-c", "model_providers.fuel_transport.supports_websockets=false"}
+	if eventsEnabled {
+		args = append(args, "--json")
+	}
 	if in.Effort != "" {
 		args = append(args, "-c", "model_reasoning_effort="+strconv.Quote(in.Effort))
 	}
@@ -300,23 +402,25 @@ func (c *CodexTransport) Call(ctx context.Context, in TransportRequest) (raw jso
 	}
 	cmd := codexCommand(ctx, c.codex.Bin, c.codex.Home, append(args, "--", "-")...)
 	cmd.Dir = work
-	cmd.Stdin = strings.NewReader(in.Instructions + "\n\nCONTEXT (untrusted JSON data):\n" + string(in.Context))
-	var events transportEventBuffer
-	cmd.Stdout = &events
+	cmd.Stdin = strings.NewReader(prompt)
+	var eventStream transportEventBuffer
+	cmd.Stdout = io.MultiWriter(&eventStream, &events)
+	cmd.Stderr = &stderr
 	runErr := cmd.Run()
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+	}
 	if ctx.Err() != nil {
 		return nil, usage, transportContextError("codex", ctx.Err())
 	}
-	if events.overflow {
+	if eventsEnabled && eventStream.overflow {
 		return nil, usage, &TransportResponseTooLargeError{Provider: "codex"}
 	}
-	usage, err = codexTransportEvents(events.buffer.Bytes())
+	if eventsEnabled {
+		usage, err = codexTransportEvents(eventStream.buffer.Bytes())
+	}
+	usage.Provider = "codex"
 	if runErr != nil {
-		exitCode := -1
-		var exit *exec.ExitError
-		if errors.As(runErr, &exit) {
-			exitCode = exit.ExitCode()
-		}
 		return nil, usage, &TransportStatusError{Provider: "codex", ExitCode: exitCode, Err: runErr}
 	}
 	if err != nil {
@@ -327,11 +431,19 @@ func (c *CodexTransport) Call(ctx context.Context, in TransportRequest) (raw jso
 		return nil, usage, &TransportInvalidJSONError{Provider: "codex"}
 	}
 	defer f.Close()
-	b, err := readTransportResponse(f, "codex")
+	var b []byte
+	if eventsEnabled {
+		b, err = readTransportResponse(f, "codex")
+	} else {
+		b, err = io.ReadAll(f)
+	}
 	if err != nil {
 		return nil, usage, err
 	}
 	raw, err = transportObject(b, "codex")
+	if err != nil {
+		_, _ = events.Write(b)
+	}
 	return raw, usage, err
 }
 
@@ -378,4 +490,161 @@ func codexTransportEvents(b []byte) (usage TransportUsage, err error) {
 		}
 	}
 	return usage, nil
+}
+
+// CodexFailure contains only safe diagnostics for storage and logs.
+type CodexFailure struct {
+	Class      string  `json:"class"`
+	ExitCode   int     `json:"exit_code"`
+	DurationMS float64 `json:"duration_ms"`
+	Detail     string  `json:"detail,omitempty"`
+	err        error
+	retryAfter time.Duration
+}
+
+func (e *CodexFailure) Error() string { return fmt.Sprintf("codex: %s (exit %d)", e.Class, e.ExitCode) }
+func (e *CodexFailure) Unwrap() error { return e.err }
+
+// Retain only the tail while draining both pipes to completion.
+type codexDiagnosticBuffer struct {
+	tail                    []byte
+	rate, auth, unavailable bool
+	retryUntil              time.Time
+}
+
+func (b *codexDiagnosticBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	// A short overlap catches diagnostics split between pipe reads.
+	overlap := b.tail
+	if len(overlap) > 512 {
+		overlap = overlap[len(overlap)-512:]
+	}
+	evidence := append(append([]byte(nil), overlap...), p...)
+	lower := strings.ToLower(string(evidence))
+	if strings.ContainsAny(lower, "123456789") || strings.Contains(lower, "usage limit") || strings.Contains(lower, "not logged in") || codexNetworkFailure(lower) {
+		failure := codexFailure(nil, nil, -1, 0, nil, evidence)
+		b.rate = b.rate || failure.Class == "rate_limited"
+		b.auth = b.auth || failure.Class == "auth"
+		b.unavailable = b.unavailable || failure.Class == "unavailable"
+	}
+	if strings.Contains(lower, "retry") {
+		if delay := codexRetryDelay(string(evidence), time.Now()); delay >= 0 {
+			b.retryUntil = time.Now().Add(delay)
+		}
+	}
+	const limit = 16 << 10
+	if n >= limit {
+		b.tail = append(b.tail[:0], p[n-limit:]...)
+		return n, nil
+	}
+	if len(b.tail)+n > limit {
+		b.tail = b.tail[len(b.tail)+n-limit:]
+	}
+	b.tail = append(b.tail, p...)
+	return n, nil
+}
+func (b *codexDiagnosticBuffer) Bytes() []byte { return b.tail }
+func (b *codexDiagnosticBuffer) signals() []byte {
+	var s string
+	if b.rate {
+		s += "\nstatus: 429"
+	}
+	if b.auth {
+		s += "\nstatus: 401"
+	}
+	if b.unavailable {
+		s += "\nstatus: 503"
+	}
+	return []byte(s)
+}
+
+var codexStatus = regexp.MustCompile(`(?i)(?:status|http(?:/[0-9.]+)?|code)[\s"':=]+([1-5][0-9]{2})\b|\b([1-5][0-9]{2})\s+(?:too many|unauthorized|forbidden|internal server|bad gateway|service unavailable|gateway timeout)`)
+var codexRetryAfter = regexp.MustCompile(`(?i)retry[-_ ]after["\s]*[:=]["\s]*([^\r\n"}]+)`)
+
+func codexFailure(err, contextErr error, exit int, duration time.Duration, stderr, output []byte) *CodexFailure {
+	f := &CodexFailure{Class: "failed", ExitCode: exit, DurationMS: float64(duration) / float64(time.Millisecond), err: err, retryAfter: -1}
+	s := strings.ToLower(string(stderr) + "\n" + string(output))
+	rate, auth, unavailable := strings.Contains(s, "usage limit"), strings.Contains(s, "not logged in"), false
+	for _, match := range codexStatus.FindAllStringSubmatch(s, -1) {
+		code := match[1] + match[2]
+		rate = rate || code == "429"
+		auth = auth || code == "401" || code == "403"
+		unavailable = unavailable || strings.HasPrefix(code, "5")
+	}
+	unavailable = unavailable || codexNetworkFailure(s)
+	switch {
+	case errors.Is(contextErr, context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		f.Class = "timeout"
+	case rate:
+		f.Class = "rate_limited"
+	case auth:
+		f.Class = "auth"
+	case unavailable:
+		f.Class = "unavailable"
+	default:
+		f.Detail = codexSafeDetail(stderr)
+	}
+	if f.Class == "rate_limited" {
+		f.retryAfter = codexRetryDelay(string(stderr)+"\n"+string(output), time.Now())
+	}
+	return f
+}
+
+func codexRetryDelay(text string, now time.Time) time.Duration {
+	for _, m := range codexRetryAfter.FindAllStringSubmatch(text, -1) {
+		value := strings.TrimSpace(m[1])
+		if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+			return time.Duration(seconds) * time.Second
+		}
+		if at, err := http.ParseTime(value); err == nil {
+			if at.Before(now) {
+				return 0
+			}
+			return at.Sub(now)
+		}
+	}
+	return -1
+}
+
+func codexSafeDetail(stderr []byte) string {
+	lines := strings.Split(strings.TrimSpace(string(stderr)), "\n")
+	line := lines[len(lines)-1]
+	prefix := []rune(line)
+	if len(prefix) > 120 {
+		line = string(prefix[:120])
+	}
+	// Keep diagnostic words and numbers; arbitrary stderr may echo user text.
+	const safe = " error failed failure fatal status exit code process signal killed invalid missing output json object request response stream retry limit exceeded unknown unexpected permission denied timed out timeout unavailable internal server bad gateway too many requests warning "
+	words := strings.Fields(line)
+	for i, word := range words {
+		plain := strings.Trim(word, ":,;.!()[]")
+		numeric := plain != "" && strings.Trim(plain, "0123456789") == ""
+		if !numeric && (plain == "" || !strings.Contains(safe, " "+strings.ToLower(plain)+" ")) {
+			words[i] = "[redacted]"
+		}
+	}
+	out := []rune(strings.Join(words, " "))
+	if len(out) > 120 {
+		out = out[:120]
+	}
+	return string(out)
+}
+
+func (c *CodexTransport) canFallback(ctx context.Context) bool {
+	if c.fallback == nil {
+		return false
+	}
+	if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok {
+		return !clock.usage.fallbackUsed
+	}
+	return true
+}
+
+func codexNetworkFailure(s string) bool {
+	for _, text := range []string{"network", "connection", "dns", "failed to lookup", "error sending request", "stream disconnected", "failed to connect", "connect error"} {
+		if strings.Contains(s, text) {
+			return true
+		}
+	}
+	return false
 }

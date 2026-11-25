@@ -321,7 +321,12 @@ type slotModel struct {
 	slots chan struct{}
 }
 
+type codexSlotsKey struct{}
+
 func (m slotModel) Estimate(ctx context.Context, in ModelInput) (json.RawMessage, error) {
+	if _, ok := m.Model.(*Codex); ok {
+		return m.Model.Estimate(context.WithValue(ctx, codexSlotsKey{}, m.slots), in)
+	}
 	release, err := takeModelSlot(ctx, m.slots)
 	if err != nil {
 		return nil, err
@@ -430,6 +435,9 @@ type slotTransport struct {
 }
 
 func (s slotTransport) Call(ctx context.Context, in TransportRequest) (json.RawMessage, TransportUsage, error) {
+	if isCodexTransport(s.Transport) {
+		return s.Transport.Call(context.WithValue(ctx, codexSlotsKey{}, s.slots), in)
+	}
 	release, err := takeModelSlot(ctx, s.slots)
 	if err != nil {
 		return nil, TransportUsage{}, err
@@ -440,3 +448,14 @@ func (s slotTransport) Call(ctx context.Context, in TransportRequest) (json.RawM
 
 // ProtocolOptimized preserves the provider capability through the slot wrapper.
 func (t slotTransport) ProtocolOptimized() bool { return protocolOptimized(t.Transport) }
+
+func isCodexTransport(t Transport) bool {
+	switch t := t.(type) {
+	case *CodexTransport:
+		return true
+	case *ProtocolOptimizedTransport:
+		return isCodexTransport(t.Transport)
+	default:
+		return false
+	}
+}

@@ -399,6 +399,11 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 				if result.Failure.Code == "clinical_blocked" {
 					line = clinicalLine + " " + chatClinicalNoLog
 				}
+				// A busy or unreachable model is not the user's fault and not a bad entry.
+				// A failed turn is final, so the reply promises no automatic retry.
+				if line2 := protocolBusyLine(result.Failure); line2 != "" {
+					line = line2
+				}
 			}
 			out.Log = LogResponse{Status: status, EntryID: t.ID, Intent: "question", PhotoIDs: []string{}, Items: []ItemState{}, Blocks: []Block{textBlock(line)}, Snapshot: snap}
 			s.feed.mu.Lock()
@@ -497,3 +502,18 @@ func (e *ProtocolExecutor) projectProtocolFailure(ctx context.Context, out *Prot
 		return nil
 	})
 }
+
+// protocolBusyLine is the fixed reply for a provider that was throttled, slow or unreachable.
+const protocolBusySentence = "Fuel is busy right now. Nothing was logged. Please try again in a minute."
+
+func protocolBusyLine(f *ProtocolFailure) string {
+	if f == nil || f.Transport == nil {
+		return ""
+	}
+	switch f.Transport.Class {
+	case "rate_limited", "timeout", "unavailable":
+		return protocolBusySentence
+	}
+	return ""
+}
+

@@ -1,17 +1,16 @@
 package fuel
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -22,6 +21,8 @@ type Codex struct {
 	Home      string
 	Model     string
 	Effort    string
+	pacer     *codexPacer
+	timeout   time.Duration
 	validated *codexSettings
 }
 
@@ -65,6 +66,16 @@ func newCodex(ctx context.Context, cfg DaemonConfig, verified []string) (*Codex,
 		return nil, err
 	}
 	c := &Codex{Bin: bin, Home: cfg.CodexHome, Model: cfg.Model, Effort: cfg.ModelEffort}
+	if cfg.CodexCallTimeout != "" {
+		c.timeout, err = time.ParseDuration(cfg.CodexCallTimeout)
+		if err != nil || c.timeout <= 0 {
+			return nil, errors.New("codex: invalid call timeout")
+		}
+	}
+	c.pacer, err = processCodexPacer(cfg)
+	if err != nil {
+		return nil, err
+	}
 	c.validated = &codexSettings{c.Bin, c.Home, c.Model, c.Effort}
 	return c, nil
 }
@@ -144,87 +155,20 @@ var codexDisable = []string{
 }
 
 func (c *Codex) Estimate(ctx context.Context, in ModelInput) (json.RawMessage, error) {
-	start := time.Now()
-	exit := "not_started"
-	defer func() {
-		log.Printf("fuel: codex duration=%s exit=%s photos=%d", time.Since(start), exit, len(in.Images)+len(in.RefImages))
-	}()
-	if err := c.checkValidated(); err != nil {
-		return nil, err
-	}
-	if !filepath.IsAbs(c.Home) {
-		return nil, errors.New("codex: home must be absolute")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dir, err := os.MkdirTemp("", "fuel-codex-")
-	if err != nil {
-		return nil, fmt.Errorf("codex: create temporary directory: %w", err)
-	}
-	defer os.RemoveAll(dir)
-	work := filepath.Join(dir, "work")
-	if err := os.Mkdir(work, 0o700); err != nil {
-		return nil, fmt.Errorf("codex: create working directory: %w", err)
-	}
-	schema, err := json.Marshal(outputSchema())
-	if err != nil {
-		return nil, errors.New("codex: encode output schema")
-	}
-	schemaPath, outputPath := filepath.Join(dir, "schema.json"), filepath.Join(dir, "answer.json")
-	if err := os.WriteFile(schemaPath, schema, 0o600); err != nil {
-		return nil, fmt.Errorf("codex: write schema: %w", err)
-	}
-	args := []string{"exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
-		"--skip-git-repo-check", "-s", "read-only", "-C", work, "-m", c.Model,
-		"-c", "web_search=disabled"}
-	if c.Effort != "" {
-		args = append(args, "-c", "model_reasoning_effort="+strconv.Quote(c.Effort))
-	}
-	args = append(args, "--output-schema", schemaPath, "-o", outputPath)
-	for _, feature := range codexDisable {
-		args = append(args, "--disable", feature)
-	}
-	photos := append(append([][]byte{}, in.Images...), in.RefImages...)
-	for i, photo := range photos {
-		path := filepath.Join(dir, fmt.Sprintf("photo-%d.jpg", i))
-		if err := os.WriteFile(path, photo, 0o600); err != nil {
-			return nil, fmt.Errorf("codex: write photo: %w", err)
-		}
-		args = append(args, "--image", path)
-	}
 	prompt := systemFor(in)
 	for _, part := range userContent(in) {
 		if part["type"] == "text" {
 			prompt += "\n\n" + part["text"].(string)
 		}
 	}
-	bin := c.Bin
-	if bin == "" {
-		bin = "codex"
+	effort := ""
+	if c != nil {
+		effort = c.Effort
 	}
-	cmd := codexCommand(ctx, bin, c.Home, append(args, "--", "-")...)
-	cmd.Dir = work
-	cmd.Stdin = strings.NewReader(prompt)
-	err = cmd.Run()
-	if cmd.ProcessState != nil {
-		exit = cmd.ProcessState.String()
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("codex: execution failed: %w", err)
-	}
-	raw, err := os.ReadFile(outputPath)
-	if err != nil {
-		return nil, fmt.Errorf("codex: read output: %w", err)
-	}
-	raw = bytes.TrimSpace(raw)
-	if !json.Valid(raw) || len(raw) == 0 || raw[0] != '{' {
-		return nil, errors.New("codex: output is not a JSON object")
-	}
-	return json.RawMessage(raw), nil
+	request := TransportRequest{Context: json.RawMessage(`{}`), Schema: outputSchema(), SchemaName: "fuel_estimate", Effort: effort,
+		Images: append(append([][]byte{}, in.Images...), in.RefImages...)}
+	raw, _, err := (&CodexTransport{codex: c}).call(ctx, request, prompt, false)
+	return raw, err
 }
 
 func codexCommand(ctx context.Context, bin, home string, args ...string) *exec.Cmd {
@@ -240,4 +184,237 @@ func codexCommand(ctx context.Context, bin, home string, args ...string) *exec.C
 		return err
 	}
 	return cmd
+}
+
+// The daemon owns one bucket across service opens, chat models and repairs.
+var codexProcess struct {
+	sync.Mutex
+	pacer *codexPacer
+}
+
+func processCodexPacer(cfg DaemonConfig) (*codexPacer, error) {
+	calls, window, cooldown := cfg.CodexRateCalls, 30*time.Second, 60*time.Second
+	if calls == 0 {
+		calls = 5
+	}
+	var err error
+	if cfg.CodexRateWindow != "" {
+		window, err = time.ParseDuration(cfg.CodexRateWindow)
+	}
+	if err != nil || calls < 1 || window <= 0 {
+		return nil, errors.New("codex: invalid rate")
+	}
+	if cfg.CodexRateCooldown != "" {
+		cooldown, err = time.ParseDuration(cfg.CodexRateCooldown)
+	}
+	if err != nil || cooldown <= 0 {
+		return nil, errors.New("codex: invalid cooldown")
+	}
+	codexProcess.Lock()
+	defer codexProcess.Unlock()
+	if codexProcess.pacer == nil {
+		codexProcess.pacer = newCodexPacer(calls, window, cooldown)
+	}
+	p := codexProcess.pacer
+	if p.capacity != calls || p.window != window || p.cooldown != cooldown {
+		return nil, errors.New("codex: all providers must share the process rate settings")
+	}
+	return p, nil
+}
+
+type codexWaiter struct {
+	account string
+	at      time.Time
+}
+
+type codexPacer struct {
+	mu                   sync.Mutex
+	capacity             int
+	window, cooldown     time.Duration
+	tokens               float64
+	updated, closedUntil time.Time
+	queue                []*codexWaiter
+	accounts             []string
+	last                 string
+	changed              chan struct{}
+}
+
+func newCodexPacer(calls int, window, cooldown time.Duration) *codexPacer {
+	return &codexPacer{capacity: calls, window: window, cooldown: cooldown, tokens: float64(calls), updated: time.Now(), changed: make(chan struct{})}
+}
+
+func (p *codexPacer) signal() { close(p.changed); p.changed = make(chan struct{}) }
+
+func (p *codexPacer) remove(w *codexWaiter, served bool) {
+	for i, q := range p.queue {
+		if q == w {
+			p.queue = append(p.queue[:i], p.queue[i+1:]...)
+			break
+		}
+	}
+	more := false
+	for _, q := range p.queue {
+		if q.account == w.account {
+			more = true
+			break
+		}
+	}
+	for i, a := range p.accounts {
+		if a == w.account && (served || !more) {
+			p.accounts = append(p.accounts[:i], p.accounts[i+1:]...)
+			if more {
+				p.accounts = append(p.accounts, a)
+			}
+			break
+		}
+	}
+	if served {
+		p.last = w.account
+	}
+	p.signal()
+}
+
+func (p *codexPacer) head() *codexWaiter {
+	if len(p.accounts) == 0 {
+		return nil
+	}
+	a := p.accounts[0]
+	if a == p.last && len(p.accounts) > 1 {
+		a = p.accounts[1]
+	}
+	for _, q := range p.queue {
+		if q.account == a {
+			return q
+		}
+	}
+	return nil
+}
+
+// A queue switch is local scheduling, not a failed provider call.
+var errCodexFallback = errors.New("codex: queue fallback")
+
+func (p *codexPacer) wait(ctx context.Context, fallbackAt time.Time) error {
+	principal, _ := PrincipalFromContext(ctx)
+	w := &codexWaiter{account: principal.AccountID, at: time.Now()}
+	p.mu.Lock()
+	found := false
+	for _, a := range p.accounts {
+		if a == w.account {
+			found = true
+			break
+		}
+	}
+	if !found {
+		p.accounts = append(p.accounts, w.account)
+	}
+	p.queue = append(p.queue, w)
+	p.signal()
+	for {
+		now := time.Now()
+		if err := ctx.Err(); err != nil {
+			p.remove(w, false)
+			p.mu.Unlock()
+			return err
+		}
+		if !fallbackAt.IsZero() && !now.Before(fallbackAt) {
+			p.remove(w, false)
+			p.mu.Unlock()
+			return errCodexFallback
+		}
+		if !now.Before(p.closedUntil) && now.After(p.updated) {
+			p.tokens = math.Min(float64(p.capacity), p.tokens+now.Sub(p.updated).Seconds()*float64(p.capacity)/p.window.Seconds())
+			p.updated = now
+		}
+		if !now.Before(p.closedUntil) && p.tokens >= 1 && p.head() == w {
+			p.tokens--
+			p.remove(w, true)
+			p.mu.Unlock()
+			return nil
+		}
+		delay := time.Duration(math.Ceil(math.Max(0, 1-p.tokens) * float64(p.window) / float64(p.capacity)))
+		if now.Before(p.closedUntil) {
+			delay = p.closedUntil.Sub(now)
+		}
+		if !fallbackAt.IsZero() && delay > 0 && now.Add(delay).After(fallbackAt) {
+			p.remove(w, false)
+			p.mu.Unlock()
+			return errCodexFallback
+		}
+		if delay <= 0 {
+			delay = time.Hour
+		}
+		if !fallbackAt.IsZero() && fallbackAt.Sub(now) < delay {
+			delay = fallbackAt.Sub(now)
+		}
+		changed := p.changed
+		p.mu.Unlock()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		case <-timer.C:
+		}
+		timer.Stop()
+		p.mu.Lock()
+	}
+}
+
+func (p *codexPacer) closeFor(retryAfter time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if retryAfter < 0 {
+		retryAfter = p.cooldown
+	}
+	until := time.Now().Add(retryAfter)
+	if until.After(p.closedUntil) {
+		p.closedUntil = until
+		// Resume with one token, then refill at the normal pace.
+		p.tokens, p.updated = 1, until
+	}
+	p.signal()
+}
+
+func (p *codexPacer) status() (int, time.Duration) {
+	if p == nil {
+		return 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.queue) == 0 {
+		return 0, 0
+	}
+	return len(p.queue), time.Since(p.queue[0].at)
+}
+
+func (c *Codex) callTimeout(photos bool) time.Duration {
+	if c != nil && c.timeout > 0 {
+		return c.timeout
+	}
+	if photos {
+		return 75 * time.Second
+	}
+	return 45 * time.Second
+}
+
+func (c *Codex) acquire(ctx context.Context, fallbackAt time.Time) (func(), error) {
+	for {
+		if err := c.pacer.wait(ctx, fallbackAt); err != nil {
+			return nil, err
+		}
+		slots, ok := ctx.Value(codexSlotsKey{}).(chan struct{})
+		if !ok {
+			return func() {}, nil
+		}
+		release, err := takeModelSlot(ctx, slots)
+		if err != nil {
+			return nil, err
+		}
+		c.pacer.mu.Lock()
+		closed := time.Now().Before(c.pacer.closedUntil)
+		c.pacer.mu.Unlock()
+		if !closed {
+			return release, nil
+		}
+		release()
+	}
 }
