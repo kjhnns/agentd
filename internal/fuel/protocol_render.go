@@ -3,6 +3,7 @@ package fuel
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
@@ -49,6 +50,10 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 	}
 	optional, widgets := r.optional()
+	compact := receipt.Execution != nil && receipt.Execution.Profile == "compact/2"
+	if compact && len(receipt.Plans) > 0 {
+		optional = nil
+	}
 	blocks := []Block{}
 	if line := protocolConfirmation(receipt); line != "" {
 		blocks = append(blocks, textBlock(line))
@@ -85,6 +90,18 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 	}
 	for _, plan := range receipt.Plans {
+		if compact {
+			if protocolMenuQuestion(receipt) {
+				names := []string{}
+				for _, food := range plan.Items {
+					names = append(names, protocolPlainLabel(food.Item))
+				}
+				blocks = append(blocks, textBlock("Consider "+protocolNaturalList(names)+". "+r.menuReason()))
+			} else {
+				blocks = append(blocks, textBlock(protocolPlanSentence(plan)))
+			}
+			continue
+		}
 		if protocolMenuQuestion(receipt) {
 			names := []string{}
 			for _, food := range plan.Items {
@@ -452,4 +469,22 @@ func (r *protocolReplyRenderer) menuReason() string {
 		}
 	}
 	return "Choose a balanced meal that fits your goals."
+}
+
+func protocolPlanSentence(plan ProtocolPlanReceipt) string {
+	value := func(metric, unit string) string {
+		if plan.Totals.Unknown[metric] > 0 {
+			return "an unknown amount of " + strings.TrimPrefix(unit, "g ")
+		}
+		return protocolReplyNumber(plan.Totals.Values[metric]) + " " + unit
+	}
+	return "That plan has " + value("kcal", "kcal") + ", " + value("protein_g", "g protein") + ", " + value("carbs_g", "g carbs") + ", " + value("fat_g", "g fat") + " (" + value("sat_fat_g", "g saturated") + ") and " + value("fiber_g", "g fibre") + "."
+}
+
+func protocolPlainLabel(s string) string {
+	plain, err := strconv.Unquote(protocolReplyLabel(s))
+	if err != nil {
+		return ""
+	}
+	return plain
 }

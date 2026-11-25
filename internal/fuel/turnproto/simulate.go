@@ -413,6 +413,15 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					}
 				}
 			}
+			if normalize && len(items) == 1 {
+				for _, grant := range c.ServingEvidence {
+					if NameKey(grant.Name) == NameKey(items[0].Food.Item) && grant.Date == p.When.Date && grant.Span != "" && strings.Contains(c.Message, grant.Span) && sameSet(grant.CandidateIDs, p.Duplicate.CandidateIDs) {
+						p.Duplicate.Choice, p.Duplicate.UserSpan = "additional_serving", ptrString(grant.Span)
+						break
+					}
+				}
+				n.operations[oi].Payload = p
+			}
 			if err := addItems(o.OpID, items, p.When, p.Duplicate, confirmed); err != nil {
 				return fail(o.OpID, err)
 			}

@@ -220,6 +220,9 @@ func check(v any, s, defs fields, path string) error {
 		typ = types[0]
 	}
 	bad := func(code, msg string) error { return issue(path, code, msg) }
+	if typ == "null" && v == nil {
+		return nil
+	}
 	if v == nil {
 		return bad("type", "null is not allowed")
 	}
@@ -240,6 +243,10 @@ func check(v any, s, defs fields, path string) error {
 		}
 	}
 	switch typ {
+	case "null":
+		if v != nil {
+			return bad("type", "expected null")
+		}
 	case "object":
 		m, ok := v.(map[string]any)
 		if !ok {

@@ -56,3 +56,8 @@ Reply parts are optional and must use the schema's allowed templates and checked
 // Adds, relogs, undo, proportional fixes and consumed plans retain item metrics.
 // Moves and full revisions retain item metrics. Dish templates exclude item metrics.
 // Failure projections commit journal, feed and idempotency together under Guard.
+
+// ProtocolOptimizedInstructions adds the opt-in provider profile's rules.
+const ProtocolOptimizedInstructions = ProtocolInstructions + `
+
+Compact profile overrides: omit the schema constant, save_dishes title and plan label; code supplies them. Reply is null for a plain log unless a material assumption needs explaining. Never repeat plan numbers in reply; code supplies one summary. Keep clinical_topic because it is a safety assessment, not a default flag. Use short plain food names such as Scrambled eggs and Cappuccino. Put estimates, edible-part and milk assumptions in assumption, never in the name. A menu pick uses the dish name exactly as printed on the menu, without generated descriptions. A partly visible food or drink at a photo edge is excluded unless the user names it. Clearly visible background foods still count. Additional-serving words second, another, one more, again, noch ein, nochmal and zweite are user evidence for add AND relog. For another two eggs after four eggs, relog at scale 0.5. Preserve the other foods. Omitted context blocks are unavailable for source selection; never infer an empty account from them.`

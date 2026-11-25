@@ -56,8 +56,9 @@ type ProtocolExecuteRequest struct {
 }
 
 type ProtocolFailure struct {
-	Code   string            `json:"code"`
-	Issues []turnproto.Issue `json:"issues,omitempty"`
+	Code      string             `json:"code"`
+	Issues    []turnproto.Issue  `json:"issues,omitempty"`
+	Execution *ProtocolExecution `json:"execution,omitempty"`
 }
 
 // ProtocolResult distinguishes a durable failure from an unresolved commit.
@@ -96,6 +97,7 @@ type ProtocolReceipt struct {
 	Checks       []turnproto.Issue            `json:"checks"`
 	ReplyDropped []turnproto.Issue            `json:"reply_dropped"`
 	AnswerHash   string                       `json:"answer_hash"`
+	Execution    *ProtocolExecution           `json:"execution,omitempty"`
 }
 
 type ProtocolTotals struct {
@@ -167,6 +169,9 @@ func protocolRequestHash(r ProtocolExecuteRequest) string {
 // The Service and Store must share one authoritative local database and one owner.
 // Every writer must join the lifecycle barrier before enabling account traffic.
 func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteRequest) (ProtocolResult, error) {
+	if protocolOptimized(e.Transport) {
+		ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now()})
+	}
 	if e.Service == nil || e.Service.local == nil || e.Store == nil || e.Transport == nil || req.ClientID == "" {
 		return ProtocolResult{}, errors.New("protocol: local service, consumer store, transport and client id required")
 	}
@@ -286,14 +291,27 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	if err != nil {
 		return e.fail(ctx, turn, "schema", nil, err)
 	}
-	raw, _, err := e.Transport.Call(ctx, TransportRequest{Instructions: ProtocolInstructions, Context: built.JSON, Images: built.Images, Schema: schema, SchemaName: "fuel_turn_answer", Effort: e.Effort})
+	providerRequest := TransportRequest{Instructions: ProtocolInstructions, Context: built.JSON, Images: built.Images, Schema: schema, SchemaName: "fuel_turn_answer", Effort: e.Effort}
+	if protocolOptimized(e.Transport) {
+		providerRequest, err = protocolProviderRequest(req.Context, built, ids, e.Effort)
+		if err != nil {
+			return e.fail(ctx, turn, "schema", nil, err)
+		}
+	}
+	providerStart := time.Now()
+	raw, usage, err := e.Transport.Call(ctx, providerRequest)
+	protocolRecordUsage(ctx, usage, time.Since(providerStart))
 	if err != nil {
 		return e.fail(ctx, turn, "transport", nil, err)
 	}
 	if err = ctx.Err(); err != nil {
 		return e.fail(ctx, turn, "cancelled", nil, err)
 	}
-	answer, err := turnproto.Decode(raw, turnproto.Minimum, ids)
+	decode := turnproto.Decode
+	if protocolOptimized(e.Transport) {
+		decode = turnproto.DecodeProvider
+	}
+	answer, err := decode(raw, turnproto.Minimum, ids)
 	if err != nil {
 		return e.fail(ctx, turn, "invalid_output", nil, err)
 	}
@@ -352,6 +370,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 		}
 		commit.Checks = append(commit.Checks, sqlstore.MetadataCheck{Key: "last_write", Value: revision})
 		receipt.AnswerHash = protocolHash(raw)
+		receipt.Execution = protocolExecution(ctx)
 		commit.Outcome, er = json.Marshal(receipt)
 		if er != nil {
 			return er
@@ -395,7 +414,7 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 	if code == "commit_rejected" && cause != nil && strings.HasPrefix(cause.Error(), "protocol:") {
 		issues = append(issues, turnproto.Issue{Code: "storage", Message: cause.Error()})
 	}
-	f := ProtocolFailure{Code: code, Issues: issues}
+	f := ProtocolFailure{Code: code, Issues: issues, Execution: protocolExecution(ctx)}
 	raw, _ := json.Marshal(f)
 	var saved sqlstore.Turn
 	// Failure persistence may outlive a cancelled model, but still needs the lease.
@@ -1452,12 +1471,17 @@ func protocolTurnExecutor(s *Service) (*ProtocolExecutor, error) {
 }
 
 func protocolAdditionalServing(text string) bool {
-	for _, word := range []string{"not", "no", "never", "without", "nicht", "kein", "keine"} {
+	for _, word := range []string{"not", "no", "never", "without", "nicht", "kein", "keine", "keinen", "keinem", "keiner", "keines"} {
 		if protocolPhrase(text, word) {
 			return false
 		}
 	}
-	return isAdditive(text) || protocolPhrase(text, "again") || protocolPhrase(text, "a second") || protocolPhrase(text, "the usual") || protocolPhrase(text, "noch einen") || protocolPhrase(text, "ein zweiter")
+	for _, phrase := range []string{"again", "second", "the usual", "noch ein", "noch eine", "noch einen", "noch zwei", "nochmal", "noch einmal", "zweite", "zweiten", "zweiter", "zweites"} {
+		if protocolPhrase(text, phrase) {
+			return true
+		}
+	}
+	return isAdditive(text)
 }
 
 func protocolServingName(text, name string) bool {
