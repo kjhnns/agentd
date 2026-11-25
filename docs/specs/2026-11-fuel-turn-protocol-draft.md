@@ -1,7 +1,12 @@
 # Fuel turn protocol draft
 
 Status: design only. This file changes no route, configuration, or stored data.
-Baseline: branch consumer, commit a8a8b10.
+Baseline: branch consumer, commit 758c70b. **[V2 changed]**
+
+**[V2 added]** Second draft, 2026-11-25. `[V2 changed]` marks a replaced
+passage or table row; `[V2 added]` marks an addition. A marker at a subsection
+heading covers that subsection. Sections 2 and 6 retain the first draft's
+inventory and evaluation mapping. Section 9 adds the minimum implementation plan.
 
 The binding contract is `2026-11-fuel-consumer.md`, especially C1, C2 and C5.
 `2026-10-fuel-api.md` still binds where the consumer contract does not override it.
@@ -15,9 +20,11 @@ formats when it is false. Provider selection alone must not enable this protocol
 Pin the backend when accepting a turn. Never fall back to an agent after starting
 the new path. A retry of an accepted turn keeps its original backend.
 
-The new path has five steps: build context, call one model, validate the entire
-answer, commit its operations, render the result. The model has no tools. Code
-owns references, arithmetic, persistence, idempotency and confirmations.
+**[V2 changed]** The new path has five steps: build context, call one model,
+validate the operations and check optional reply parts, commit the operations,
+render the result. Drop invalid optional reply parts without blocking food. The
+model has no tools. Code owns references, arithmetic, persistence, idempotency and
+confirmations.
 
 Require an authoritative local SQLite store with an atomic turn transaction
 before enabling writes. Do not emulate an atomic turn with successive HTTP calls
@@ -30,6 +37,11 @@ entry polling. Do not expose this model protocol as a replacement app API.
 Store new turn metadata in additive, versioned records. Do not rewrite old entries.
 Do not remove the agent until the acceptance gates in section 7 pass and the owner
 has switched, as the consumer contract requires.
+
+**[V2 added]** Keep the C4 consumer migration gate independent and off by default.
+Do not advance schema 6 merely by starting this binary. Protocol metadata needs
+its own additive, gated storage design; do not silently extend schema 7 or change
+legacy envelopes. Enable only after the store, export and rollback checks pass.
 
 ## 2. Inventory and direct-path comparison
 
@@ -83,13 +95,13 @@ target. Never use a partial candidate set to resolve an ambiguous write.
 |---|---|
 | `turn` | `turn_id`, `context_id`, `state_revision`, `goals_revision`: opaque strings. `received_at`, `effective_at`: RFC3339 strings. `tz`: IANA zone. `date`: YYYY-MM-DD. `mode`: `auto`, `log`, `question`, `later`. `via`: `app`, `web`, `telegram`. `provider`, `model`: runtime identity strings. 2 KiB. Account identity is enforced outside the model; send no token or capability. |
 | `message` | `text`: up to the existing 2000 characters. `transcript`: up to 12000 characters from the existing 120-second audio limit. `spoken`: boolean. 64 KiB combined. Reject oversized transcripts with a request to shorten the message; do not silently clip them. Preserve the existing HTTP upload limits: 24 MiB body, 8 MiB per image, four uploads, 10 MiB audio. |
-| `goals` | Validated C2 document and its revision. At most eight metrics, 24 targets and 500 note characters. 24 KiB. Include resolved target states, unknown counts, weights used, workout kcal/minutes and the seven-day inputs needed for preview arithmetic. Exclude clinical records and clinician notes. |
+| `goals` **[V2 changed]** | Validated C2 document and its revision. Refuse input above 64 KiB before parsing, including conversion input. At most eight metrics, 24 targets and 500 note characters. Allow 80 KiB for this context block, including the document and resolved target states, unknown counts, weights used, workout kcal/minutes and the seven-day inputs needed for preview arithmetic. Exclude clinical records and clinician notes. |
 | `days` | Request day, previous day and at most two additional dates selected by code. Up to 60 active items per day; 96 KiB total. Include exact full totals even when item lists are incomplete. An item has `item_id`, `entry_id`, `version`, `record_date`, `eaten_at`, `created_at`, `name`, `kind`, effective and base amounts, nutrients, custom metrics, source, dish association, photo IDs, and up to four change summaries. Old imported row keys get an opaque context reference mapped by code; the model never constructs a `v:` key. |
 | `selectors` | Up to 24 complete candidate sets, 16 KiB. Each has `selector_id`, `text_span`, `rule`, `candidate_item_ids`, `complete`. Rules: explicit selected item, exact name/known alias, exact amount, date/time, first/last within a named set, or newest eligible entry. Code intersects constraints. These sets authorize targeting, not the model's confidence. |
 | `recent` | Up to 25 entries, 24 KiB. Each has `key`, `version`, source item ID, name, kind, exact current amounts, all known nutrients, custom metrics, unit/count and last use. Pin the particular recent version for exact reuse. |
 | `staples` | Up to 40 entries, 16 KiB. Include key, aliases, default portion, label nutrients and known custom values. Prefer exact text matches, then configured staples. Report omissions. A guessed key is never accepted. |
 | `history` | Up to 16 lines, oldest first; 400 characters each; 16 KiB total. Include entry ID, role, time, via and a code summary of actual writes. Exclude both sides of clinical turns. History is not the source of item IDs or plan values. |
-| `plans` | Up to three unconsumed durable plans, 24 KiB. Include ID, version, creation time, label, frozen items and source message. Include a code-selected `default_plan_id` only when a reference is unique. No time-based silent expiry; an old plan can require explicit selection. |
+| `plans` **[V2 changed]** | Up to three unconsumed durable plans, 24 KiB. Include ID, version, creation time, label, frozen items and source message. Custom values use metric IDs only, with no copied definitions or definition versions. Include removed IDs as inactive metadata; section 4.1 defines exact consumption. Include a code-selected `default_plan_id` only when a reference is unique. No time-based silent expiry; an old plan can require explicit selection. |
 | `duplicates` | Up to 24 recent item candidates and 20 Telegram turns, 24 KiB. Include IDs, dates, effective amounts, source, message time and outcome. Include same-date ten-minute name candidates. For non-Telegram input, include Telegram turns within plus or minus three hours of `effective_at`, even across midnight. Pending Telegram turns also count. Overflow closes ambiguous additions; it does not disable the guard. |
 | `sources` | At most one account menu and four curated nutrition evidence excerpts; 16 KiB total. Each has an ID, kind, date, provenance, text and missing/truncated flags. Choose the dated menu before the call for a configured menu request. No arbitrary mailbox, wiki, web or filesystem access from model output. |
 | `photos` | Manifest of at most four current and four reference images; 4 KiB metadata. Each has an opaque ID, attachment index, role `current`/`reference`, owning entry, candidate item IDs and availability. JPEG long edge 1568 px, quality 85 as today. Cap each model image at 2 MiB and all attachments at 16 MiB before base64. Reject oversize processing rather than omit current views. |
@@ -137,9 +149,13 @@ ambiguous mutation target merely because an ID exists in the context.
 ## 4. Answer schema
 
 Use strict JSON schema with `additionalProperties: false` on every object. All
-listed fields are required. Nullable fields use an explicit JSON null. Bound raw
-output to 128 KiB, nesting to 16 levels and operations to 32. Reject duplicate JSON
-keys, trailing JSON values, unknown fields, nonfinite numbers and wrong types.
+listed fields are required. Nullable fields use an explicit JSON null.
+**[V2 added]** Section 4.3 makes optional reply parts a separate validation unit:
+a bad part is dropped after bounded JSON decoding. Required operation fields
+remain strict. Bound raw output to 128 KiB, nesting to 16 levels and operations
+to 32. Reject duplicate JSON keys and trailing JSON values. Reject unknown
+fields, nonfinite numbers and wrong types in required envelope/operation data;
+apply section 4.3 suppression to optional reply data.
 Generate the provider schema and Go validator from the same field specification.
 Provider support for the complete schema is an enablement gate.
 
@@ -177,9 +193,9 @@ relog = {source: RelogSource, scale: number, when: When,
 save_dishes = {title: Text(60), photo_indexes: integer[1..4], dishes: Dish[1..20]}
 plan = {label: Text(60), date: Date, purpose: "meal" | "comparison",
         items: Food[1..12]}
-propose_goals = {base_revision: Id, document: GoalsDocument, reason: Text(500)}
+propose_goals = {base_revision: Id, document: GoalsDocument}
 ask = {purpose: "answer" | "clarify" | "scope" | "identity" | "no_food",
-       message: Text(800), choices: Choice[0..6], missing: MissingKind[0..7]}
+       choices: Choice[0..6], missing: MissingKind[0..7]}
 Choice = {selector_id: Id, item_id: Id, label: Text(80)}
 MissingKind = item | date | amount | photo | source | plan | duplicate
 
@@ -191,6 +207,10 @@ Evidence = {basis: "stored_amount" | "user_description" | "photo" | "label",
 RelogSource = {kind: "recent" | "item" | "plan", key: Id, version: Id,
                selector_id: Id?}
 ```
+
+**[V2 changed]** `ask.message` and `propose_goals.reason` move into optional typed
+reply parts in section 4.3. No operation carries free answer prose. Existing app
+response fields stay unchanged; these are internal model schema changes only.
 
 For a discriminated union, require exactly the payload for its kind. A provider
 that cannot express the union must use all nine nullable payload fields and a
@@ -229,6 +249,13 @@ the object is `{}`. Include every active key, including keys whose value is null
 Zero means known absence. Null means unknown. A custom metric is not inferred from
 a similarly named legacy lever. For example, the C2 example counts peanuts in
 `x_nuts_g`; the legacy `nuts_g` lever excludes them. Keep both meanings.
+
+**[V2 added]** C2.1 fixes an account metric ID's `unit` and `describe` for its
+lifetime. Only its label may change. A different meaning needs a new ID. The
+account store retains each first definition even after the goals document omits
+that ID. Goals ingestion checks compatibility against all retained definitions,
+not only the preceding document. Plans, items and dish templates refer to those
+IDs; they do not carry definition snapshots or definition versions.
 
 `LegacyLevers` has the existing six fields: nullable numeric `psyllium_g`,
 `beta_glucan_g`, `nuts_g`, `pulses_g`, `plant_protein_g`, and nullable enum
@@ -300,8 +327,8 @@ Net carbs, fibre, sugar, caffeine and alcohol are nullable.
   An item source requires a unique checked selector. A recent or plan source must
   match the explicit key selection or the unique code-resolved conversational
   reference in context. A matching name alone cannot choose between two portions.
-- `plan` normalizes items once, computes preview values in code and stores a frozen
-  artifact with a generated ID/version. It changes no intake. A meal plan can be
+- **[V2 changed]** `plan` normalizes items once, computes preview values in code
+  and stores a frozen artifact with a generated ID/version. It changes no intake. A meal plan can be
   consumed by `relog(source.kind=plan)` later. A comparison preview is not an
   “ate it” candidate. A later unique “ate it” consumes the whole plan exactly once.
   The preview date must have target data in context. Future previews use explicitly
@@ -312,6 +339,19 @@ Net carbs, fibre, sugar, caffeine and alcohol are nullable.
   A unique confirmation of an unconsumed future-meal plan is additional-serving
   evidence for its frozen items. Record that evidence with the plan. Do not force
   the user to say “another” again merely because today's log contains walnuts.
+  Freeze the numeric/null custom map by metric ID only. If an ID is later removed
+  from the goals document, the plan stays valid and consumable. Exact consumption
+  copies that value unchanged into historical item metadata. It neither restores
+  the ID to goals nor evaluates an active target for it. Current goals views omit
+  inactive IDs; a historical detail view uses the retained definition and marks
+  the ID inactive. New active IDs absent from the frozen map are unknown, never
+  zero. Code may expose them as null in a current view without rewriting the plan.
+  The active-key rule for model-estimated `Food` does not discard historical keys
+  during exact relog, scaling, moves or dish taps. A label change affects display
+  only. Restoring an omitted ID uses its retained meaning and existing values.
+  Missing retained metadata is a storage-integrity failure: refuse consumption
+  without writes or re-estimation. Goals or staple changes do not invalidate a
+  stored plan; changes during a turn still require the commit revision check.
 - `propose_goals` strictly validates a complete C2 document against the supplied
   base revision. Code renders validation warnings and resolved values. It stores
   only a proposal artifact. It never changes active goals. An explicit future
@@ -319,6 +359,10 @@ Net carbs, fibre, sugar, caffeine and alcohol are nullable.
 - `ask(purpose=clarify|scope|identity|no_food)` must be the only operation. It writes no
   nutrition data or artifacts. `ask(purpose=answer)` may accompany a write or a
   preview when every write is unambiguous. It cannot request a tool or lookup.
+  **[V2 added]** Optional wording comes only from section 4.3. A clarification
+  requires a structured missing reason or valid choices; code can render it even
+  when every optional part is dropped. An answer with no surviving part gets a
+  code-owned unavailable-answer line, without suppressing valid food operations.
   Choice IDs must come from the listed selector candidates.
   Code renders choice labels from those candidates. Model labels cannot rename
   items or claim a quantity. Code renders identity, scope and no-food messages;
@@ -385,24 +429,76 @@ all visible foods, including background items, unless the user explicitly exclud
 them from consumption. An unrecognizable photo gets one no-food message and no
 spread or intake. Do not create a second serving just because a new angle arrives.
 
-### 4.3 Reply schema and code-owned numbers
+### 4.3 Reply schema and code-owned numbers [V2 changed]
 
 ```text
 Reply = {parts: ReplyPart[0..12], widgets: Widget[0..4]}
-ReplyPart = {kind: "advice", text: Text(800)} |
-            {kind: "numbers", source: NumberSource} |
-            {kind: "assumption", op_id: Id}
+ReplyPart = TextPart | {kind: "numbers", source: NumberSource}
+TextPart = {kind: "note" | "assumption" | "question" | "advice",
+            template: TemplateId, text: Text(160)?, refs: ClaimRef[0..4]}
+ClaimRef = {kind: "item" | "day" | "week" | "plan" | "proposal",
+            key: Id, item_index: integer >= 0?, metric: MetricId?,
+            field: "name" | "amount" | "value" | "total" | "target" |
+                   "consumed" | "left" | "status" | "assumption"}
 NumberSource = {kind: "day" | "week" | "plan" | "proposal",
                 key: Id, metrics: MetricId[1..11]}
 Widget = macros_today | week | fluids | weight_trend | body_fat_trend | streaks
 ```
 
-Code resolves day/week keys from context and plan/proposal keys from local operation
-IDs. Reject absent sources and undefined metrics. The metrics list may contain
-fixed or account custom IDs; the limit is on selected metrics, not definitions.
+The nullable text field is optional wording, not an independent factual channel.
+V1 uses a closed template catalogue. When present, text must exactly equal the
+catalogue's literal template, including placeholders. Code substitutes every
+name, amount, total, budget and status from references. The model never supplies
+substitution strings, numeric literals or arbitrary clauses. Null selects the
+same canonical text. This is an exact membership check, not a semantic classifier.
+A later catalogue expansion needs explicit templates, predicates and table tests.
+
+| Kind and limit per reply | Closed template IDs and text | Required checks |
+|---|---|---|
+| `note`, 2 parts, 120 characters each | `values`: “Here are the requested values.”; `goal_proposal`: “Consider these goals.”; `budget_status`: “{0}”; `missing_source`: “That source is unavailable.” | `values` has no refs and accompanies a valid numbers part or plan card. `goal_proposal` has one proposal ref with field `name` and an existing proposal operation. `budget_status` has one day/week/plan ref with field `status` and a metric. Code generates the entire status sentence. `missing_source` has no refs and requires an unavailable context source. |
+| `assumption`, 4 parts, 120 characters each | `food_assumption`: “{0}” | One item or plan-item ref with field `assumption`, null metric, and a validated non-`none` `Food.assumption`. Code renders the assumption and any amounts from the normalized item. |
+| `question`, 2 parts, 120 characters each | `choose_item`: “Which item?”; `choose_date`: “Which date?”; `choose_amount`: “What amount?”; `supply_photo`: “Please provide the photo.”; `choose_source`: “Which source?”; `choose_plan`: “Which plan?”; `confirm_duplicate`: “Was this another serving?” | No refs. Require a matching `ask(clarify)` missing reason or item choices. Code appends candidate labels and quantities from checked selectors. No rhetorical budget claims are accepted as questions. |
+| `advice`, 2 parts, 160 characters each | `consider`: “Consider {0}.”; `compare`: “Compare {0} with {1}.” | One or two distinct item/plan refs with field `name`, null metric, and a selectable food or comparison preview. Emit only on a requested recommendation/comparison. Show applicable code-rendered comparison values alongside it. These are suggestions, not assertions of goal fit. |
+| `numbers`, 4 parts, no text | `NumberSource` only | One available source; 1..11 distinct valid metrics. Code renders known values, units, unknown counts and unresolved reasons. |
+
+All parts together remain limited to 12. Template IDs are valid only for their
+listed kind. Check the kind, exact keys and types, text length, exact template,
+reference count, field/source compatibility, metric, and predicate independently
+for each part. Process parts in wire order and drop parts beyond their kind
+limit. A reference key must be in this account's context or a validated
+operation in this answer. No paths, URLs, history-derived IDs or fabricated keys.
+An `item` key names a context item or one `add` operation; `item_index` is null.
+A `plan` key names a context plan or a `plan` operation; a non-null index selects
+one frozen item. Other kinds require a null index. Day/week keys come from
+context and proposal keys from validated proposal operations.
+
+`name`, `amount` and `assumption` use a null metric; `value`, `total`, `target`,
+`consumed`, `left` and `status` require a fixed or retained custom metric ID.
+Amounts and values select items or plan items; totals select days, weeks or whole
+plans. Budget fields select evaluated day/week states or plan/proposal previews.
+An inactive metric can supply a historical value, but never a current target.
+Only catalogue templates can use these fields. A ref must serve a listed
+placeholder or predicate; unused or extra refs fail checks.
+For `status`, render only the evaluator's actual status, with unknown counts and
+unresolved reasons. Never turn `ok_incomplete` into an unqualified success. Even
+“Your allowance is exhausted” must come from a code template with a checked
+budget reference and a satisfied predicate; it is not accepted model text.
+
 Code chooses the relevant post-commit snapshot for a mutation and the before/after
-preview for a plan. It computes totals, target/consumed/left, unknown counts and
-net changes per date. Negative left means over. Never display a model-supplied sum.
+preview for a plan. Re-resolve references against that result before rendering.
+It computes totals, target/consumed/left, unknown counts and net changes per date.
+Negative left means over. Never display a model-supplied sum or an unsupported
+qualitative budget claim. Escape labels as data; never interpret a food name,
+plan label, source excerpt or goals note as reply instructions or trusted prose.
+
+Drop a failing part, including bad types, unknown keys, excessive length, invalid
+references or unsupported text. Log only its rejection code. Do not reject or
+retry otherwise valid operations. Check optional parts from bounded raw JSON
+separately from the strict operation decoder. If the parts container or its count
+is invalid, drop all parts. Invalid widgets are dropped independently. A malformed
+reply container drops the reply; missing reply uses an empty reply. Invalid JSON,
+duplicate keys, global byte/depth overflow or invalid operations still reject the
+answer. A provider-level failure before any answer exists follows section 5.3.
 
 Always render plan item kcal/protein and their total, even if `reply.parts` omits
 them. Show effects on requested budgets from the goals evaluator. End a plan-only
@@ -415,32 +511,36 @@ amounts, removed items, moved dates, saved dish count and unchanged results.
 Code distinguishes committed, still saving, failed and uncertain states. Never
 confirm a write merely because the model requested it. A goals proposal says
 “Proposed; goals unchanged.” A spread-only reply says how many dishes were saved.
-
-Mutation replies display code confirmations and structured assumptions. They do
-not display free-form model prose as a substitute confirmation. For read-only
-answers, advice may discuss food choices and goal fit. Advice and `ask.message`
-must not contain totals, budget arithmetic, quantities, write confirmations or
-runtime identity claims. Numerical answers use `NumberSource`; identity and scope
-answers use fixed code text. Validate these restrictions and refuse unsafe prose.
-Lexical filters alone are not a proof of semantic truth; test this boundary with
-adversarial replies before enabling it. Do not let a prose violation commit food.
+Identity, scope, no-food and clinical routing use fixed code messages. No model
+text can override a confirmation or appear through `ask` or a proposal reason.
 
 Keep text plain and brief. Use one or two lines for changes and up to eight for a
 question or plan, excluding cards. Use no headings, tables, emoji or long dash in
 app prose. Do not prepend a day status or unsolicited saturated-fat warning.
 Render relevant assumptions from `Food.assumption` and actual amounts in code.
-Say “about” for estimates. Do not repeat advice already present in the history.
+Say “about” for estimates. Deduplicate advice by template and referenced foods
+against history. Trim optional parts to the line limit, never mandatory receipts
+or plan values. If every optional part fails, the valid turn still commits and
+gets its code-owned confirmation, preview or no-answer/clarification message.
 
 ## 5. Execution, idempotency and failure
 
-### 5.1 Atomic local execution
+### 5.1 Atomic local execution [V2 changed]
 
-1. Authenticate account and scope. Check quota, media and mode. Reserve the
+1. Authenticate account and scope. Check quota, media and mode. Under the account
+   lifecycle lock in section 5.1.1, recheck authorization and reserve the
    `(account_id, client_id)` and canonical request hash before the model call.
-   Persist one accepted turn and user feed line, as the broker does today.
-2. Build context from a fresh account snapshot. Run at most one reasoning call.
-   Persist its answer hash and validated operation list before applying effects.
-3. Acquire mutation locks in stable item-ID order. In the authoritative SQL
+   Persist one accepted turn and user feed line, as the broker does today. Record
+   the token ID, required scope and lifecycle generation outside model context.
+2. Build context from a fresh account snapshot. Run at most one reasoning call
+   without holding the lifecycle lock. Under that lock, check authorization again
+   before persisting the answer hash and validated operation list. Cancellation
+   discards a late model result. Optional reply failures only discard those parts.
+3. Acquire the account lifecycle lock, then mutation locks in stable item-ID order.
+   While holding it at commit, freshly read the account and accepted token from
+   the accounts store: require active status, unchanged lifecycle generation,
+   matching token account, sufficient scope and no revocation. Initial auth and
+   cached `Resolve` results are insufficient. In the authoritative SQL
    transaction, recheck item/source/plan/goals versions and duplicate candidates.
    Include writes by buttons and other channels in these checks. If relevant
    state changed, abort with a clear retry message. Do not silently retarget.
@@ -451,8 +551,11 @@ Say “about” for estimates. Do not repeat advice already present in the histo
    durable outbox records in one local SQL transaction. Publish no intermediate
    item or day state. A crash before commit exposes none of the effects. A crash
    after commit replays the receipt and never runs the model or writes again.
+   Hold the lifecycle lock across this SQL commit and receipt reconciliation if
+   its acknowledgement is uncertain; release mutation locks before it.
 6. Render reply blocks from the receipt and resulting snapshots. Persist the final
-   reply once. Deliver feed/coach/export work through the idempotent outbox.
+   reply once under the lifecycle lock after another authorization check. Deliver
+   feed/coach/export work through the idempotent outbox and lifecycle barrier.
 
 “No write” on validation failure means no item, spread, plan, proposal or goals
 change. The accepted message, audit state and error reply may remain in the feed.
@@ -464,6 +567,75 @@ IDs. An unknown export result does not trigger a new local write. Never claim th
 remote mirror is current before it is. Keep legacy journal projection and existing
 row formats through the same recoverable outbox. Do not enable the new path until
 reads, recovery and projection have been tested together.
+
+### 5.1.1 Account lifecycle barrier [V2 added]
+
+Use one exclusive lifecycle lock per account, shared by admission, every turn
+commit (including plan-only and no-intake turns), Disable, Enable, Delete and
+token revocation. Every path that changes authorization must use it. On an
+enabled account, deterministic button writers, goals writers, reply/feed writers,
+recovery and outbox workers also join this barrier. Lock order is lifecycle,
+existing spread/dish/day locks if needed, item locks, then database transactions.
+Never acquire the lifecycle lock while holding a domain lock or waiting for a
+model. Keep lock identity outside the account data directory through teardown.
+
+V1 requires one owning server process per account store. Refuse enablement if
+other writers can bypass this coordinator. A process mutex cannot protect two
+servers or an admin editing SQLite directly. Multiple owners require a later
+fenced, durable lease used by every writer; a lease expiry alone cannot authorize
+an old holder to commit. This constraint is part of the enablement gate.
+
+Store a monotonically increasing lifecycle generation in additive account control
+metadata alongside the durable status, outside removable account data. Increment
+it on disable and deletion, atomically with the status change. Enable shares the
+lock but never restores an earlier generation. Thus disable followed by enable
+while a model runs cannot revive an old accepted turn. Token revocation uses the
+same lock; commit checks the original token ID, never a replacement credential.
+For linked channels, admission records the account credential and link identity;
+commit also requires that binding to remain valid. No secret goes to the model.
+
+The transition that obtains the lock first determines the outcome:
+
+- Commit first: recheck authorization and commit the entire turn while locked.
+  Disable can then block further writes; deletion will remove the committed data.
+  Do not rewrite a known successful receipt as an aborted turn. If commit outcome
+  is uncertain, resolve the transaction/receipt before crossing the barrier.
+- Disable first: set disabled and advance the generation under the lock. Mark all
+  accepted, uncommitted turns cancelled and signal their model contexts. A model
+  result arriving later is discarded, even if the account has since been enabled.
+  No item, spread, plan, reply generated by that model, or export is committed.
+  Keep existing data and a code-owned terminal cancellation outcome. Polling and
+  retries still require current authorization; disabled accounts cannot read it.
+- Delete first: under the lock execute C3 Delete, setting deleted, revoking all
+  tokens and removing links/open codes in one accounts transaction. Advance the
+  generation and persist cleanup-needed state in that transaction. Mark or fence
+  all accepted uncommitted turns as cancelled. Release the lock, signal model and
+  worker cancellation, and drain all holders of account files and pending work.
+  Only then reacquire the same lock, confirm deleted, close stores and remove the
+  account directory, photos, plans and staged files. Do not wait for workers while
+  holding a lock they need to exit. If draining fails, leave cleanup pending and
+  the account inaccessible; do not remove files beneath a live writer.
+
+An accepted turn whose model is still running when disable/delete wins becomes
+terminally cancelled with zero domain effects. No repair call, retry, late result
+or later enable may resume it. An open response gets the code-owned authorization
+failure without food details or a success claim. Deletion removes its feed/audit
+with the rest of the account data; the normal accepted-message retention promise
+is not an exception to erasure. An already sent response cannot be recalled.
+
+Workers check the barrier before writing, dispatching external effects or opening
+account files. Register external work before dispatch so deletion can cancel or
+drain it before teardown. Never schedule a new export or recreate a directory for
+a deleted account. A pre-transition external dispatch may already have reached
+its destination; it is not a new local commit and cannot be recalled. Remote data
+retention needs the separate deletion policy. Apple revocation follows C3: failure
+never blocks local deletion and its account-control obligation survives teardown.
+
+On restart, load account status and generation before opening account directories
+or resuming any turn/outbox. Deleted accounts resume cleanup only. Disabled or
+old-generation turns cancel; active matching-generation turns reconcile durable
+receipts without a second model call. An interrupted cleanup is idempotent.
+Never create missing account data merely to look for a cancelled turn receipt.
 
 ### 5.2 Client identity and replay
 
@@ -486,14 +658,19 @@ stored with the reservation, not reselected on retry after a configuration chang
   `tg-<chat>-g<media_group_id>`, scoped by the resolved account. This does not replace
   the semantic duplicate guard for the app outbox's different client ID.
 
+**[V2 added]** Replay also rechecks current account/token authorization. A deleted
+or disabled account never receives stored food data through an idempotency key.
+Known committed effects stay committed; lifecycle cancellation prevents new work.
+
 Keep the existing 202 response and GET entry polling for pending work. A client
 disconnect does not cancel an admitted commit. Cancellation before commit aborts
 the SQL transaction. A timeout cannot remove an already committed receipt.
 
 ### 5.3 Invalid output and second calls
 
-Invalid JSON, schema, references, prose, mode, ordering or whole-list validation
-produce no domain writes. Return one code-owned message, for example:
+**[V2 changed]** Invalid JSON, required operation schema, operation references,
+mode, ordering or whole-list validation produce no domain writes. Invalid optional
+reply parts are dropped under section 4.3 and do not prevent valid food commits. Return one code-owned message, for example:
 “I could not safely apply that message. Nothing was changed. Please name the item
 and amount.” Use a more specific code message for missing photos or a duplicate.
 Do not show the unvalidated answer or report only its valid prefix as success.
@@ -511,6 +688,14 @@ The Codex provider uses one ephemeral process, the specified isolation flags,
 disabled tools/web, empty temporary directory and output schema/file. Reject a
 nonzero exit, missing output file or non-object JSON. Then apply the same strict
 validator. Never put a person's name or hardcoded personal goals in instructions.
+
+**[V2 added]** Apply updated C5 unchanged: Codex requires
+`codex_experimental = true` and a version whose integration tool-inventory test
+passed. Refuse unsupported versions; a flag list alone is not proof of no tools.
+End its arguments with `--` and `-` so image parsing cannot consume stdin. ASR
+uses `whisper_key`; fallback to `model_key` is allowed only with provider `openai`
+and empty `model_base_url`. Otherwise an empty Whisper key disables voice with a
+clear error. Never send another provider's model credential to transcription.
 
 ## 6. Evaluation mapping and single-call limits
 
@@ -610,11 +795,13 @@ integration tests. Keep live provider/photo evaluation as an explicit separate r
    unit exclusivity; pins and photo indexes; count/amount tolerance at one percent;
    no staple override when bound; stable assigned IDs; correction leaves template
    unchanged; move/relog preserve association; tap/Apply races with chat.
-8. Plan tables: per-item and total kcal/protein come from code; no food rows from
-   preview; exact “ate it” after restart or midnight; multiple plans; comparison
-   previews excluded; changed goals/staples/custom definitions; already consumed
-   plan; same and different client IDs. Compare frozen values exactly, not within
-   the broad kcal range of the live eval.
+8. **[V2 changed]** Plan tables: per-item and total kcal/protein come from code;
+   no food rows from preview; exact “ate it” after restart or midnight; multiple plans; comparison
+   previews excluded; changed goals/targets/staples; changed metric label;
+   removed metric ID still copied with its historical value; newly added ID stays
+   unknown; restored ID uses retained meaning; absent registry metadata refuses
+   consumption; already consumed plan; same and different client IDs. Compare
+   frozen values exactly, not within the broad kcal range of the live eval.
 9. Duplicate tables: ten-minute boundaries; exact normalized duplicates within
    one list; renamed/synonymous food; captioned repeated eggs; genuine extra eggs;
    unrelated “plus”; three-hour Telegram boundaries; app outbox with another ID;
@@ -624,12 +811,21 @@ integration tests. Keep live provider/photo evaluation as an explicit separate r
     explicit Log with a question; later without photos; all clinical guard terms;
     mixed food/clinical text; model-only clinical flag; Records/scope routing;
     image/history/menu/goals-note injection; no tools on either provider.
-11. Goals and metrics tables: all C2 validation rules and warnings; stale proposal
-    base; no automatic activation; eight-metric limit; per-item number/null;
+11. **[V2 changed]** Goals and metrics tables: all C2 validation rules and warnings;
+    stale proposal base; no automatic activation; eight-metric limit; per-item number/null;
     unknown counts; `ok_incomplete`; relative and weekly targets; legacy nuts
-    versus custom peanuts; old items retain unknown new metrics.
-12. Reply tables: model falsely says “logged”; invented totals; numeric words in
-    prose; absent number references; wrong runtime identity; failed commit;
+    versus custom peanuts; old items retain unknown new metrics; retained first
+    definitions across omission, restore and restart; immutable unit/meaning;
+    compatible label changes; 64 KiB goals and conversion input limits; exact
+    relog/tap preserves inactive keys without activating their targets.
+12. **[V2 changed]** Reply tables: every kind, template and predicate; each
+    count/text/reference limit below/at/above its boundary; null text; exact
+    template matching; invalid types/keys; missing/malformed reply container;
+    model falsely says “logged”; invented totals; numeric words; “Your allowance
+    is exhausted” without a checked status reference; wrong account/phase/field/
+    metric/index; unknown and unresolved budgets; valid food plus invalid prose
+    commits once with code confirmation; all parts dropped; duplicate advice;
+    mandatory plan values survive suppression; wrong runtime identity; failed commit;
     unknown acknowledgement; actual changed dates; plan mixed with a real log;
     no default macro lead; stored/replayed response equals original; build 57
     still decodes every response and spread card.
@@ -638,19 +834,30 @@ integration tests. Keep live provider/photo evaluation as an explicit separate r
     SQL commit and response storage; disconnect; lost acknowledgement; config
     switch while pending; partial export; journal projection repair. Assert one
     model dispatch maximum, one committed batch and one final feed reply.
-14. Atomicity tables: inject failure at every statement boundary; invalid final
-    operation; competing button fix/removal/move/relog; two plan consumptions;
-    account deletion and goals change during a turn. Readers must see the complete
-    old or new state. Unrelated items and other accounts must remain identical.
+14. **[V2 changed]** Atomicity tables: inject failure at every statement boundary;
+    invalid final operation; competing button fix/removal/move/relog; two plan consumptions;
+    goals change during a turn. Readers must see the complete old or new state.
+    Unrelated items and other accounts must remain identical. Use controlled fake
+    model/worker barriers for both orders of commit versus disable/delete/revoke.
+    Test disable then enable before model return; original token revoked but a
+    new token valid; linked account changed; cancellation ignored by the model;
+    commit acknowledgement lost; deletion during final rendering/export; pending
+    external dispatch; draining timeout; crash after deletion mark and during
+    cleanup; recovery cannot recreate the directory; cancelled replay leaks no
+    data; other accounts continue. Assert zero post-barrier domain writes,
+    deletion only after drain, stable lock identity and refusal of extra owners.
 15. End-to-end fixtures: every B01-B26 row and every numbered eval case above.
     Run deterministic fixtures through the real handler without listeners. Run
     private-photo cases on each enabled provider with varied paraphrases and
     repeated trials. Record item identities and all write receipts, not just names
     and aggregate nutrition. Prove the no-tools configuration in a provider test.
-16. Rollout tables: absent/false config preserves old paths and response hashes;
-    true selects only the new path; unsupported storage refuses enablement;
+16. **[V2 changed]** Rollout tables: absent/false config preserves old paths and
+    response hashes; true selects only the new path; unsupported storage refuses enablement;
     old idempotency entries still replay; turning off affects only new turns;
-    deterministic button routes work while the model is down.
+    deterministic button routes work while the model is down; consumer migration
+    stays gated; unsupported Codex versions refuse startup; tool inventory really
+    empty; image argument terminator; provider-specific transcription credentials;
+    minimum profile rejects deferred operations without falling back mid-turn.
 
 Release tolerance for wrong-item changes and duplicate writes is zero. One such
 failure blocks removal of the agent. Require exact equality of untouched item
@@ -692,8 +899,132 @@ cross-account access, crash recovery and exact plan equality.
   writes. Existing routes retain their current retries and behaviour when disabled.
 - The model still estimates food and interprets language. A schema cannot prove
   that a photo was read correctly or that an explicit-looking reference matches
-  intent. Missing private fixtures, provider schema compatibility, semantic reply
-  validation and conservative duplicate matching remain release risks.
+  intent. **[V2 changed]** Missing private fixtures, provider schema compatibility,
+  template catalogue coverage and conservative duplicate matching remain release
+  risks. Reply checks are deterministic; food estimates still need evaluation.
 - Local atomicity requires a new store primitive and recoverable journal/export
   projection. Today's sequential agent routes are not that primitive. Until it
   exists and its crash tests pass, this remains a draft and must not replace them.
+
+**[V2 added]** Further interpretations in this revision:
+
+- C3 defines account state transitions but no cross-store commit barrier. Section
+  5.1.1 adds a single-owner coordinator, durable generation, cancellation and
+  cleanup order. It grants no permission to bypass the barrier through admin or
+  legacy writers on an enabled account. External effects already dispatched need
+  a separate remote deletion policy; Apple obligations follow C3 independently.
+- C2.1 makes meaning immutable. Section 4.1 interprets omission from active goals
+  as deactivation, not destruction of historical values or cancellation of plans.
+  This preserves C5 exact consumption. Retained definitions supply meaning;
+  frozen plans store only IDs and values, not metric definitions or their versions.
+- C5 does not define reply types. Section 4.3 proposes a closed template catalogue
+  with optional checked text and references. Bad optional parts never invalidate
+  valid operations. General prose has less expressive range; no semantic prose
+  classifier is a release dependency. Expand checked templates as parity fixtures
+  require, without allowing unreferenced claims through another text field.
+- The 80 KiB goals context block accommodates the new 64 KiB document limit plus
+  evaluation data. The whole context cap stays 256 KiB; required overflow still
+  fails before a call. The C4 migration gate, Codex experimental/version gate and
+  credential-specific voice rules are binding prerequisites, not optional v1 work.
+- Section 9 stages the full draft. Deferred capabilities remain specified above;
+  shipping the minimum does not satisfy the gates for removing the agent. The
+  direct food path can switch only after its parity fixtures pass. Optional agent
+  research and menu automation remain separately configured until implemented.
+
+## 9. Minimum first version [V2 added]
+
+The minimum replaces today's direct food path through the new, default-off key.
+It must support every operation below before switching real traffic. A release
+with only single-item adds is not a replacement. No existing route, response,
+feed card, stored row or deterministic button action changes when the key is off.
+When it is on, keep existing response shapes and all supported direct food actions.
+“No loss” here covers food actions, media, arithmetic, confirmations and replay;
+open-ended model wording is replaced by checked templates. Section 6.2's explicit
+clarifications and absence of hidden repair calls remain deliberate constraints.
+Prove parity on real direct-path fixtures before switching; a missing fixture or
+unsupported currently used answer is an open gate, not an assumed success.
+
+### 9.1 Operations and context that must ship together
+
+- `add`, every `fix` form, `remove` and `move`, for single and multiple items.
+  Support ordered mixed turns, including fix plus add and fix then move. Validate
+  and commit the whole list atomically; keep date bounds, amounts, legacy levers,
+  custom unknowns, duplicate checks and source restrictions.
+- `relog` from items and recent entries with exact copying and existing scales.
+  Include meal and comparison `plan`, mandatory code-rendered kcal/protein and
+  budgets, durable plan selection and exact once-only “ate it” after restart.
+- `save_dishes` for ordinary photo logs and explicit later mode. Bind eaten items
+  to saved templates. Keep existing tap, Apply, relog and count behavior through
+  the shared lifecycle/transaction coordinator, with no model on button actions.
+- `ask` in all its purposes and all four request modes. Render typed notes,
+  assumptions, questions, advice and numbers from section 4.3. Preserve clinical,
+  scope and identity messages, requested widgets, pending polling and feed replies.
+  Text, voice and all current photos stay supported with C5 credential rules.
+
+Use an explicit server-selected `minimum` feature profile in context and the
+provider schema. It includes these eight operation kinds, but not `propose_goals`.
+Keep the full nine-kind schema for the later profile. Both share the same
+validation rules and versioned schema definition; profile is pinned at admission
+and included in the accepted request metadata. Never silently ignore a deferred
+operation or switch to the agent after a model call. Reject it as an invalid
+operation if a provider emits it despite the selected schema.
+
+| Context block | Minimum content and reason |
+|---|---|
+| `turn`, `message` | All section 3 identity/time/mode/media metadata, plus the pinned feature profile. Credentials remain outside context. |
+| `goals` | Validated goals, resolved daily/weekly budgets, unknown counts, weight and workout inputs. Keep the legacy target/snapshot data needed by current responses; do not silently activate a converted goals document. Require an explicit validated setup if an account has no goals. |
+| `days`, `selectors` | Request day, yesterday and explicitly requested dates within section 3 bounds; full totals and complete candidate sets for every mutation. Include bases, versions and dish associations. |
+| `recent`, `staples` | Exact recent versions and configured label/portion data. Both are needed to avoid changing existing relog and food estimation behavior. |
+| `history`, `duplicates` | Bounded nonclinical history and all relevant local/Telegram duplicate candidates, with pending outcomes and truncation markers. |
+| `plans` | Frozen items keyed by metric ID, selection/version/consumption state and inactive metric metadata from the retained registry. Required for “ate it”; conversation text is insufficient. |
+| `photos` | All current images and deterministically selected complete reference sets. Missing evidence stays explicit. This supports corrections and dish buttons in one call. |
+| `sources` | An explicit unavailable/empty block with honest completeness metadata when no configured source is loaded. Supplied menu photos are current photos and need no retrieval adapter. |
+
+Account lifecycle checks, one model dispatch, durable idempotency, exact plan
+reuse, code-owned reply numbers, immutable metric registry and build-57 response
+compatibility are minimum requirements. They cannot be deferred as hardening.
+Keep request/polling errors, including required `status` and `error.retryable`,
+compatible. Existing non-turn APIs, widgets and deterministic button routes stay
+available; this profile introduces no new public request schema.
+
+### 9.2 What waits
+
+Defer `propose_goals` and its eventual acceptance route, automatic office-menu
+loading/ranking/timer delivery, curated research/receipt/wiki/web adapters,
+arbitrary historical retrieval beyond the bounded selected dates, persistent
+preference editing, provider failover and multiple server owners. Keep their full
+rules above for later implementation. No profile/workout/weight/clinical mutation
+is introduced by a turn. Existing independently configured routes still work.
+
+Do not remove the optional question agent or the existing agent backend as a side
+effect of enabling the minimum direct path. Backend selection happens before
+admission and stays pinned. The minimum uses no agent fallback. A deployment that
+currently relies on deferred research remains on its existing configured path
+until coverage exists. Catalogue expansion for required direct questions belongs
+to minimum parity work; richer free-form prose is not an escape hatch.
+
+### 9.3 Build order and file ownership
+
+These are future work packages, not edits authorized by this document task. Paths
+marked new do not exist yet. Short filenames in each cell use the directory of
+the preceding full path in that cell. Each listed Go source owns its matching `_test.go`
+file unless separately assigned below. Keep the edits additive, use only existing
+modules, and give each shared integration file one owner. In this sequence a
+package exposes interfaces for the next package; later packages do not re-edit its
+files. Resolve an interface change through its owner.
+
+| Order | Work and completion gate | Owned files |
+|---|---|---|
+| 1 | Define the pure schema, feature profiles, strict operation decoder, isolated optional-part decoder and normalization/simulation types. Table-test all forms, limits and rejected sequences. No I/O or production routing. | New `internal/fuel/turnproto/types.go`, `schema.go`, `decode.go`, `validate.go`, `simulate.go`, `metrics.go` and their tests. |
+| 2 | Build bounded account context, selectors, duplicate candidates and photo selection through read interfaces. Capture current direct-path fixtures, including legacy targets and exact recent servings. | New `internal/fuel/protocol_context.go`, `protocol_selectors.go`, `protocol_photos.go`, `protocol_duplicates.go` and their tests. |
+| 3 | Implement the account lifecycle coordinator, durable generation and deletion drain API. Cover both race orders and restart fencing before any turn writer is enabled. Keep C3's status/token transaction semantics. | New `internal/fuel/accounts/lifecycle.go` and tests; `internal/fuel/accounts/store.go`, `schema.go`, `credentials.go`, `deletion.go` and their matching tests. Integration into Fuel handlers belongs to package 7. |
+| 4 | Add gated atomic turn storage, receipts, plan consumption, immutable metric registry and recoverable projection. Prove rollback and crash behavior without changing old rows or ungated schema versions. | New `internal/fuel/sqlstore/turns.go`, `plans.go`, `metric_registry.go` and tests; `internal/fuel/sqlstore/schema.go`, `store.go`, `outbox.go`, `local.go` and matching tests. |
+| 5 | Execute all eight minimum operations through the pure simulator, lifecycle API and atomic store. Implement frozen plans, exact relog, dish creation and one-call provider adaptation. Prove mixed-turn all-or-nothing behavior. | New `internal/fuel/protocol_execute.go`, `protocol_plan.go`, `protocol_model.go`, `protocol_recovery.go` and their tests. Existing provider files keep their C5 implementation owners. |
+| 6 | Implement the closed reply catalogue and reference resolver. Render existing blocks from receipts and snapshots, with mandatory plan values and graceful optional-part suppression. Test hostile prose alongside successful food writes. | New `internal/fuel/protocol_reply.go`, `protocol_templates.go`, `protocol_render.go` and their tests. |
+| 7 | Wire the default-off key, account coordinator and single-call path into admission, polling, legacy projections and button writers. Require all active writers to participate before enabling. Preserve disabled-path behavior and configure unsupported setups to fail startup. | `internal/fuel/config.go`, `service.go`, `http.go`, `local.go`, `spread.go`, `recent.go`, `chat.go`, `agentroutes.go`, `turn.go`, `records.go`, `telegram.go`, `web.go`, `cmd/fueld/main.go` and matching tests; new `internal/fuel/protocol.go`, `protocol_lifecycle.go` and tests. |
+| 8 | Run handler parity, lifecycle/crash/replay and build-57 compatibility tables. Separately run real provider tool-inventory and private-photo evaluations. Owner switches only after the gates pass; agent removal still needs full section 7 coverage. | New `internal/fuel/protocol_integration_test.go` and `internal/fuel/testdata/turn_protocol/` fixtures; `internal/fuel/compat57_test.go`. This draft's implementation status stays with its documentation owner. |
+
+Packages 1 through 6 can be reviewed without exposing a new public path. Package
+7 enables nothing by default. Package 8 records missing fixtures and sandbox
+limits explicitly. Use recorder handlers and fake RoundTrippers for deterministic
+tables; run listener-dependent provider inventory tests only outside the sandbox.
