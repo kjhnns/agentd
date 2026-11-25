@@ -403,6 +403,9 @@ func (s *Service) materializeFeed(ctx context.Context, minAge time.Duration) {
 	}
 	now := s.o.Now()
 	for _, e := range s.journal.Entries() {
+		if e.Chat == protocolChat {
+			continue
+		}
 		if now.Sub(e.CreatedAt) < minAge {
 			continue // its request may still be writing its own lines
 		}

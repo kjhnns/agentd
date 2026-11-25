@@ -1260,6 +1260,7 @@ func TestC6QuotaReplayAdmission(t *testing.T) {
 	for _, body := range []map[string]string{
 		{"client_id": "invalid-log-001"},
 		{"client_id": "invalid-log-002", "text": "meal", "local_time": "bad"},
+		{"client_id": "invalid-log-003", "text": "meal", "intent": "later"},
 	} {
 		f := newAccountFixture(t)
 		w := f.do("POST", "/fuel/log", f.bt, body)
@@ -1595,6 +1596,7 @@ func TestC6FailedAdmissionRetry(t *testing.T) {
 	for _, scenario := range []string{"model-failure", "concurrent", "service-reopen", "lost-counter-ack", "before-counter", "changed-body"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newAccountFixture(t)
+			f.h.cfg.QuotaTurnsDay = 1
 			svc, release := f.service(t, f.b.ID)
 			svc.o.Model = &fakeModel{fn: func(ModelInput) string { return "invalid" }}
 			body := map[string]string{"client_id": "failed-admission-0001", "text": "meal"}
@@ -1604,23 +1606,35 @@ func TestC6FailedAdmissionRetry(t *testing.T) {
 			}
 			if scenario == "lost-counter-ack" || scenario == "before-counter" {
 				path := filepath.Join(svc.o.StateDir, "admissions.json")
-				raw, err := os.ReadFile(path)
+				var receipt quotaReceipt
+				var at string
+				err := f.h.reads.QueryRow("SELECT request_hash, day, photo, created_at FROM fuel_admissions WHERE account_id = ? AND client_id = ?", f.b.ID, body["client_id"]).Scan(&receipt.Hash, &receipt.Day, &receipt.Photo, &at)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var receipts map[string]quotaReceipt
-				if err := json.Unmarshal(raw, &receipts); err != nil {
-					t.Fatal(err)
+				receipt.At, _ = time.Parse(time.RFC3339Nano, at)
+				receipts := map[string]quotaReceipt{}
+				if scenario == "lost-counter-ack" {
+					db, err := sql.Open("sqlite", filepath.Join(f.cfg.AccountsRoot, "accounts.sqlite"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = db.Exec("DELETE FROM fuel_admissions WHERE account_id = ? AND client_id = ?", f.b.ID, body["client_id"])
+					db.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
-				receipt := receipts[body["client_id"]]
+
 				receipt.Charged = false
 				if scenario == "before-counter" {
 					// A new pending identity has not incremented the counter yet.
 					receipt.Before = 1
+					f.h.cfg.QuotaTurnsDay = 2
 					body["client_id"] = "pending-admission-0002"
 				}
 				receipts[body["client_id"]] = receipt
-				raw, _ = json.Marshal(receipts)
+				raw, _ := json.Marshal(receipts)
 				f.ownerWrite(t, svc, func() error { return writeAccountFile(path, raw) })
 			}
 			release()
@@ -1894,6 +1908,51 @@ func TestC6BrowserSessionPolicy(t *testing.T) {
 					f.h.Handler().ServeHTTP(w, r)
 					requireCode(t, w, 403)
 				}
+			}
+		})
+	}
+}
+
+func TestC6AtomicQuotaAdmission(t *testing.T) {
+	for _, fail := range []string{"counter", "identity"} {
+		t.Run(fail, func(t *testing.T) {
+			f := newAccountFixture(t)
+			f.h.cfg.QuotaTurnsDay = 2
+			svc, release := f.service(t, f.b.ID)
+			svc.o.Model = &fakeModel{fn: func(ModelInput) string { return "invalid" }}
+			release()
+			requireCode(t, f.do("POST", "/fuel/log", f.bt, map[string]string{"client_id": "atomic-first-001", "text": "meal"}), 502)
+			db, err := sql.Open("sqlite", filepath.Join(f.cfg.AccountsRoot, "accounts.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			trigger := `CREATE TRIGGER admission_failure BEFORE INSERT ON fuel_admissions BEGIN SELECT RAISE(FAIL, 'identity failure'); END`
+			if fail == "counter" {
+				trigger = `CREATE TRIGGER admission_failure BEFORE UPDATE ON usage BEGIN SELECT RAISE(FAIL, 'counter failure'); END`
+			}
+			if _, err := db.Exec(trigger); err != nil {
+				t.Fatal(err)
+			}
+			body := map[string]string{"client_id": "atomic-second-002", "text": "meal"}
+			requireCode(t, f.do("POST", "/fuel/log", f.bt, body), 503)
+			usage, err := f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+			if err != nil || usage.Turns != 1 {
+				t.Fatal("counter escaped rollback", usage, err)
+			}
+			var count int
+			if err := db.QueryRow("SELECT count(*) FROM fuel_admissions WHERE account_id = ?", f.b.ID).Scan(&count); err != nil || count != 1 {
+				t.Fatal("identity escaped rollback", count, err)
+			}
+			if _, err := db.Exec("DROP TRIGGER admission_failure"); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				requireCode(t, f.do("POST", "/fuel/log", f.bt, body), 502)
+			}
+			usage, err = f.store.GetUsage(context.Background(), f.b.ID, time.Now().UTC().Format("2006-01-02"))
+			if err != nil || usage.Turns != 2 {
+				t.Fatal("retry charged twice", usage, err)
 			}
 		})
 	}

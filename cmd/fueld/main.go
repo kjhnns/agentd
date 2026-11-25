@@ -327,8 +327,15 @@ func acquireDaemonState(cfg fuel.DaemonConfig) (*accounts.Owner, error) {
 		}
 		stateDir = filepath.Join(home, stateDir[2:])
 	}
+	if err := refuseMigratedState(stateDir); err != nil {
+		return nil, err
+	}
 	owner, err := accounts.AcquireOwner(stateDir)
 	if err != nil {
+		return nil, err
+	}
+	if err := refuseMigratedState(stateDir); err != nil {
+		owner.Close()
 		return nil, err
 	}
 	if _, err := fuel.EnsureAccountID(stateDir); err != nil {
@@ -343,8 +350,23 @@ func newAccountsBot(cfg fuel.DaemonConfig, handler *fuel.AccountHandler) (*fuel.
 	if token == "" {
 		return nil, errors.New("telegram_token resolves to empty")
 	}
+	links, err := handler.TelegramLinks()
+	if err != nil {
+		return nil, err
+	}
+	options := handler.TelegramOptions()
+	options.Links, options.LinkCommits = links, true
 	return fuel.NewTelegramAccountsBot(fuel.TelegramOptions{
 		DisableGauges: !cfg.TelegramGauges, Token: token,
 		API: strings.TrimRight(cfg.TelegramAPI, "/"), StateDir: cfg.AccountsRoot,
-	}, handler.TelegramOptions())
+	}, options)
+}
+
+func refuseMigratedState(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, importFenceName)); err == nil {
+		return errors.New("state directory is fenced by an account migration; resume the import")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }

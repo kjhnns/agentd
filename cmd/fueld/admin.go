@@ -421,14 +421,41 @@ func importSource(cfg fuel.DaemonConfig, source string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	root := filepath.Clean(cfg.AccountsRoot)
-	for _, pair := range [][2]string{{source, root}, {root, source}} {
+	root, err := importPhysicalPath(cfg.AccountsRoot)
+	if err != nil {
+		return "", err
+	}
+	physicalSource, err := importPhysicalPath(source)
+	if err != nil {
+		return "", err
+	}
+	for _, pair := range [][2]string{{physicalSource, root}, {root, physicalSource}} {
 		rel, err := filepath.Rel(pair[0], pair[1])
 		if err != nil || rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
 			return "", errors.New("import-state must be outside accounts_root")
 		}
 	}
 	return source, nil
+}
+
+// Resolve existing ancestors without creating the destination.
+func importPhysicalPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return "", err
+	}
+	resolved, err = importPhysicalPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, filepath.Base(path)), nil
 }
 
 func importDryRun(cfg fuel.DaemonConfig, source string, out io.Writer) error {
@@ -438,6 +465,9 @@ func importDryRun(cfg fuel.DaemonConfig, source string, out io.Writer) error {
 	}
 	source, err := importSource(cfg, source)
 	if err != nil {
+		return err
+	}
+	if err := importPreflight(source, cfg.AccountsRoot); err != nil {
 		return err
 	}
 	info, err := os.Lstat(source)
@@ -476,6 +506,9 @@ func importDryRun(cfg fuel.DaemonConfig, source string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if rel == "owner.lock" || rel == importFenceName {
+			return nil
+		}
 		_, err = fmt.Fprintf(out, "%s -> accounts/<account-id>/%s (%d bytes)\n", path, rel, info.Size())
 		return err
 	})
@@ -489,9 +522,130 @@ func syncDirectory(path string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+const importFenceName = ".fuel-migration.json"
+
+type importFence struct {
+	importRecord
+	Root    string   `json:"accounts_root"`
+	Entries []string `json:"entries"`
+}
+
+// Compare the source with the nearest existing destination ancestor before writing.
+func importPreflight(source, root string) error {
+	var sourceStat syscall.Stat_t
+	if err := syscall.Stat(source, &sourceStat); err != nil {
+		return err
+	}
+	if sourceStat.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return errors.New("import-state must be a directory")
+	}
+	var accountsStat syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(root, "accounts"), &accountsStat); err == nil {
+		if sourceStat.Dev != accountsStat.Dev {
+			return errors.New("import-state and accounts_root must share a filesystem")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	path := root
+	for {
+		var destStat syscall.Stat_t
+		err := syscall.Stat(path, &destStat)
+		if err == nil {
+			if sourceStat.Dev != destStat.Dev {
+				return errors.New("import-state and accounts_root must share a filesystem")
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return err
+		}
+		path = parent
+	}
+	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("import-state refuses symlinks")
+		}
+		var stat syscall.Stat_t
+		if err := syscall.Stat(path, &stat); err != nil {
+			return err
+		}
+		if stat.Dev != sourceStat.Dev {
+			return errors.New("import-state contains another filesystem")
+		}
+		return nil
+	})
+}
+
+// Sync each new directory and its parent before moving data into it.
+func createImportDirectory(path string) error {
+	var missing []string
+	for current := path; ; current = filepath.Dir(current) {
+		if info, err := os.Stat(current); err == nil {
+			if !info.IsDir() {
+				return errors.New("migration destination must be a directory")
+			}
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, current)
+	}
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	for _, current := range missing {
+		if err := syncDirectory(current); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(current)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func saveImportJSON(path string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".import-record-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.Write(raw)
+	err = errors.Join(err, file.Sync(), file.Close())
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
 func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, out io.Writer) error {
+	return importAccountSteps(ctx, cfg, source, out, func(string) error { return nil })
+}
+
+func importAccountSteps(ctx context.Context, cfg fuel.DaemonConfig, source string, out io.Writer, checkpoint func(string) error) error {
 	source, err := importSource(cfg, source)
 	if err != nil {
+		return err
+	}
+	if err := importPreflight(source, cfg.AccountsRoot); err != nil {
+		return err
+	}
+	if err := createImportDirectory(cfg.AccountsRoot); err != nil {
 		return err
 	}
 	owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
@@ -499,95 +653,121 @@ func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, ou
 		return err
 	}
 	defer owner.Close()
-	sum := sha256.Sum256([]byte(source))
-	recordPath := filepath.Join(cfg.AccountsRoot, fmt.Sprintf("import-%x.json", sum[:16]))
-	var record importRecord
-	raw, err := os.ReadFile(recordPath)
-	if err == nil {
-		if err := json.Unmarshal(raw, &record); err != nil {
-			return err
-		}
-		if record.Source != source {
-			return errors.New("migration source mismatch")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	stateOwner, err := accounts.AcquireOwner(source)
+	if err != nil {
 		return err
 	}
-	var stateOwner *accounts.Owner
-	if info, err := os.Lstat(source); err == nil {
-		if !info.IsDir() {
-			return errors.New("import-state must be a directory")
-		}
-		stateOwner, err = accounts.AcquireOwner(source)
-		if err != nil {
+	defer stateOwner.Close()
+	fencePath := filepath.Join(source, importFenceName)
+	var fence importFence
+	raw, err := os.ReadFile(fencePath)
+	if err == nil {
+		if err := json.Unmarshal(raw, &fence); err != nil {
 			return err
 		}
-		defer stateOwner.Close()
-		// Validate the tree before writing the migration record.
-		if err := filepath.WalkDir(source, func(_ string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.Type()&os.ModeSymlink != 0 {
-				return errors.New("import-state refuses symlinks")
-			}
-			return nil
-		}); err != nil {
-			return err
+		if fence.Source != source || fence.Root != cfg.AccountsRoot {
+			return errors.New("migration source or root mismatch")
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
 		id, err := fuel.EnsureAccountID(source)
 		if err != nil {
 			return err
 		}
-		if record.AccountID != "" && record.AccountID != id {
-			return errors.New("migration account id mismatch")
+		dir, _ := accounts.AccountDir(cfg.AccountsRoot, id)
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("migration destination already exists")
 		}
-		record = importRecord{source, id}
-	} else if !errors.Is(err, os.ErrNotExist) || record.AccountID == "" {
+		fence = importFence{importRecord: importRecord{source, id}, Root: cfg.AccountsRoot}
+		entries, err := os.ReadDir(source)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.Name() != "owner.lock" && entry.Name() != importFenceName {
+				fence.Entries = append(fence.Entries, entry.Name())
+			}
+		}
+		if err := saveImportJSON(fencePath, fence); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(source)); err != nil {
+			return err
+		}
+	} else {
 		return err
 	}
-	dir, err := accounts.AccountDir(cfg.AccountsRoot, record.AccountID)
+	if err := checkpoint("fence"); err != nil {
+		return err
+	}
+	dir, err := accounts.AccountDir(cfg.AccountsRoot, fence.AccountID)
 	if err != nil {
 		return err
 	}
-	if stateOwner == nil {
-		info, err := os.Lstat(dir)
-		if err != nil {
+	sum := sha256.Sum256([]byte(source))
+	recordPath := filepath.Join(cfg.AccountsRoot, fmt.Sprintf("import-%x.json", sum[:16]))
+	if raw, err := os.ReadFile(recordPath); err == nil {
+		var record importRecord
+		if err := json.Unmarshal(raw, &record); err != nil {
 			return err
 		}
-		if !info.IsDir() {
-			return errors.New("migration destination must be a directory")
+		if record != fence.importRecord {
+			return errors.New("migration account id mismatch")
 		}
-		// A resumed move keeps using the same lock inode at its destination.
-		stateOwner, err = accounts.AcquireOwner(dir)
-		if err != nil {
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := saveImportJSON(recordPath, fence.importRecord); err != nil {
+		return err
+	}
+	if err := checkpoint("record"); err != nil {
+		return err
+	}
+	if err := createImportDirectory(dir); err != nil {
+		return err
+	}
+	if err := syncDirectory(cfg.AccountsRoot); err != nil {
+		return err
+	}
+	if err := checkpoint("directory"); err != nil {
+		return err
+	}
+	for _, name := range fence.Entries {
+		if name == "." || filepath.Base(name) != name || name == "owner.lock" || name == importFenceName {
+			return errors.New("invalid migration entry")
+		}
+		from, to := filepath.Join(source, name), filepath.Join(dir, name)
+		_, sourceErr := os.Lstat(from)
+		_, destErr := os.Lstat(to)
+		switch {
+		case sourceErr == nil && errors.Is(destErr, os.ErrNotExist):
+			if err := os.Rename(from, to); err != nil {
+				return err
+			}
+		case errors.Is(sourceErr, os.ErrNotExist) && destErr == nil:
+		default:
+			return fmt.Errorf("migration entry %s missing or present at both paths", name)
+		}
+		if err := checkpoint("move:" + name); err != nil {
 			return err
-		}
-		defer stateOwner.Close()
-		raw, err := os.ReadFile(filepath.Join(dir, "account-id"))
-		if err != nil || strings.TrimSpace(string(raw)) != record.AccountID {
-			return errors.New("migration destination identity mismatch")
 		}
 	}
-	if _, err := os.Stat(recordPath); errors.Is(err, os.ErrNotExist) {
-		raw, _ := json.Marshal(record)
-		file, err := os.CreateTemp(cfg.AccountsRoot, ".import-record-")
-		if err != nil {
+	// Repeat every sync on resume, even when all entries have already moved.
+	for _, path := range []string{source, dir, filepath.Dir(source), filepath.Dir(dir)} {
+		if err := syncDirectory(path); err != nil {
 			return err
 		}
-		defer os.Remove(file.Name())
-		_, err = file.Write(raw)
-		err = errors.Join(err, file.Sync(), file.Close())
-		if err != nil {
-			return err
-		}
-		if err := os.Rename(file.Name(), recordPath); err != nil {
-			return err
-		}
-		if err := syncDirectory(cfg.AccountsRoot); err != nil {
+		if err := checkpoint("sync:" + path); err != nil {
 			return err
 		}
 	}
+	raw, err = os.ReadFile(filepath.Join(dir, "account-id"))
+	if err != nil || strings.TrimSpace(string(raw)) != fence.AccountID {
+		return errors.New("migration destination identity mismatch")
+	}
+	if err := checkpoint("synced"); err != nil {
+		return err
+	}
+	// Publish only after the files and both directory entries are durable.
 	store, err := accounts.Open(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))
 	if err != nil {
 		return err
@@ -597,7 +777,6 @@ func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, ou
 	if err != nil {
 		return err
 	}
-	// The public provisioning API generates IDs. Import must preserve the legacy ID.
 	databaseURL := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))}
 	databaseURL.RawQuery = url.Values{"_pragma": {"foreign_keys(ON)", "busy_timeout(5000)", "synchronous(FULL)"}}.Encode()
 	db, err := sql.Open("sqlite", databaseURL.String())
@@ -616,54 +795,38 @@ func importAccount(ctx context.Context, cfg fuel.DaemonConfig, source string, ou
 	var recordedID string
 	err = tx.QueryRowContext(ctx, "SELECT account_id FROM fuel_admin_imports WHERE source = ?", source).Scan(&recordedID)
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO accounts(id, created_at, status, email) VALUES (?, ?, ?, '')", record.AccountID, time.Now().UTC().Format(time.RFC3339Nano), accounts.StatusActive); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO accounts(id, created_at, status, email) VALUES (?, ?, ?, '')", fence.AccountID, time.Now().UTC().Format(time.RFC3339Nano), accounts.StatusActive); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admin_imports(source, account_id) VALUES (?, ?)", source, record.AccountID); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admin_imports(source, account_id) VALUES (?, ?)", source, fence.AccountID); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
-	} else if recordedID != record.AccountID {
+	} else if recordedID != fence.AccountID {
 		return errors.New("migration identity mismatch")
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return fuel.AccountOwnerCommit(ctx, lifecycle, record.AccountID, func(ctx context.Context) error {
-		account, err := store.GetAccount(ctx, record.AccountID)
+	if err := checkpoint("account"); err != nil {
+		return err
+	}
+	return fuel.AccountOwnerCommit(ctx, lifecycle, fence.AccountID, func(ctx context.Context) error {
+		account, err := store.GetAccount(ctx, fence.AccountID)
 		if err != nil {
 			return err
 		}
 		if account.Status != accounts.StatusActive || account.AppleSub != "" {
 			return errors.New("migration account is no longer unbound and active")
 		}
-		if _, err := os.Stat(source); err == nil {
-			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-				return errors.New("migration destination already exists")
-			}
-			if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
-				return err
-			}
-			if err := syncDirectory(cfg.AccountsRoot); err != nil {
-				return err
-			}
-			if err := os.Rename(source, dir); err != nil {
-				return err
-			}
-			if err := syncDirectory(filepath.Dir(source)); err != nil {
-				return err
-			}
-			if err := syncDirectory(filepath.Dir(dir)); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		_, token, err := store.CreateToken(ctx, record.AccountID, "admin import", accounts.KindApp, accounts.ScopeFull)
+		_, token, err := store.CreateToken(ctx, fence.AccountID, "admin import", accounts.KindApp, accounts.ScopeFull)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(out).Encode(map[string]string{"account_id": record.AccountID, "token": token})
+		if err := checkpoint("token"); err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(map[string]string{"account_id": fence.AccountID, "token": token})
 	})
 }

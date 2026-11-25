@@ -724,6 +724,11 @@ func (s *Service) handleLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.o.AdmitLog != nil && in.Intent == intentLater && !s.chatAgentOn() {
+		writeErr(w, errf(409, "later_unavailable", false, "save for later requires the chat agent"))
+		return
+	}
+
 	// Freshen the entry's day in parallel with ASR and the model call.
 	var fresh sync.WaitGroup
 	fresh.Add(1)

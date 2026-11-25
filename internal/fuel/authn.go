@@ -3,6 +3,7 @@ package fuel
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -292,7 +294,7 @@ func proxyClientIP(r *http.Request, trusted []string) string {
 		return peer
 	}
 	originalPeer := peer
-	chain := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	chain := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(chain) - 1; i >= 0; i-- {
 		candidate := strings.TrimSpace(chain[i])
 		if net.ParseIP(candidate) == nil {
@@ -376,8 +378,7 @@ type quotaReceipt struct {
 	Charged bool
 }
 
-// The pending receipt precedes the counter write and survives a lost acknowledgement.
-// Lifecycle serialization settles it before admitting another identity for this account.
+// Admission and usage share one durable transaction in the accounts database.
 func (a *AccountHandler) admitOnce(ctx context.Context, id string, photo bool) error {
 	identity, hasIdentity := ctx.Value(admissionKey{}).(admissionIdentity)
 	limits := accounts.Limits{Turns: a.cfg.QuotaTurnsDay, PhotoTurns: a.cfg.QuotaPhotoTurnsDay}
@@ -385,85 +386,106 @@ func (a *AccountHandler) admitOnce(ctx context.Context, id string, photo bool) e
 	if !hasIdentity {
 		return a.store.AddUsageWithinQuota(ctx, id, day, photo, limits)
 	}
+	if identity.ClientID == "" || identity.Hash == "" {
+		return accounts.ErrInvalid
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(a.cfg.AccountsRoot, "accounts.sqlite"))}
+	u.RawQuery = url.Values{"mode": {"rw"}, "_pragma": {"foreign_keys(ON)", "busy_timeout(5000)", "synchronous(FULL)"}, "_txlock": {"immediate"}}.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fuel_admissions (
+ account_id TEXT NOT NULL REFERENCES accounts(id), client_id TEXT NOT NULL,
+ request_hash TEXT NOT NULL, day TEXT NOT NULL, photo INTEGER NOT NULL, created_at TEXT NOT NULL,
+ PRIMARY KEY(account_id, client_id))`); err != nil {
+		return err
+	}
+	// Settle receipts from the earlier file format before using the SQL identity.
 	dir, err := accounts.AccountDir(a.cfg.AccountsRoot, id)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dir, "admissions.json")
-	receipts := map[string]quotaReceipt{}
-	if raw, err := os.ReadFile(path); err == nil {
-		if err = json.Unmarshal(raw, &receipts); err != nil {
+	if raw, err := os.ReadFile(filepath.Join(dir, "admissions.json")); err == nil {
+		var receipts map[string]quotaReceipt
+		if err := json.Unmarshal(raw, &receipts); err != nil {
 			return err
+		}
+		for client, receipt := range receipts {
+			var exists int
+			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM fuel_admissions WHERE account_id = ? AND client_id = ?", id, client).Scan(&exists); err != nil {
+				return err
+			}
+			if exists != 0 {
+				continue
+			}
+			if !receipt.Charged {
+				var turns int
+				if err := tx.QueryRowContext(ctx, "SELECT coalesce((SELECT turns FROM usage WHERE account_id = ? AND day = ?), 0)", id, receipt.Day).Scan(&turns); err != nil {
+					return err
+				}
+				if turns == receipt.Before {
+					if err := chargeAdmission(ctx, tx, id, receipt.Day, receipt.Photo, receipt.Limits); err != nil {
+						return err
+					}
+				} else if turns != receipt.Before+1 {
+					return errors.New("quota admission counter diverged")
+				}
+			}
+			if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admissions VALUES (?, ?, ?, ?, ?, ?)", id, client, receipt.Hash, receipt.Day, receipt.Photo, receipt.At.UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	save := func() error {
-		raw, err := json.Marshal(receipts)
-		if err != nil {
-			return err
-		}
-		if err = writeAccountFile(path, raw); err != nil {
-			return err
-		}
-		d, err := os.Open(dir)
-		if err != nil {
-			return err
-		}
-		return errors.Join(d.Sync(), d.Close())
-	}
-	for key, receipt := range receipts {
-		if receipt.Charged {
-			if !receipt.At.IsZero() && time.Since(receipt.At) > idemRetention {
-				delete(receipts, key)
-			}
-			continue
-		}
-		u, err := a.store.GetUsage(ctx, id, receipt.Day)
-		if err != nil {
-			return err
-		}
-		if u.Turns == receipt.Before {
-			if err = a.store.AddUsageWithinQuota(ctx, id, receipt.Day, receipt.Photo, receipt.Limits); err != nil {
-				return err
-			}
-		} else if u.Turns != receipt.Before+1 {
-			return errors.New("quota admission counter diverged")
-		}
-		receipt.Charged = true
-		receipts[key] = receipt
-		if err := save(); err != nil {
-			return err
-		}
-	}
-	if receipt, ok := receipts[identity.ClientID]; ok {
-		if receipt.Hash != identity.Hash {
+	var hash string
+	err = tx.QueryRowContext(ctx, "SELECT request_hash FROM fuel_admissions WHERE account_id = ? AND client_id = ?", id, identity.ClientID).Scan(&hash)
+	if err == nil {
+		if hash != identity.Hash {
 			return errf(409, "idempotency_conflict", false, "client_id was used for a different request")
 		}
-		return nil
+		return tx.Commit()
 	}
-	u, err := a.store.GetUsage(ctx, id, day)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := chargeAdmission(ctx, tx, id, day, photo, limits); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admissions VALUES (?, ?, ?, ?, ?, ?)", id, identity.ClientID, identity.Hash, day, photo, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func chargeAdmission(ctx context.Context, tx *sql.Tx, id, day string, photo bool, limits accounts.Limits) error {
+	if limits.Turns < 0 || limits.PhotoTurns < 0 {
+		return accounts.ErrInvalid
+	}
+	var turns, photos int
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(u.turns, 0), coalesce(u.photo_turns, 0)
+ FROM accounts a LEFT JOIN usage u ON u.account_id = a.id AND u.day = ?
+ WHERE a.id = ? AND a.status = 'active'`, day, id).Scan(&turns, &photos)
+	if errors.Is(err, sql.ErrNoRows) {
+		return accounts.ErrInactive
+	}
 	if err != nil {
 		return err
 	}
-	check := limits
-	if !photo {
-		check.PhotoTurns = 0
+	if (limits.Turns > 0 && turns >= limits.Turns) || (photo && limits.PhotoTurns > 0 && photos >= limits.PhotoTurns) {
+		return accounts.ErrQuota
 	}
-	if err := a.store.CheckQuota(ctx, id, day, check); err != nil {
-		return err
-	}
-	receipt := quotaReceipt{Limits: limits, Hash: identity.Hash, At: time.Now(), Day: day, Photo: photo, Before: u.Turns}
-	receipts[identity.ClientID] = receipt
-	if err := save(); err != nil {
-		return err
-	}
-	if err := a.store.AddUsageWithinQuota(ctx, id, day, photo, limits); err != nil {
-		return err
-	}
-	receipt.Charged = true
-	receipts[identity.ClientID] = receipt
-	return save()
+	_, err = tx.ExecContext(ctx, `INSERT INTO usage(account_id, day, turns, photo_turns) VALUES (?, ?, 1, ?)
+ ON CONFLICT(account_id, day) DO UPDATE SET turns = turns + 1, photo_turns = photo_turns + excluded.photo_turns`, id, day, photo)
+	return err
 }
 
 type accountCommitState struct {
@@ -472,6 +494,9 @@ type accountCommitState struct {
 }
 
 func withinAccountCommit(ctx context.Context, req *requestLease, fn func(context.Context) error) error {
+	if err := CheckTelegramCommit(ctx); err != nil {
+		return err
+	}
 	state := &accountCommitState{request: req}
 	state.active.Store(true)
 	defer state.active.Store(false)

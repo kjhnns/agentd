@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -89,8 +90,8 @@ func TestC6AdminCommands(t *testing.T) {
 				if err != nil || string(raw) != "legacy-data" {
 					t.Fatalf("import: %s %v", raw, err)
 				}
-				if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("source not moved: %v", err)
+				if err := refuseMigratedState(source); err == nil {
+					t.Fatal("source lacks migration fence")
 				}
 			}
 			for _, tc := range []struct {
@@ -188,13 +189,10 @@ func TestC6AccountDaemonWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	bot, err := newAccountsBot(cfg, h)
-	if err != nil {
+	if !errors.Is(err, fuel.ErrTelegramLinkTransactions) || bot != nil {
 		h.Close()
 		store.Close()
-		t.Fatal(err)
-	}
-	if err := bot.Close(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("missing atomic Telegram API must refuse startup: %v", err)
 	}
 	defer store.Close()
 	defer h.Close()
@@ -506,7 +504,7 @@ func TestC6ImportCrashBoundaries(t *testing.T) {
 				if err := runAdmin(context.Background(), cfg, args, &out); err == nil {
 					t.Fatal("expected token failure")
 				}
-				if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(filepath.Join(dir, "private")); err != nil {
 					t.Fatal("move did not precede token", err)
 				}
 				if _, err := db.Exec("DROP TRIGGER stop_import_token"); err != nil {
@@ -619,6 +617,179 @@ func TestC6AccountStartupOwnerGate(t *testing.T) {
 				t.Fatal("shutdown leaked owner lock", err)
 			}
 			owner.Close()
+		})
+	}
+}
+
+func TestC6ImportFenceRecovery(t *testing.T) {
+	steps := []string{"fence", "record", "directory", "move:account-id", "move:private", "move:photos", "sync-source", "sync-destination", "sync-source-parent", "sync-destination-parent", "synced", "account", "token"}
+	for _, step := range steps {
+		t.Run(step, func(t *testing.T) {
+			cfg := adminConfig(t)
+			source := t.TempDir()
+			id, err := fuel.EnsureAccountID(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, err := accounts.AcquireOwner(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock.Close()
+			inode, err := os.Stat(filepath.Join(source, "owner.lock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "private"), []byte("health"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(source, "photos"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "photos", "image"), []byte("photo"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			dir, _ := accounts.AccountDir(cfg.AccountsRoot, id)
+			target := step
+			switch step {
+			case "sync-source":
+				target = "sync:" + source
+			case "sync-destination":
+				target = "sync:" + dir
+			case "sync-source-parent":
+				target = "sync:" + filepath.Dir(source)
+			case "sync-destination-parent":
+				target = "sync:" + filepath.Dir(dir)
+			}
+			crash := errors.New("injected crash")
+			err = importAccountSteps(context.Background(), cfg, source, &bytes.Buffer{}, func(at string) error {
+				if at == target {
+					return crash
+				}
+				return nil
+			})
+			if !errors.Is(err, crash) {
+				t.Fatalf("checkpoint not reached: %v", err)
+			}
+			for _, enabled := range []bool{false, true} {
+				startup := cfg
+				startup.StateDir, startup.AccountsEnabled = source, enabled
+				if owner, err := acquireDaemonState(startup); err == nil {
+					owner.Close()
+					t.Fatalf("startup passed fence, accounts=%v", enabled)
+				}
+			}
+			after, err := os.Stat(filepath.Join(source, "owner.lock"))
+			if err != nil || !os.SameFile(inode, after) {
+				t.Fatal("source lock replaced", err)
+			}
+			if step != "account" && step != "token" {
+				h, store, err := buildAccounts(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				list, err := store.ListAccounts(context.Background())
+				if err != nil || len(list) != 0 {
+					t.Fatal("pending account published", list, err)
+				}
+				if _, release, err := h.TelegramOptions().Registry.Acquire(context.Background(), id); err == nil {
+					release()
+					t.Fatal("pending Service opened")
+				}
+				if err := store.BindAppleSub(context.Background(), id, "subject"); err == nil {
+					t.Fatal("pending account bound")
+				}
+				h.Close()
+				store.Close()
+			}
+			for retry := 0; retry < 2; retry++ {
+				var out bytes.Buffer
+				if err := importAccount(context.Background(), cfg, source, &out); err != nil {
+					t.Fatal("resume", err)
+				}
+				var result map[string]string
+				if err := json.Unmarshal(out.Bytes(), &result); err != nil || result["account_id"] != id {
+					t.Fatal("identity changed", err, out.String())
+				}
+			}
+			for name, want := range map[string]string{"private": "health", "photos/image": "photo"} {
+				raw, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil || string(raw) != want {
+					t.Fatal("lost data", name, err)
+				}
+			}
+			if err := refuseMigratedState(source); err == nil {
+				t.Fatal("completed import lost fence")
+			}
+		})
+	}
+}
+
+func TestC6ImportFilesystemPreflight(t *testing.T) {
+	for _, dry := range []bool{false, true} {
+		t.Run(fmt.Sprint(dry), func(t *testing.T) {
+			cfg := adminConfig(t)
+			source := t.TempDir()
+			cfg.AccountsRoot = "/proc/fuel-import-must-not-create"
+			var src, dest syscall.Stat_t
+			if err := syscall.Stat(source, &src); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Stat("/proc", &dest); err != nil {
+				t.Skip("proc filesystem unavailable")
+			}
+			if src.Dev == dest.Dev {
+				t.Skip("needs a distinct read-only filesystem")
+			}
+			args := []string{"create-account", "--import-state", source}
+			if dry {
+				args = append(args, "--dry-run")
+			}
+			err := runAdmin(context.Background(), cfg, args, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), "share a filesystem") {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(source)
+			if err != nil || len(entries) != 0 {
+				t.Fatal("preflight created source files", err)
+			}
+			if _, err := os.Stat(cfg.AccountsRoot); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("preflight created root", err)
+			}
+		})
+	}
+}
+
+func TestC6ImportPaths(t *testing.T) {
+	for _, mode := range []string{"new-root", "source-symlink", "root-alias-inside-source"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := adminConfig(t)
+			source := t.TempDir()
+			switch mode {
+			case "new-root":
+				cfg.AccountsRoot = filepath.Join(cfg.AccountsRoot, "new", "nested")
+			case "source-symlink":
+				alias := filepath.Join(t.TempDir(), "source")
+				if err := os.Symlink(source, alias); err != nil {
+					t.Fatal(err)
+				}
+				source = alias
+			case "root-alias-inside-source":
+				alias := filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(source, alias); err != nil {
+					t.Fatal(err)
+				}
+				cfg.AccountsRoot = filepath.Join(alias, "accounts-root")
+			}
+			var dry bytes.Buffer
+			err := importDryRun(cfg, source, &dry)
+			if (err == nil) != (mode == "new-root") {
+				t.Fatalf("dry run: %v", err)
+			}
+			err = importAccount(context.Background(), cfg, source, &bytes.Buffer{})
+			if (err == nil) != (mode == "new-root") {
+				t.Fatalf("import: %v", err)
+			}
 		})
 	}
 }

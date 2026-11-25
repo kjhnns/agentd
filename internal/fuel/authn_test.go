@@ -875,3 +875,126 @@ func TestC6LocalWriterInventory(t *testing.T) {
 		}
 	}
 }
+
+func TestC6ForwardedHeaderLines(t *testing.T) {
+	for _, tc := range []struct {
+		lines []string
+		want  string
+	}{
+		{[]string{"203.0.113.123", "198.51.100.9"}, "198.51.100.9"},
+		{[]string{"203.0.113.123", "198.51.100.9, 192.0.2.2"}, "198.51.100.9"},
+		{[]string{"203.0.113.123", "invalid"}, "192.0.2.1"},
+	} {
+		t.Run(strings.Join(tc.lines, "/"), func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/", nil)
+			r.RemoteAddr = "192.0.2.1:1234"
+			for _, line := range tc.lines {
+				r.Header.Add("X-Forwarded-For", line)
+			}
+			if got := proxyClientIP(r, []string{"192.0.2.0/24"}); got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestC6TelegramCommitBarrier(t *testing.T) {
+	for _, mode := range []string{"http", "valid", "stale", "missing-check"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t)
+			err := AccountOwnerCommit(context.Background(), f.h.lifecycle, f.b.ID, func(ctx context.Context) error {
+				request := ctx.Value(accountLeaseKey{}).(*requestLease)
+				if mode != "http" {
+					p := TelegramPrincipal{AccountID: f.b.ID, Kind: ViaTelegram, Scope: accounts.ScopeFull, UserID: 12, Generation: request.lease.Generation()}
+					ctx = context.WithValue(ctx, telegramPrincipalKey{}, p)
+				}
+				if mode != "missing-check" {
+					ctx = context.WithValue(ctx, telegramLinkCheckKey{}, func(context.Context) error {
+						if mode == "stale" {
+							return accounts.ErrUnauthorized
+						}
+						return nil
+					})
+				}
+				called := false
+				err := withinAccountCommit(ctx, request, func(context.Context) error { called = true; return nil })
+				want := mode == "http" || mode == "valid"
+				if called != want || (err == nil) != want {
+					t.Fatalf("called=%v err=%v", called, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestC6TelegramLinksAdapter(t *testing.T) {
+	for _, mode := range []string{"linked", "unlinked", "disabled", "missing-transaction"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAccountFixture(t)
+			ctx := context.Background()
+			if mode == "missing-transaction" {
+				if _, err := f.h.TelegramLinks(); !errors.Is(err, ErrTelegramLinkTransactions) {
+					t.Fatal(err)
+				}
+				adapter := &accountTelegramLinks{reads: f.h.reads}
+				if _, err := adapter.ExecuteTelegramCommand(ctx, TelegramCommand{}); !errors.Is(err, ErrTelegramLinkTransactions) {
+					t.Fatal(err)
+				}
+				return
+			}
+			code, err := f.store.CreateLinkCode(ctx, f.b.ID, accounts.PurposeTelegram)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.RedeemTelegramCode(ctx, code, 12); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "unlinked" {
+				if err := f.store.UnlinkTelegram(ctx, f.b.ID, 12); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "disabled" {
+				if err := f.h.lifecycle.Disable(ctx, f.b.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			adapter := &accountTelegramLinks{reads: f.h.reads}
+			link, err := adapter.ResolveTelegramLink(ctx, 12)
+			if mode == "linked" {
+				if err != nil || link.AccountID != f.b.ID || link.Version == "" {
+					t.Fatal(link, err)
+				}
+			} else if !errors.Is(err, accounts.ErrUnauthorized) {
+				t.Fatal(link, err)
+			}
+		})
+	}
+}
+
+func TestC6LegacyStartupSkipsProtocolEntries(t *testing.T) {
+	for _, chat := range []string{"", protocolChat} {
+		t.Run("chat="+chat, func(t *testing.T) {
+			h := newLocalHarness(t)
+			now := h.clk.Now()
+			entry := Entry{ID: "startup-entry", ClientID: "startup-client-001", Date: now.Format("2006-01-02"), EatenAt: now, CreatedAt: now, Intent: "question", UserText: "meal plan", ModelText: "Plan saved.", Chat: chat, ReqHash: "hash"}
+			if err := h.svc.journal.Append(journalRec{T: "txn", At: now, Entry: &entry}); err != nil {
+				t.Fatal(err)
+			}
+			h.restart()
+			h.svc.Stop()
+			record, _ := h.svc.lookupIdem(entry.ClientID)
+			final := len(record.Response) != 0
+			if final != (chat == "") {
+				t.Fatalf("chat=%q finalized=%v", chat, final)
+			}
+			if h.svc.feed.HasKey("r:"+entry.ID) != (chat == "") {
+				t.Fatal("unexpected legacy reply")
+			}
+		})
+	}
+}
