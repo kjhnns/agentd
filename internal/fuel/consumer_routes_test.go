@@ -46,6 +46,7 @@ var c7Routes = []struct{ method, path, body string }{
 	{"DELETE", "/fuel/goals", `{"base_revision":null}`},
 	{"GET", "/fuel/buttons", ""},
 	{"PUT", "/fuel/buttons/test", `{"pin_rank":1}`},
+	{"POST", "/fuel/buttons/test/log", `{"client_id":"button-log-test"}`},
 	{"POST", "/fuel/workout-buttons", `{"label":"Run","kcal":300,"minutes":30}`},
 	{"DELETE", "/fuel/workout-buttons/missing", ""},
 	{"POST", "/fuel/workouts", `{"client_id":"w1","label":"Run","kcal":300,"minutes":30}`},
@@ -296,13 +297,16 @@ func TestC7ConsumerWriterLeases(t *testing.T) {
 					input = `{"label":"Run","kcal":100,"minutes":10}`
 				}
 				path = base + "/" + create(base, input)["id"].(string)
-			case route.method == "PUT" && strings.HasPrefix(path, "/fuel/buttons/"):
+			case (route.method == "PUT" || route.method == "POST") && strings.HasPrefix(path, "/fuel/buttons/"):
 				create("/fuel/log", `{"client_id":"lease-button-control","text":"meal"}`)
 				uses, err := svc.local.db.LoggedUses(context.Background(), "0001-01-01")
 				if err != nil || len(uses) == 0 {
 					t.Fatal("button fixture missing", err)
 				}
 				path = "/fuel/buttons/" + uses[0].Key
+				if route.method == "POST" {
+					path += "/log"
+				}
 			}
 			request := func() *http.Request {
 				t.Helper()
