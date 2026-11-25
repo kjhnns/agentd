@@ -72,6 +72,7 @@ type ProtocolGoalsContext struct {
 
 // ProtocolGoalsReceipt retains replayable metadata effects without food projections.
 type ProtocolGoalsReceipt struct {
+	DecisionDate string                     `json:"decision_date,omitempty"`
 	User         string                     `json:"user"`
 	Reply        string                     `json:"reply"`
 	Draft        ProtocolGoalDraft          `json:"draft"`
@@ -145,7 +146,7 @@ func goalRevisionEqual(a, b *string) bool {
 	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
 
-func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteRequest) (ProtocolGoalsContext, string, string, error) {
+func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteRequest, at time.Time) (ProtocolGoalsContext, string, string, error) {
 	s := e.Service
 	c := ProtocolGoalsContext{ContextID: req.Context.Turn.ContextID, Message: req.Context.Message.Text, History: []ProtocolGoalsHistory{}}
 	raw, doc, err := consumerGoals(ctx, s.local.db)
@@ -192,7 +193,7 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 		c.SuspensionReason = goals.EnergySuspendedSentence
 	}
 	c.Draft.Facts.TZ = protocolGoalTZ(req.Context.Turn.TZ)
-	effective, err := s.protocolEffectiveGoalFacts(ctx, c.Draft.Facts, req.Context.Turn.TZ)
+	effective, err := s.protocolEffectiveGoalFacts(ctx, c.Draft.Facts, at)
 	if err != nil {
 		return c, "", "", err
 	}
@@ -289,7 +290,11 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 	}
 	var c ProtocolGoalsContext
 	var draftBefore, goalsBefore string
-	err = e.guarded(ctx, func() error { var err error; c, draftBefore, goalsBefore, err = e.goalContext(ctx, req); return err })
+	err = e.guarded(ctx, func() error {
+		var err error
+		c, draftBefore, goalsBefore, err = e.goalContext(ctx, req, t.AcceptedAt)
+		return err
+	})
 	if err != nil {
 		return e.fail(ctx, t, "context", nil, err)
 	}
@@ -322,7 +327,7 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 			answer, err = turnproto.DecodeGoals(raw)
 		}
 		if err == nil {
-			receipt, err = e.checkGoalsAnswer(ctx, c, answer, req.Context.Turn.TZ, direct)
+			receipt, err = e.checkGoalsAnswer(ctx, c, answer, req.Context.Turn.TZ, direct, t.AcceptedAt)
 		}
 		if err == nil {
 			break
@@ -373,7 +378,7 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 			if er != nil {
 				return er
 			}
-			input, er := s.protocolGoalInput(ctx, doc, req.Context.Turn.TZ)
+			input, er := s.protocolGoalInputDate(ctx, r.Goals.DecisionDate)
 			if er != nil {
 				return er
 			}
@@ -419,7 +424,7 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 	return result, nil
 }
 
-func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoalsContext, a turnproto.GoalsAnswer, tz string, pasted bool) (*ProtocolGoalsReceipt, error) {
+func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoalsContext, a turnproto.GoalsAnswer, tz string, pasted bool, at time.Time) (*ProtocolGoalsReceipt, error) {
 	if a.ContextID != c.ContextID {
 		return nil, errors.New("context_id mismatch")
 	}
@@ -469,7 +474,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			}
 		case "ask":
 			asks++
-			effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, tz)
+			effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, at)
 			if err != nil {
 				return nil, err
 			}
@@ -504,7 +509,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
 				return nil, errors.New("custom metric meaning changed")
 			}
-			input, err := e.Service.protocolGoalInput(ctx, doc, tz)
+			input, err := e.Service.protocolGoalInput(ctx, doc, at)
 			if err != nil {
 				return nil, err
 			}
@@ -514,6 +519,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 				r.Reply = line
 				return r, nil
 			}
+			r.DecisionDate = input.Date
 			r.Proposal = &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: p.BaseRevision, Document: p.Document, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now()}
 		case "accept_proposal":
 			accepts++
@@ -537,7 +543,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if issues, _ := goals.Validate(doc); len(issues) > 0 {
 				return nil, fmt.Errorf("invalid document: %s: %s", issues[0].Path, issues[0].Message)
 			}
-			input, err := e.Service.protocolGoalInput(ctx, doc, tz)
+			input, err := e.Service.protocolGoalInput(ctx, doc, at)
 			if err != nil {
 				return nil, err
 			}
@@ -547,6 +553,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 				r.Reply = line
 				return r, nil
 			}
+			r.DecisionDate = input.Date
 			r.Save = c.Proposal
 			r.Reply = "Goals saved."
 		default:
@@ -556,7 +563,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 	if asks > 0 && (proposals > 0 || accepts > 0) {
 		return nil, errors.New("ask must be the only terminal operation")
 	}
-	effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, tz)
+	effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, at)
 	if err != nil {
 		return nil, err
 	}
@@ -570,7 +577,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if issues, _ := goals.Validate(doc); len(issues) > 0 {
 				return nil, fmt.Errorf("invalid document: %s: %s", issues[0].Path, issues[0].Message)
 			}
-			input, err := e.Service.protocolGoalInput(ctx, doc, tz)
+			input, err := e.Service.protocolGoalInput(ctx, doc, at)
 			if err != nil {
 				return nil, err
 			}
@@ -584,6 +591,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if err != nil {
 				return nil, err
 			}
+			r.DecisionDate = input.Date
 			r.Proposal = &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: c.BaseRevision, Document: raw, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now()}
 			r.Reply = "Here is a starting point. Save it, or tell me what to change."
 		} else if a.Reply == "" {
@@ -811,7 +819,15 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 			if err != nil {
 				return err
 			}
-			input, err := s.protocolGoalInput(ctx, doc, "")
+			date := r.DecisionDate
+			if date == "" {
+				// Older receipts retain the accepted instant but have no decision date.
+				date, err = protocolGoalDecisionDate(ctx, s.local.db, doc, t.AcceptedAt)
+				if err != nil {
+					return err
+				}
+			}
+			input, err := s.protocolGoalInputDate(ctx, date)
 			if err != nil {
 				return err
 			}
@@ -825,7 +841,8 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 			body = append(body, []byte(`,"base_revision":`)...)
 			body = append(body, base...)
 			body = append(body, '}')
-			request, _ := http.NewRequestWithContext(ctx, http.MethodPut, "/fuel/goals", nil)
+			saveCtx := context.WithValue(ctx, protocolGoalSaveDateKey{}, date)
+			request, _ := http.NewRequestWithContext(saveCtx, http.MethodPut, "/fuel/goals", nil)
 			if _, err = s.consumerPutGoals(request, s.local.db, body); err != nil {
 				return err
 			}

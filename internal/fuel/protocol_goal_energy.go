@@ -4,9 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/url"
-	"strconv"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
@@ -154,11 +152,15 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 			if safety.StatedDates == nil {
 				safety.StatedDates = map[string]string{}
 			}
-			input, err := e.Service.protocolGoalInput(ctx, goals.Doc{}, tz)
+			// Statement dates follow the interview calendar, not a candidate document.
+			loc, err := protocolLoadLocation(tz)
+			if tz == "" {
+				loc, err = protocolCalendarFallback(ctx, tx)
+			}
 			if err != nil {
 				return err
 			}
-			date := input.Date
+			date := accountDate(e.Service.o.Now(), loc)
 			for _, field := range []struct {
 				key      string
 				supplied bool
@@ -203,19 +205,51 @@ func (s *Service) protocolGoalsGuard(ctx context.Context, db consumerMetaReader,
 	facts.Weights = input.Weights
 	facts = goals.ResolveSafetyFacts(facts, input.Date)
 	doc.SafetyFacts = &facts
-	return protocolGoalsRefusal(doc, facts, message, pasted, s.o.Now(), input), nil
+	at, err := time.Parse("2006-01-02", input.Date)
+	if err != nil {
+		return "", err
+	}
+	return protocolGoalsRefusal(doc, facts, message, pasted, at, input), nil
+}
+
+// protocolGoalDecisionDate selects the calendar of the document being decided.
+func protocolGoalDecisionDate(ctx context.Context, db consumerMetaReader, doc goals.Doc, at time.Time) (string, error) {
+	if doc.TZ == "" {
+		_, stored, err := consumerGoalsDocument(ctx, db)
+		if err != nil {
+			return "", err
+		}
+		if stored != nil {
+			doc.TZ = stored.TZ
+		}
+	}
+	var loc *time.Location
+	var err error
+	if doc.TZ != "" {
+		loc, err = time.LoadLocation(doc.TZ)
+	} else {
+		loc, err = protocolCalendarFallback(ctx, db)
+	}
+	if err != nil {
+		return "", err
+	}
+	return accountDate(at, loc), nil
+}
+
+func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, at time.Time) (goals.Input, error) {
+	date, err := protocolGoalDecisionDate(ctx, s.local.db, doc, at)
+	if err != nil {
+		return goals.Input{}, err
+	}
+	return s.protocolGoalInputDate(ctx, date)
 }
 
 // Read through a separate connection so PUT can hold its writer transaction.
-func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, tz string) (goals.Input, error) {
-	if doc.TZ != "" {
-		tz = doc.TZ
+func (s *Service) protocolGoalInputDate(ctx context.Context, date string) (goals.Input, error) {
+	in := goals.Input{Date: date}
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		return in, err
 	}
-	loc, err := protocolLoadLocation(tz)
-	if err != nil || tz == "" {
-		loc = s.locOr()
-	}
-	in := goals.Input{Date: s.o.Now().In(loc).Format("2006-01-02")}
 	u := url.URL{Scheme: "file", Path: s.o.StorePath}
 	u.RawQuery = "mode=ro"
 	db, err := sql.Open("sqlite", u.String())
@@ -223,15 +257,6 @@ func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, tz strin
 		return in, err
 	}
 	defer db.Close()
-	if tz == "" && s.o.AccountID != "" {
-		var offset string
-		err := db.QueryRowContext(ctx, "SELECT value FROM store_metadata WHERE key='protocol.utc_offset'").Scan(&offset)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return in, err
-		}
-		seconds, _ := strconv.Atoi(offset)
-		in.Date = s.o.Now().In(protocolOffsetZone(seconds)).Format("2006-01-02")
-	}
 	rows, err := db.QueryContext(ctx, `SELECT id,record_date,kg,created_at FROM weights WHERE deleted_at IS NULL`)
 	if err != nil {
 		return in, err
@@ -262,7 +287,7 @@ func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, tz strin
 }
 
 // PUT preserves C7 direct authority only when no complete basis is known.
-func (s *Service) protocolCheckGoalsPut(ctx context.Context, db *sqlstore.ConsumerTransaction, doc goals.Doc) error {
+func (s *Service) protocolCheckGoalsPut(ctx context.Context, db *sqlstore.ConsumerTransaction, doc goals.Doc, date string) error {
 	safety, err := protocolReadGoalSafety(ctx, db)
 	if err != nil {
 		return err
@@ -270,7 +295,7 @@ func (s *Service) protocolCheckGoalsPut(ctx context.Context, db *sqlstore.Consum
 	if safety.Ineligible && goalHasEnergy(doc) {
 		return consumerInvalid("goals", goalMinorReply)
 	}
-	input, err := s.protocolGoalInput(ctx, doc, "")
+	input, err := s.protocolGoalInputDate(ctx, date)
 	if err != nil {
 		return err
 	}
@@ -339,7 +364,7 @@ func protocolGoalWeights(ctx context.Context, db consumerMetaReader) ([]goals.We
 	return out, nil
 }
 
-func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Facts, tz string) (goals.Facts, error) {
+func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Facts, at time.Time) (goals.Facts, error) {
 	safety, err := protocolReadGoalSafety(ctx, s.local.db)
 	if err != nil {
 		return facts, err
@@ -347,7 +372,7 @@ func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Fa
 	facts = protocolMergeGoalFacts(facts, safety.Facts)
 	facts.WeightKG = safety.Facts.WeightKG
 	facts.WeightDate = safety.Facts.WeightDate
-	input, err := s.protocolGoalInput(ctx, goals.Doc{}, tz)
+	input, err := s.protocolGoalInput(ctx, goals.Doc{TZ: facts.TZ}, at)
 	facts.Weights = input.Weights
 	return goals.ResolveSafetyFacts(facts, input.Date), err
 }

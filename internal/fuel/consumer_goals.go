@@ -107,7 +107,11 @@ func consumerCheckRevision(ctx context.Context, db consumerMetaReader, base json
 	return nil
 }
 
+// protocolGoalSaveDateKey carries an accepted receipt date through the shared PUT checks.
+type protocolGoalSaveDateKey struct{}
+
 func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {
+	at := s.o.Now()
 	// Persist a derived safety record before this route can clear the draft.
 	if err := protocolEnsureGoalSafetyStore(r.Context(), db); err != nil {
 		return nil, err
@@ -142,7 +146,14 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 		if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
 			return consumerIssues(issues)
 		}
-		if err := s.protocolCheckGoalsPut(r.Context(), db, doc); err != nil {
+		date, _ := r.Context().Value(protocolGoalSaveDateKey{}).(string)
+		if date == "" {
+			date, err = protocolGoalDecisionDate(r.Context(), db, doc, at)
+			if err != nil {
+				return err
+			}
+		}
+		if err := s.protocolCheckGoalsPut(r.Context(), db, doc, date); err != nil {
 			return err
 		}
 		// Publish the document and its retained definitions together.

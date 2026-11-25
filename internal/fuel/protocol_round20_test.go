@@ -254,7 +254,7 @@ func TestProtocolRound20EnergyLifetime(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			in, err := h.svc.protocolGoalInput(ctx, *stored, "")
+			in, err := h.svc.protocolGoalInput(ctx, *stored, h.clk.Now())
 			if err != nil {
 				t.Fatal(err)
 			}

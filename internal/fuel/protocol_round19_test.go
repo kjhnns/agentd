@@ -180,7 +180,7 @@ func TestProtocolRound19GoalZones(t *testing.T) {
 					c.Draft.Facts = facts
 					a.Operations = []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: raw})}
 				}
-				r, err := e.checkGoalsAnswer(context.Background(), c, a, tz, path == "paste")
+				r, err := e.checkGoalsAnswer(context.Background(), c, a, tz, path == "paste", h.clk.Now())
 				if path != "template" && strings.HasPrefix(tz, "UTC+") {
 					if err == nil {
 						t.Fatal("published invalid zone")
@@ -229,7 +229,7 @@ func TestProtocolRound19EnergyWeights(t *testing.T) {
 			raw, _ := json.Marshal(doc)
 			c := ProtocolGoalsContext{ContextID: "ctx", Draft: ProtocolGoalDraft{Facts: goals.Facts{WeightKG: gp(120.0)}}}
 			a := turnproto.GoalsAnswer{ContextID: c.ContextID, Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: raw})}}
-			r, err := e.checkGoalsAnswer(ctx, c, a, "UTC", true)
+			r, err := e.checkGoalsAnswer(ctx, c, a, "UTC", true, h.clk.Now())
 			if err != nil || (r.Proposal != nil) != tc.want {
 				t.Fatalf("proposal: %+v %v", r, err)
 			}
@@ -242,7 +242,7 @@ func TestProtocolRound19EnergyWeights(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.Operations = []turnproto.GoalsOperation{goalOp("accept_proposal", turnproto.GoalsPayload{ProposalID: c.Proposal.ID})}
-			r, err = e.checkGoalsAnswer(ctx, c, a, "UTC", true)
+			r, err = e.checkGoalsAnswer(ctx, c, a, "UTC", true, h.clk.Now())
 			if err != nil || r.Save != nil || !strings.Contains(r.Reply, "below 1200") {
 				t.Fatalf("accepted changed weight: %+v %v", r, err)
 			}
