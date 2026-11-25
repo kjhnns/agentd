@@ -1,0 +1,123 @@
+{
+ "schema": 2,
+ "protein_g": {
+  "kind": "floor",
+  "value": 160
+ },
+ "sat_fat_g": {
+  "kind": "budget",
+  "energy_frac": 0.07
+ },
+ "fiber_g": {
+  "kind": "floor",
+  "value": 35
+ },
+ "kcal": {
+  "kind": "pace",
+  "rest": 2600,
+  "training": 3000
+ },
+ "net_carbs_g": {
+  "kind": "pace",
+  "rest": null,
+  "training": null
+ },
+ "caffeine_mg": {
+  "kind": "cap",
+  "value": 400
+ },
+ "alcohol_g_week": {
+  "kind": "cap",
+  "value": 30
+ },
+ "strength_per_week": 3,
+ "weight_band_kg": [
+  79,
+  81
+ ],
+ "eating_window": {
+  "start": "07:00",
+  "end": "20:30"
+ },
+ "tz": "Europe/Zurich",
+ "reference_mass_kg": 80,
+ "carbs_g": {
+  "kind": "floor",
+  "unit": "total",
+  "g_per_kg": {
+   "low": 3,
+   "moderate": 5,
+   "long": 6
+  },
+  "class_minutes": {
+   "moderate": 45,
+   "long": 90
+  }
+ },
+ "energy": {
+  "maintenance": null,
+  "deficit_kcal": 0,
+  "run_cost_kcal_per_kg_km": 1.0,
+  "energy_density_kcal_per_kg": 7700,
+  "calibration": {
+   "start_date": "2026-10-02",
+   "min_days": 14,
+   "max_days": 21,
+   "min_complete_kcal": 1500,
+   "min_weigh_days": 10,
+   "edge_days": 5,
+   "min_edge_weigh_days": 3,
+   "max_uncertainty_kcal": 200,
+   "max_age_days": 7,
+   "drift_kcal": 150,
+   "drift_uncertainty_factor": 2,
+   "drift_days": 7,
+   "break_dates": []
+  }
+ },
+ "levers": {
+  "reference": {
+   "psyllium_g": 10,
+   "beta_glucan_g": 3.5,
+   "nuts_g": 30,
+   "pulses_g": 130,
+   "plant_protein_g": null
+  },
+  "estimator": {
+   "beta_glucan_g_per_100": {
+    "rolled_oats": 4,
+    "oat_bran": 7,
+    "barley": 4,
+    "oat_drink": 0.4
+   },
+   "pulses_dry_to_cooked": 2.5
+  },
+  "avg_min_covered_days": 3,
+  "coffee_default_brew_method": null
+ },
+ "strength": {
+  "set_variables": [
+   "Fuel e2e push ups",
+   "Fuel e2e pull ups",
+   "Fuel e2e squats",
+   "Fuel e2e burpees",
+   "Fuel e2e sit ups",
+   "Fuel e2e squat curl push"
+  ],
+  "session_min_sets": 3,
+  "strava_sport_types": [
+   "WeightTraining"
+  ]
+ },
+ "clinician": {
+  "bp": {
+   "home": null,
+   "office": null,
+   "ambulatory": null
+  },
+  "symptom_review_rules": [],
+  "hard_sets": null,
+  "strength_test_protocol": null
+ },
+ "info_url": "https://site.gojoe.run/brkGEwlVPGzT6U0s"
+}
