@@ -39,6 +39,14 @@ func (s *Store) CommitLocal(ctx context.Context, events []LocalEvent, values []L
 		return err
 	}
 	defer tx.Rollback()
+	if err := commitLocal(ctx, tx, events, values, export); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func commitLocal(ctx context.Context, tx *sql.Tx, events []LocalEvent, values []LocalValue, export bool) error {
+	var err error
 	for _, e := range events {
 		if !json.Valid(e.Data) {
 			return errors.New("invalid local event")
@@ -103,7 +111,7 @@ func (s *Store) CommitLocal(ctx context.Context, events []LocalEvent, values []L
 	if _, err = tx.ExecContext(ctx, `INSERT INTO store_metadata(key,value) VALUES('last_write',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, stamp(time.Now())); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 func (s *Store) LocalEvents(ctx context.Context, stream string) ([]json.RawMessage, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT payload FROM local_events WHERE stream=? ORDER BY seq`, stream)

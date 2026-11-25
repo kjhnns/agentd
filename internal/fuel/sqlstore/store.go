@@ -29,8 +29,9 @@ var ErrConflict = errors.New("sqlstore: identity conflict")
 // Store owns one serialized connection. DSN pragmas also apply if database/sql
 // replaces that connection. Other processes use WAL and the busy timeout.
 type Store struct {
-	db       *sql.DB
-	readOnly bool
+	db             *sql.DB
+	readOnly       bool
+	consumerSchema bool
 }
 
 // OpenOption configures database opening.
@@ -40,8 +41,8 @@ type openOptions struct {
 	consumerSchema bool
 }
 
-// WithConsumerSchema enables migration 7 for consumer data.
-// Upgraded stores remain at schema 7 when reopened without this option.
+// WithConsumerSchema enables consumer accessors and migrations through schema 8.
+// Reopening without this option preserves the schema but disables the accessors.
 func WithConsumerSchema() OpenOption {
 	return func(o *openOptions) { o.consumerSchema = true }
 }
@@ -75,7 +76,7 @@ func Open(path string, options ...OpenOption) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, consumerSchema: opts.consumerSchema}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var mode string

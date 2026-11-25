@@ -154,6 +154,43 @@ CREATE INDEX workouts_date ON workouts(record_date) WHERE deleted_at IS NULL;
 CREATE TABLE weights(id TEXT PRIMARY KEY NOT NULL, record_date TEXT, kg REAL, source TEXT, source_id TEXT, created_at TEXT, deleted_at TEXT);
 CREATE UNIQUE INDEX weights_source_id ON weights(source, source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX weights_date ON weights(record_date, created_at) WHERE deleted_at IS NULL;
+`, `
+CREATE TABLE turns (
+ id TEXT PRIMARY KEY NOT NULL CHECK(id<>''),
+ client_id TEXT NOT NULL UNIQUE CHECK(client_id<>''),
+ request_hash TEXT NOT NULL CHECK(request_hash<>''),
+ state TEXT NOT NULL CHECK(state IN ('accepted','committed','failed')),
+ backend TEXT NOT NULL CHECK(backend<>''),
+ profile TEXT NOT NULL CHECK(profile<>''),
+ accepted_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL,
+ metadata BLOB NOT NULL CHECK(json_valid(metadata)),
+ failure BLOB CHECK(failure IS NULL OR json_valid(failure))
+);
+CREATE INDEX turns_state ON turns(state,accepted_at,id);
+CREATE TABLE turn_receipts (
+ turn_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id),
+ outcome BLOB NOT NULL CHECK(json_valid(outcome)),
+ committed_at TEXT NOT NULL,
+ projected_at TEXT
+);
+CREATE TABLE plans (
+ id TEXT PRIMARY KEY NOT NULL CHECK(id<>''),
+ version TEXT NOT NULL CHECK(version<>''),
+ label TEXT NOT NULL,
+ items BLOB NOT NULL CHECK(json_valid(items) AND json_type(items)='array'),
+ metadata BLOB NOT NULL CHECK(json_valid(metadata)),
+ consumable INTEGER NOT NULL CHECK(consumable IN (0,1)),
+ created_at TEXT NOT NULL,
+ consumed_at TEXT,
+ consumed_by TEXT REFERENCES turns(id)
+);
+CREATE TABLE metric_registry (
+ id TEXT PRIMARY KEY NOT NULL CHECK(id<>''),
+ unit TEXT NOT NULL CHECK(unit<>''),
+ describe TEXT NOT NULL CHECK(describe<>''),
+ first_seen TEXT NOT NULL
+);
 `}
 
 func (s *Store) migrate(ctx context.Context, consumerSchema bool) error {

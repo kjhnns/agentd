@@ -8,10 +8,13 @@ import (
 	"time"
 )
 
-// ErrConsumerSchema means the store has not enabled the consumer migration.
+// ErrConsumerSchema means this handle has not enabled consumer access.
 var ErrConsumerSchema = errors.New("sqlstore: consumer schema is not enabled")
 
 func (s *Store) requireConsumerSchema(ctx context.Context) error {
+	if !s.consumerSchema {
+		return ErrConsumerSchema
+	}
 	var version int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err

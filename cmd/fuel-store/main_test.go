@@ -542,13 +542,13 @@ func TestCommandsPreserveConsumerSchemaVersions(t *testing.T) {
 	})}
 	t.Cleanup(func() { variablesClient = oldClient })
 	t.Setenv("FUEL_TEST_KEY", "test-key")
-	for _, tt := range []struct{ version, tables int }{{6, 16}, {7, 20}} {
+	for _, tt := range []struct{ version, tables int }{{6, 16}, {7, 20}, {8, 24}} {
 		t.Run(fmt.Sprint(tt.version), func(t *testing.T) {
 			for _, name := range []string{"status", "backup", "restore-check", "compare", "export", "export-legacy", "import", "import-dry-run"} {
 				t.Run(name, func(t *testing.T) {
 					path := filepath.Join(t.TempDir(), "fuel.sqlite")
 					var options []sqlstore.OpenOption
-					if tt.version == 7 {
+					if tt.version >= 7 {
 						options = append(options, sqlstore.WithConsumerSchema())
 					}
 					s, err := sqlstore.Open(path, options...)
@@ -558,7 +558,7 @@ func TestCommandsPreserveConsumerSchemaVersions(t *testing.T) {
 					if err := s.SetLocalMeta(ctx, "local_initialized", "true"); err != nil {
 						t.Fatal(err)
 					}
-					if tt.version == 7 {
+					if tt.version >= 7 {
 						at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 						if err := s.UpsertButton(ctx, sqlstore.ButtonPreference{Key: "food", UpdatedAt: at}); err != nil {
 							t.Fatal(err)
@@ -573,8 +573,34 @@ func TestCommandsPreserveConsumerSchemaVersions(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					if tt.version == 8 {
+						at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+						if _, _, err := s.AdmitTurn(ctx, sqlstore.TurnAdmission{ID: "turn", ClientID: "client", RequestHash: "hash", Backend: "backend", Profile: "minimum/1", At: at}); err != nil {
+							t.Fatal(err)
+						}
+						plan := sqlstore.Plan{ID: "plan", Version: "v1", Items: json.RawMessage(`[{"name":"nuts","custom":{"x_nuts_g":20}}]`), Consumable: true, CreatedAt: at}
+						if _, err := s.CommitTurn(ctx, "turn", sqlstore.TurnCommit{At: at, Operations: []sqlstore.TurnOperation{{Plan: &plan}}, Metrics: []sqlstore.MetricDefinition{{ID: "x_nuts_g", Unit: "g", Describe: "Nuts", FirstSeen: at}}, Outcome: json.RawMessage(`{"plan_id":"plan"}`)}); err != nil {
+							t.Fatal(err)
+						}
+					}
+
 					if err := s.Close(); err != nil {
 						t.Fatal(err)
+					}
+					if tt.version == 7 {
+						// Schema 8 only adds these four tables.
+						db, err := sql.Open("sqlite", path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, query := range []string{"DROP TABLE turn_receipts", "DROP TABLE plans", "DROP TABLE metric_registry", "DROP TABLE turns", "PRAGMA user_version=7"} {
+							if _, err := db.Exec(query); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := db.Close(); err != nil {
+							t.Fatal(err)
+						}
 					}
 					before, err := os.ReadFile(path)
 					if err != nil {
@@ -627,10 +653,17 @@ func TestCommandsPreserveConsumerSchemaVersions(t *testing.T) {
 						}
 						for _, table := range []string{"buttons", "workout_buttons", "workouts", "weights"} {
 							n, exists := c[table]
-							if exists != (tt.version == 7) || (exists && n != 1) {
+							if exists != (tt.version >= 7) || (exists && n != 1) {
 								t.Fatalf("%s count=%d exists=%t", table, n, exists)
 							}
 						}
+						for _, table := range []string{"turns", "turn_receipts", "plans", "metric_registry"} {
+							n, exists := c[table]
+							if exists != (tt.version == 8) || (exists && n != 1) {
+								t.Fatalf("%s count=%d exists=%t", table, n, exists)
+							}
+						}
+
 					}
 					if name == "status" || name == "restore-check" {
 						if lines := strings.Count(out, "\n"); lines != tt.tables+1 {
