@@ -199,7 +199,11 @@ func TestRound26EnergyFloorLiveReplay(t *testing.T) {
 			}
 			out := goalRun(t, h, "energy", message, goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer { return a }))
 			p := goalProposal(out)
-			line := fmt.Sprintf("The %s energy target I can propose for you is %.0f kcal per day. I used that.", bound, want)
+			quantity := "daily energy target"
+			if shape == "live facts only" || shape == "honest template" || shape == "explicit delta" || shape == "upper delta" || shape == "upper baseline" {
+				quantity = "energy baseline"
+			}
+			line := fmt.Sprintf("The %s %s I can propose for you is %.0f kcal per day. I used that.", bound, quantity, want)
 			if p == nil || !strings.HasPrefix(goalReply(out), line) || strings.Contains(goalReply(out), "I saved 900") {
 				t.Fatalf("proposal=%+v reply=%s", p, goalReply(out))
 			}

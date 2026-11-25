@@ -685,7 +685,7 @@ func TestC6SQLWriterCallSites(t *testing.T) {
 		"Backup":              "export protocolSnapshot",
 		// The goal safety record is written only through protocolWriteGoalSafety, whose callers hold the account write guard (rememberGoalSafety in e.guarded; protocolEnsureGoalSafety and the weights route inside guarded write routes). protocolReadGoalSafety never writes.
 		// The goals turn functions and the client offset write of Execute and executeGoals run inside the executor guard (e.guarded), which is the account write guard.
-		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight applyGoalsReceipt rememberGoalSafety protocolEnsureGoalSafetyStore",
+		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight applyGoalsReceipt rememberGoalSafety rememberGoalDocument protocolEnsureGoalSafetyStore",
 		"CommitLocal":      "initLocal projectProtocolFailure goalsTurnResponse", // projectProtocolFailure commits inside the executor guard
 		// Safety facts and calendar offsets use the account write guard.
 		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerWriteGoals consumerDeleteGoals goalContext applyGoalsReceipt rememberGoalSafety protocolRememberOffset protocolWriteGoalSafety",

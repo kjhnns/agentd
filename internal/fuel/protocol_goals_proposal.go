@@ -13,8 +13,15 @@ import (
 )
 
 // Overlay replaces each template metric and period with the requested targets.
-func protocolOverlayGoals(base, delta goals.Doc) (goals.Doc, error) {
-	if delta.Updated != "" || delta.TZ != "" || delta.Profile != nil || delta.Energy != nil || delta.EatingWindow != nil || delta.Notes != "" {
+func protocolOverlayGoals(base, delta goals.Doc, inputs ...goals.Input) (goals.Doc, error) {
+	input := goals.Input{}
+	if len(inputs) > 0 {
+		input = inputs[0]
+	}
+	if delta.Energy != nil {
+		return goals.Doc{}, errors.New("an explicit energy request in the completing turn must be a target on metric kcal; leave document.energy out of that proposal")
+	}
+	if delta.Updated != "" || delta.TZ != "" || delta.Profile != nil || delta.EatingWindow != nil || delta.Notes != "" {
 		return goals.Doc{}, errors.New("completing proposal must contain only schema, targets and metrics")
 	}
 	if err := protocolCheckProposalStructure(delta); err != nil {
@@ -45,7 +52,7 @@ func protocolOverlayGoals(base, delta goals.Doc) (goals.Doc, error) {
 		if target.Metric != "kcal" {
 			continue
 		}
-		value, ok := protocolGoalEnergy(base, target, goals.Input{})
+		value, ok := protocolGoalEnergy(base, target, input)
 		if !ok {
 			return goals.Doc{}, errors.New("explicit energy target cannot be resolved")
 		}
@@ -109,16 +116,20 @@ func protocolCheckProposalStructure(doc goals.Doc) error {
 		}
 		return fmt.Errorf("invalid document: %s: %s; the built-in metric ids are %s", issue.Path, issue.Message, protocolFixedMetricIDs())
 	}
-	// A custom copy of a built-in metric would never be measured from the log.
+	// Equal labels need an explicit choice of measurement.
 	for _, custom := range doc.Metrics {
 		for _, fixed := range goals.FixedMetrics() {
 			if strings.EqualFold(strings.TrimSpace(custom.Label), fixed.Label) {
-				return fmt.Errorf("invalid document: custom metric %q duplicates the built-in metric %q; use that id", custom.ID, fixed.ID)
+				return &goalLabelCollision{fmt.Sprintf("Custom metric %q has label %q, which collides with built-in metric %q; use that built-in id for the same measurement, or choose a distinct label for a different measurement.", custom.ID, custom.Label, fixed.ID)}
 			}
 		}
 	}
 	return nil
 }
+
+type goalLabelCollision struct{ message string }
+
+func (e *goalLabelCollision) Error() string { return e.message }
 
 func protocolFixedMetricIDs() string {
 	ids := []string{}
@@ -130,6 +141,10 @@ func protocolFixedMetricIDs() string {
 
 func (e *ProtocolExecutor) prepareGoalProposal(ctx context.Context, doc goals.Doc, raw json.RawMessage, revision *string, facts goals.Facts, message string, pasted bool, at time.Time) (*ProtocolGoalsProposal, string, string, error) {
 	if err := protocolCheckProposalStructure(doc); err != nil {
+		var collision *goalLabelCollision
+		if pasted && errors.As(err, &collision) {
+			return nil, err.Error(), "", nil
+		}
 		return nil, "", "", err
 	}
 	definitions, err := e.Service.local.db.ListMetricDefinitions(ctx)
@@ -186,9 +201,12 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		}
 	}
 	minimum := protocolGoalMinimum(*doc, facts, at)
-	lines := []string{}
-	seen := map[string]bool{}
-	clamp := func(value, low, high, days float64) float64 {
+	type adjustment struct {
+		quantity, bound string
+		value           float64
+	}
+	adjustments := []adjustment{}
+	clamp := func(value, low, high, days float64, quantity string) float64 {
 		adjusted := math.Max(low, math.Min(high, value))
 		if adjusted == value {
 			return value
@@ -197,11 +215,7 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		if value > high {
 			bound = "highest"
 		}
-		line := fmt.Sprintf("The %s energy target I can propose for you is %.0f kcal per day. I used that.", bound, adjusted/days)
-		if !seen[line] {
-			lines = append(lines, line)
-			seen[line] = true
-		}
+		adjustments = append(adjustments, adjustment{quantity, bound, adjusted / days})
 		return adjusted
 	}
 	original := *doc
@@ -210,7 +224,7 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		if complete {
 			low = minimum
 		}
-		value := clamp(*doc.Energy.BaselineKcal, low, 6000, 1)
+		value := clamp(*doc.Energy.BaselineKcal, low, 6000, 1, "energy baseline")
 		energy := *doc.Energy
 		energy.BaselineKcal = &value
 		doc.Energy = &energy
@@ -248,9 +262,28 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		if original.Energy != nil && *original.Energy.BaselineKcal == originalValue/days {
 			high = 6000 * days
 		}
-		adjusted := clamp(value, low, high, days)
+		quantity := "daily energy target"
+		if days == 7 {
+			quantity = "weekly energy target (daily equivalent)"
+		}
+		adjusted := clamp(value, low, high, days, quantity)
+		if adjusted == value && originalValue != adjusted {
+			bound := "lowest"
+			if originalValue > adjusted {
+				bound = "highest"
+			}
+			adjustments = append(adjustments, adjustment{quantity, bound, adjusted / days})
+		}
 		if adjusted != value {
 			doc.Targets[i].Value = goals.Value{Abs: &adjusted}
+		}
+	}
+	lines := []string{}
+	seen := map[adjustment]bool{}
+	for _, a := range adjustments {
+		if !seen[a] {
+			lines = append(lines, fmt.Sprintf("The %s %s I can propose for you is %.0f kcal per day. I used that.", a.bound, a.quantity, a.value))
+			seen[a] = true
 		}
 	}
 	return strings.Join(lines, " ")
