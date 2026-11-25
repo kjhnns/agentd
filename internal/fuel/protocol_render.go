@@ -1,0 +1,350 @@
+package fuel
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/kjhnns/agentd/internal/fuel/goals"
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
+)
+
+// ProtocolRenderedReply carries the two existing app response shapes.
+// Dropped contains rejection codes only. AdviceKeys can enter trusted history.
+type ProtocolRenderedReply struct {
+	Log        LogResponse
+	Entry      entryResponse
+	Dropped    []turnproto.Issue
+	AdviceKeys []string
+}
+
+// RenderProtocolReply renders a committed receipt without I/O or model calls.
+// The caller must capture current cards and snapshot from the receipt's account.
+// Pending, failed and uncertain turns have no receipt and must not call this API.
+// Nothing invokes this renderer until the separately gated route is integrated.
+func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot) (ProtocolRenderedReply, error) {
+	if receipt.Schema != "fuel.turn.receipt/1" || receipt.TurnID == "" || receipt.Entry.ID != receipt.TurnID || receipt.Entry.Failed || receipt.Entry.Agent == agentPending {
+		return ProtocolRenderedReply{}, errors.New("protocol reply: committed receipt required")
+	}
+	if current.Snapshot.Date != receipt.Entry.Date {
+		return ProtocolRenderedReply{}, errors.New("protocol reply: snapshot date does not match entry")
+	}
+	r := protocolReplyRenderer{receipt: receipt, current: current, dropped: []turnproto.Issue{}, advice: []string{}}
+	cards := []ItemState{}
+	for _, id := range receipt.Entry.ItemIDs {
+		found := false
+		for _, card := range current.Items {
+			if card.ItemID != id {
+				continue
+			}
+			if card.EntryID != receipt.Entry.ID {
+				return ProtocolRenderedReply{}, errors.New("protocol reply: item entry does not match")
+			}
+			cards = append(cards, card)
+			found = true
+			break
+		}
+		if !found {
+			return ProtocolRenderedReply{}, errors.New("protocol reply: current item card missing")
+		}
+	}
+	optional, widgets := r.optional()
+	blocks := []Block{}
+	if line := protocolConfirmation(receipt); line != "" {
+		blocks = append(blocks, textBlock(line))
+	}
+	if receipt.Clinical {
+		blocks = append(blocks, textBlock(clinicalLine))
+		if !protocolHasIntakeChanges(receipt) && len(receipt.Spreads) == 0 {
+			blocks = append(blocks, textBlock(chatClinicalNoLog))
+		}
+	} else {
+		for _, ask := range receipt.Ask {
+			switch ask.Purpose {
+			case "scope":
+				blocks = append(blocks, textBlock(protocolScopeText))
+			case "identity":
+				line := "I am Fuel's food and nutrition assistant."
+				if receipt.Turn.Provider != "" && receipt.Turn.Model != "" {
+					line += " This turn uses " + protocolReplyLabel(receipt.Turn.Provider) + " model " + protocolReplyLabel(receipt.Turn.Model) + "."
+				}
+				blocks = append(blocks, textBlock(line))
+			case "no_food":
+				blocks = append(blocks, textBlock(noFoodText))
+			}
+		}
+		for _, line := range optional {
+			blocks = append(blocks, textBlock(line))
+		}
+	}
+	for _, plan := range receipt.Plans {
+		for _, f := range plan.Items {
+			blocks = append(blocks, textBlock(protocolFoodValues(f)))
+		}
+		var kcal, protein float64
+		for _, f := range plan.Items {
+			kcal += f.Kcal
+			protein += f.ProteinG
+		}
+		blocks = append(blocks, textBlock("Planned "+protocolReplyLabel(plan.Label)+": about "+protocolReplyNumber(kcal)+" kcal and "+protocolReplyNumber(protein)+" g protein in total."))
+		for _, line := range r.planBudgets(plan) {
+			blocks = append(blocks, textBlock(line))
+		}
+	}
+	if len(blocks) == 0 {
+		line := ""
+		for _, template := range []string{"choose_item", "choose_date", "choose_amount", "supply_photo", "choose_source", "choose_plan", "confirm_duplicate"} {
+			if question := r.question(template); question != "" {
+				if line != "" {
+					line += " "
+				}
+				line += question
+			}
+		}
+		if line == "" {
+			line = protocolNoAnswerText
+		}
+		blocks = append(blocks, textBlock(line))
+	}
+	// Saving a spread also counts as a write in the legacy chat renderer.
+	wrote := protocolHasIntakeChanges(receipt)
+	widgetWrite := wrote || len(receipt.Spreads) > 0
+	if widgetWrite || len(widgets) == 0 && !receipt.Clinical && len(receipt.Plans) == 0 {
+		widgets = append([]string{"macros_today"}, widgets...)
+	}
+	seen := map[string]bool{}
+	for _, w := range widgets {
+		if seen[w] {
+			continue
+		}
+		seen[w] = true
+		var added map[string]*float64
+		if w == "macros_today" && widgetWrite {
+			added = protocolReplyAdded(receipt, current.Snapshot.Date)
+		}
+		if b, ok := widgetBlock(w, current.Snapshot, added); ok {
+			blocks = append(blocks, b)
+		}
+	}
+	for _, sp := range receipt.Spreads {
+		sp := sp
+		blocks = append(blocks, Block{Type: "spread", Spread: &sp})
+	}
+	if len(receipt.Plans) > 0 {
+		line := "Nothing logged."
+		if wrote {
+			line = "The planned items were not logged."
+		}
+		blocks = append(blocks, textBlock(line))
+	}
+	photos := append([]string{}, receipt.Entry.PhotoIDs...)
+	log := LogResponse{Status: StatusDone, EntryID: receipt.Entry.ID, Intent: receipt.Entry.Intent, Transcript: receipt.Entry.Transcript, PhotoIDs: photos, Items: cards, Blocks: blocks, Snapshot: current.Snapshot}
+	entry := entryResponse{Status: log.Status, EntryID: log.EntryID, PhotoIDs: photos, Items: cards, Blocks: blocks, Snapshot: current.Snapshot}
+	return ProtocolRenderedReply{Log: log, Entry: entry, Dropped: r.dropped, AdviceKeys: r.advice}, nil
+}
+
+func protocolHasIntakeChanges(r ProtocolReceipt) bool {
+	for _, c := range r.Changes {
+		switch c.Kind {
+		case turnproto.AddKind, turnproto.FixKind, turnproto.RemoveKind, turnproto.MoveKind, turnproto.RelogKind:
+			if c.Before != nil || c.After != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func protocolConfirmation(r ProtocolReceipt) string {
+	lines := []string{}
+	for _, c := range r.Changes {
+		var name string
+		if c.After != nil {
+			name = protocolReplyLabel(c.After.Item)
+		} else if c.Before != nil {
+			name = protocolReplyLabel(c.Before.Item)
+		}
+		switch c.Kind {
+		case turnproto.AddKind, turnproto.RelogKind:
+			if c.After == nil {
+				continue
+			}
+			verb := "Logged"
+			if c.Kind == turnproto.RelogKind {
+				verb = "Relogged"
+			}
+			if c.Date != "" && c.Date != r.Turn.Date {
+				verb += " for " + c.Date
+			}
+			lines = append(lines, verb+" "+name+".")
+		case turnproto.FixKind:
+			if c.After == nil {
+				continue
+			}
+			amount := protocolFoodAmount(*c.After)
+			if len(c.RowIDs) == 0 && c.Before != nil && protocolSameFood(*c.Before, *c.After) {
+				lines = append(lines, "Kept "+name+" unchanged.")
+				continue
+			}
+			if amount != "" {
+				lines = append(lines, "Changed "+name+" to "+amount+".")
+			} else {
+				lines = append(lines, "Updated "+name+".")
+			}
+		case turnproto.RemoveKind:
+			if c.Before != nil && c.After == nil {
+				lines = append(lines, "Removed "+name+".")
+			}
+		case turnproto.MoveKind:
+			if c.Before == nil || c.After == nil {
+				continue
+			}
+			if c.PreviousDate == "" || c.Date == c.PreviousDate {
+				lines = append(lines, "Kept "+name+" on "+c.Date+"; unchanged.")
+			} else {
+				lines = append(lines, "Moved "+name+" to "+c.Date+".")
+			}
+		case turnproto.SaveDishesKind:
+			for _, sp := range r.Spreads {
+				if sp.ID != c.SpreadID {
+					continue
+				}
+				noun := "dishes"
+				if len(sp.Dishes) == 1 {
+					noun = "dish"
+				}
+				lines = append(lines, fmt.Sprintf("Saved %d %s for later.", len(sp.Dishes), noun))
+			}
+		}
+	}
+	return strings.Join(lines, " ")
+}
+
+func protocolReplyMacros(f turnproto.Food) Macros {
+	return Macros{Kcal: known(toTenth(f.Kcal)), Protein: known(toTenth(f.ProteinG)), Carbs: known(toTenth(f.CarbsG)), NetCarbs: tenthFromPtr(f.NetCarbsG), Fat: known(toTenth(f.FatG)), SatFat: known(toTenth(f.SatFatG)), Fiber: tenthFromPtr(f.FiberG), VolumeML: tenthFromPtr(f.VolumeML), CaffeineMG: tenthFromPtr(f.CaffeineMG), AlcoholG: tenthFromPtr(f.AlcoholG)}
+}
+
+func protocolReplyAdded(r ProtocolReceipt, date string) map[string]*float64 {
+	deltas := []Macros{}
+	for _, c := range r.Changes {
+		switch c.Kind {
+		case turnproto.AddKind, turnproto.RelogKind:
+			if c.After != nil && c.Date == date {
+				deltas = append(deltas, protocolReplyMacros(*c.After))
+			}
+		case turnproto.FixKind:
+			if c.Date == date && c.Before != nil && c.After != nil {
+				deltas = append(deltas, protocolReplyMacros(*c.After).Add(protocolReplyMacros(*c.Before).Scale(-1)))
+			}
+		case turnproto.RemoveKind:
+			if c.Date == date && c.Before != nil {
+				deltas = append(deltas, protocolReplyMacros(*c.Before).Scale(-1))
+			}
+		case turnproto.MoveKind:
+			if c.PreviousDate == "" || c.Date == c.PreviousDate {
+				continue
+			}
+			if c.Before != nil && c.PreviousDate == date {
+				deltas = append(deltas, protocolReplyMacros(*c.Before).Scale(-1))
+			}
+			if c.After != nil && c.Date == date {
+				deltas = append(deltas, protocolReplyMacros(*c.After))
+			}
+		}
+	}
+	return addedOf(deltas)
+}
+
+func (r *protocolReplyRenderer) planBudgets(p ProtocolPlanReceipt) []string {
+	lines := []string{}
+	if p.Goals != nil {
+		for _, state := range p.Goals.States {
+			state = r.planBudgetState(p.Date, state)
+			if text := protocolBudgetText(state); text != "" {
+				lines = append(lines, "With the plan: "+text)
+			}
+		}
+		return lines
+	}
+	for _, b := range p.Budgets {
+		// The executor freezes previews before the turn's food writes.
+		// Rebase legacy previews onto the supplied post-commit snapshot.
+		unknown := 0
+		if p.Date == r.current.Snapshot.Date {
+			states := append(append([]MacroState{}, r.current.Snapshot.Macros...), r.current.Snapshot.Intake...)
+			for _, budget := range r.current.Snapshot.Budgets {
+				states = append(states, budget.MacroState)
+			}
+			for _, state := range states {
+				if state.Key != b.Key {
+					continue
+				}
+				b.Consumed, b.Target, unknown = state.Consumed, state.Target, state.UnknownRows
+				b.After, b.LeftAfter = nil, nil
+				if b.Adds != nil {
+					b.After = protocolFloat(round1(b.Consumed + *b.Adds))
+					if b.Target != nil {
+						b.LeftAfter = protocolFloat(round1(*b.Target - *b.After))
+					}
+				}
+			}
+		}
+		line := "With the plan, " + protocolReplyLabel(b.Label) + ": "
+		if b.After == nil {
+			line += "unknown after intake"
+		} else {
+			line += protocolReplyNumber(*b.After) + " " + b.Unit + " after intake"
+		}
+		if b.Adds != nil {
+			line += " (adds " + protocolReplyNumber(*b.Adds) + " " + b.Unit + ")"
+		}
+		if b.Target != nil {
+			line += ", target " + protocolReplyNumber(*b.Target) + " " + b.Unit
+		}
+		if b.LeftAfter != nil {
+			line += ", left " + protocolReplyNumber(*b.LeftAfter) + " " + b.Unit
+		}
+		if unknown > 0 {
+			line += fmt.Sprintf("; %d items unknown", unknown)
+		}
+		lines = append(lines, line+".")
+	}
+	return lines
+}
+
+// Re-evaluate frozen targets after other food writes in this turn.
+func (r *protocolReplyRenderer) planBudgetState(date string, state goals.State) goals.State {
+	if !protocolHasIntakeChanges(r.receipt) {
+		return state
+	}
+	var delta float64
+	var unknown int
+	for day, totals := range r.receipt.Days {
+		if state.Period == "week" {
+			if day < mondayOf(date) || day > date {
+				continue
+			}
+		} else if day != date {
+			continue
+		}
+		delta += totals.After.Values[state.Metric] - totals.Before.Values[state.Metric]
+		// The evaluator's Unknown input counts items on the preview date.
+		if day == date {
+			unknown += totals.After.Unknown[state.Metric] - totals.Before.Unknown[state.Metric]
+		}
+	}
+	if delta == 0 && unknown == 0 || state.Target == nil || state.Unresolved != "" {
+		return state
+	}
+	target := goals.Target{Metric: state.Metric, Kind: state.Kind, Period: state.Period, Value: goals.Value{Abs: state.Target}}
+	if state.Kind == "range" && state.High != nil && *state.Target > 0 {
+		target.Tolerance = protocolFloat(*state.High / *state.Target - 1)
+	}
+	values := map[string]float64{state.Metric: state.Consumed + delta}
+	doc := goals.Doc{Schema: goals.Schema, Metrics: r.current.Metrics, Targets: []goals.Target{target}}
+	result := goals.Evaluate(doc, goals.Input{Date: date, Intake: values, WeekIntake: values, Unknown: map[string]int{state.Metric: state.UnknownItems + unknown}})
+	if len(result.States) == 1 {
+		state.Consumed, state.Status, state.UnknownItems = result.States[0].Consumed, result.States[0].Status, result.States[0].UnknownItems
+	}
+	return state
+}
