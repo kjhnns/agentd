@@ -10,13 +10,12 @@ package turnproto
 // Commit authorization, version rechecks and durable plan consumption stay outside
 // this package. The caller must perform them atomically under its lifecycle gate.
 //
-// Context supplies code-resolved selectors and food-specific serving evidence.
-// DuplicateSets must include local and Telegram candidates, including overflow.
-// An empty DuplicateSets means the caller found no candidates.
-// An incomplete or unresolved matching set refuses the entire addition.
-// NewMeasurements authorizes replacement of a previous scale reading.
+// Context supplies item IDs, versions, dates and current stored amounts.
+// Twin guards check quoted spans, numeric amounts and clock times.
+// DuplicateSets carries the independent Telegram pending-turn guard.
+// PendingQuestionID identifies an unexpired stored duplicate question.
 // PhotoLog and RequiredDishNames carry the caller's photo coverage facts.
-// The validator cannot infer food identity or natural-language intent.
+// The model resolves natural-language intent.
 //
 // Dates is an allowlist for writes and evaluated previews.
 // Future plans require explicit projected targets.

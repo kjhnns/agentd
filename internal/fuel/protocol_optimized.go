@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
@@ -21,49 +20,6 @@ type ProtocolOptimizedTransport struct{ Transport }
 func protocolOptimized(t Transport) bool {
 	_, ok := t.(*ProtocolOptimizedTransport)
 	return ok
-}
-
-// protocolPlainLog keeps full context whenever the message can refer back.
-func protocolPlainLog(req ProtocolContextRequest, c ProtocolContext) bool {
-	if req.Turn.Mode != "auto" && req.Turn.Mode != "log" || len(req.SelectedItemIDs)+len(req.SelectedRecentKeys)+len(req.Selectors)+len(req.Dates) > 0 || req.SelectedPlanID != "" || req.PlanReference {
-		return false
-	}
-	text := strings.TrimSpace(req.Message.Text + " " + req.Message.Transcript)
-	if protocolSelectorWording(text) != normName(text) || protocolSelectorMutation(text) || protocolDeictic(text) || protocolAdditionalServing(text) || protocolCountAdditionRE.MatchString(normName(text)) || protocolAlcoholMoveRE.MatchString(normName(text)) || protocolUnresolvedDate(text) || len(protocolISODateRE.FindAllString(text, -1)) > 0 {
-		return false
-	}
-	for _, phrase := range []string{"?", "plan", "planned", "ate it", "had it", "usual", "same", "again", "yesterday", "gestern", "tomorrow", "morgen", "actually", "only", "was", "were", "measured", "adjust", "instead", "half", "first", "last", "latest", "before", "earlier", "it", "this", "these", "those", "what", "how", "why", "should", "would", "could", "can", "compare", "goals", "budget", "remaining", "noch", "wieder", "war", "waren", "nur", "statt", "hälfte", "gemessen", "davon", "das", "diese", "was", "wie", "soll", "kann", "geplant", "gegessen"} {
-		if strings.Contains(text, "?") || protocolPhrase(text, phrase) {
-			return false
-		}
-	}
-	loc, err := time.LoadLocation(req.Turn.TZ)
-	if err != nil || len(protocolDates(text, req.Turn.EffectiveAt, loc)) > 0 {
-		return false
-	}
-	// A matching stored name may be a correction without an explicit verb.
-	return len(c.Selectors.Items) == 0
-}
-
-// protocolProviderContext trims only model data. Validation keeps the full snapshot.
-func protocolProviderContext(req ProtocolContextRequest, c ProtocolContext) ([]byte, error) {
-	if !protocolPlainLog(req, c) {
-		return json.Marshal(c)
-	}
-	c.Days.Items = append([]ProtocolDay(nil), c.Days.Items...)
-	for i := len(c.Days.Items) - 1; i >= 0; i-- {
-		if c.Days.Items[i].Date != c.Turn.Date {
-			c.Days.omit(i)
-		}
-	}
-	c.Recent = protocolOmitted(c.Recent)
-	c.History = protocolOmitted(c.History)
-	c.Plans.ProtocolCollection = protocolOmitted(c.Plans.ProtocolCollection)
-	c.Plans.DefaultPlanID = ""
-	c.Goals.Inputs = protocolOmitted(c.Goals.Inputs)
-	c.Goals.Result = nil
-	c.Goals.LegacyTargets = nil
-	return json.Marshal(c)
 }
 
 func protocolOmitted[T any](c ProtocolCollection[T]) ProtocolCollection[T] {

@@ -164,8 +164,8 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 					return []turnproto.Operation{{OpID: "move", Kind: turnproto.MoveKind, Payload: turnproto.Move{Targets: []turnproto.ItemRef{executorTarget(t, c, f.Item)}, When: turnproto.When{Date: "2026-09-30"}}}}
 				case "relog":
 					for _, recent := range c.Recent.Items {
-						if recent.Key == key {
-							return []turnproto.Operation{{OpID: "relog", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: key, Version: recent.Version}, Scale: 1.5, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+						if recentKey("food", recent.Item.Name, recent.Item.Effective.PortionG, recent.Item.Effective.VolumeML) == key {
+							return []turnproto.Operation{{OpID: "relog", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: recent.Key, Version: recent.Version}, Scale: 1.5, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 						}
 					}
 				default:
@@ -248,7 +248,7 @@ func TestProtocolRenderPlanAndRouting(t *testing.T) {
 				t.Fatalf("%q missing %q", text, want)
 			}
 			if tc == "plan" || tc == "mixed" {
-				for _, wanted := range []string{"\"Rice\": about 100 kcal and 10 g protein.", "\"Beans\": about 100 kcal and 10 g protein.", "200 kcal and 20 g protein in total.", "With the plan,"} {
+				for _, wanted := range []string{"That plan has 200 kcal, 20 g protein"} {
 					if !strings.Contains(text, wanted) {
 						t.Errorf("%q missing %q", text, wanted)
 					}
@@ -257,7 +257,7 @@ func TestProtocolRenderPlanAndRouting(t *testing.T) {
 					t.Fatalf("plan ending %q", got)
 				}
 			}
-			if tc == "clinical_food" && (strings.Contains(text, chatClinicalNoLog) || !strings.Contains(text, clinicalLine)) {
+			if tc == "clinical_food" && (strings.Contains(text, chatClinicalNoLog) || !strings.Contains(text, "please contact a clinician")) {
 				t.Fatal(text)
 			}
 		})

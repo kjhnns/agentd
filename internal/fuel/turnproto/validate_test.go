@@ -28,7 +28,7 @@ func TestOrderedSequenceRules(t *testing.T) {
 		{"write and scope", []Operation{add("a", "beans"), ask("q", "scope")}, false},
 		{"write and identity", []Operation{add("a", "beans"), ask("q", "identity")}, false},
 		{"write and no food", []Operation{add("a", "beans"), ask("q", "no_food")}, false},
-		{"move repeats target", []Operation{op("m", MoveKind, Move{Targets: []ItemRef{{"i1", "v1", "s1"}, {"i1", "v1", "s1"}}, When: When{Date: "2026-11-24"}})}, false},
+		{"move repeats target", []Operation{op("m", MoveKind, Move{Targets: []ItemRef{{ItemID: "i1", Version: "v1"}, {ItemID: "i1", Version: "v1"}}, When: When{Date: "2026-11-24"}})}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,89 +38,6 @@ func TestOrderedSequenceRules(t *testing.T) {
 				wantInvalid(t, testContext(), "", tc.ops...)
 			}
 		})
-	}
-}
-func TestTargetRules(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		change func(*Context, *Operation)
-		code   string
-	}{
-		{"missing", func(c *Context, o *Operation) { delete(c.Items, "i1") }, "target"},
-		{"hidden", func(c *Context, o *Operation) { it := c.Items["i1"]; it.Hidden = true; c.Items["i1"] = it }, "target"},
-		{"stale", func(c *Context, o *Operation) { it := c.Items["i1"]; it.Version = "v2"; c.Items["i1"] = it }, "stale"},
-		{"selector incomplete", func(c *Context, o *Operation) { s := c.Selectors["s1"]; s.Complete = false; c.Selectors["s1"] = s }, "selector"},
-		{"missing selector", func(c *Context, o *Operation) { delete(c.Selectors, "s1") }, "selector"},
-		{"not candidate", func(c *Context, o *Operation) { s := c.Selectors["s1"]; s.Candidates = nil; c.Selectors["s1"] = s }, "selector"},
-		{"not resolved", func(c *Context, o *Operation) { s := c.Selectors["s1"]; s.Resolved = nil; c.Selectors["s1"] = s }, "selector"},
-		{"ambiguous", func(c *Context, o *Operation) {
-			it := c.Items["i1"]
-			it.ID = "i2"
-			c.Items["i2"] = it
-			c.Selectors["s1"] = Selector{Candidates: []string{"i1", "i2"}, Resolved: []string{"i1", "i2"}, Complete: true}
-		}, "selector"},
-		{"duplicate aliases in set", func(c *Context, o *Operation) {
-			c.Items["alias"] = c.Items["i1"]
-			s := c.Selectors["s1"]
-			s.Candidates = append(s.Candidates, "alias")
-			c.Selectors["s1"] = s
-		}, "selector"},
-		{"op collision", func(c *Context, o *Operation) { o.OpID = "i1" }, "collision"},
-		{"imported unsupported", func(c *Context, o *Operation) { it := c.Items["i1"]; it.FuelOwned = false; c.Items["i1"] = it }, "ownership"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := testContext()
-			o := fix("f", "share", .5)
-			tc.change(&c, &o)
-			wantInvalid(t, c, tc.code, o)
-		})
-	}
-	c := testContext()
-	c.Items["alias"] = c.Items["i1"]
-	c.Selectors["alias_selector"] = Selector{Candidates: []string{"alias"}, Resolved: []string{"alias"}, Complete: true}
-	f := fix("second", "share", .7).Payload.(Fix)
-	f.Target = ItemRef{"alias", "v1", "alias_selector"}
-	wantInvalid(t, c, "sequence", fix("first", "share", .5), op("second", FixKind, f))
-	c = testContext()
-	f = fix("f", "share", .5).Payload.(Fix)
-	f.Target.ItemID = "a"
-	wantInvalid(t, c, "target", add("a", "beans"), op("f", FixKind, f))
-	wantInvalid(t, c, "target", add("a", "beans"), op("r", RemoveKind, Remove{ItemRef{"a", "v1", "s1"}}))
-}
-func TestCompleteGroups(t *testing.T) {
-	c := testContext()
-	it := c.Items["i1"]
-	it.ID = "i2"
-	c.Items["i2"] = it
-	c.Selectors["group"] = Selector{Candidates: []string{"i1", "i2"}, Resolved: []string{"i1", "i2"}, Complete: true, Group: true}
-	refs := []ItemRef{{"i1", "v1", "group"}, {"i2", "v1", "group"}}
-	for _, kind := range []Kind{MoveKind, RemoveKind, FixKind} {
-		for _, whole := range []bool{false, true} {
-			t.Run(string(kind)+fmt.Sprint(whole), func(t *testing.T) {
-				rs := refs
-				if !whole {
-					rs = rs[:1]
-				}
-				ops := []Operation{}
-				for i, r := range rs {
-					switch kind {
-					case MoveKind:
-						ops = append(ops, op(fmt.Sprint(i), kind, Move{Targets: []ItemRef{r}, When: When{Date: "2026-11-24"}}))
-					case RemoveKind:
-						ops = append(ops, op(fmt.Sprint(i), kind, Remove{r}))
-					case FixKind:
-						f := fix(fmt.Sprint(i), "share", .5).Payload.(Fix)
-						f.Target = r
-						ops = append(ops, op(fmt.Sprint(i), kind, f))
-					}
-				}
-				if whole {
-					mustValidate(t, c, ops...)
-				} else {
-					wantInvalid(t, c, "group", ops...)
-				}
-			})
-		}
 	}
 }
 func TestModeMatrix(t *testing.T) {
@@ -168,11 +85,6 @@ func TestFixAndEvidenceRejections(t *testing.T) {
 		{"missing photo", func(f *Fix, c *Context) { f.Evidence.Basis = "photo" }},
 		{"unknown photo", func(f *Fix, c *Context) { f.Evidence.PhotoIDs = []string{"unknown"} }},
 		{"empty label evidence", func(f *Fix, c *Context) { f.Evidence.Basis = "label" }},
-		{"more absolute", func(f *Fix, c *Context) { c.MoreTargets["i1"] = true }},
-		{"more negative delta", func(f *Fix, c *Context) {
-			c.MoreTargets["i1"] = true
-			f.Change = Change{Form: "count_delta", Value: ptr(-.5)}
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testContext()
@@ -190,7 +102,7 @@ func TestFixAndEvidenceRejections(t *testing.T) {
 		mustValidate(t, c, op("f", FixKind, f))
 	}
 	c := testContext()
-	c.MoreTargets["i1"] = true
+
 	mustValidate(t, c, fix("f", "count_delta", .5))
 	it := c.Items["i1"]
 	it.FuelOwned = false
@@ -198,7 +110,7 @@ func TestFixAndEvidenceRejections(t *testing.T) {
 	it.CanMove = true
 	it.CanRemove = true
 	c.Items["i1"] = it
-	c.MoreTargets = nil
+
 	mustValidate(t, c, fix("f", "share", .5), move("m"), remove("r"))
 }
 func TestRevisionRejections(t *testing.T) {

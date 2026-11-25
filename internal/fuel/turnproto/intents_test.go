@@ -248,15 +248,16 @@ func TestWriteIntentsGroupMove(t *testing.T) {
 			c := testContext()
 			second := clone(c.Items["i1"])
 			second.ID, second.Version = "i2", "v2"
+			second.Food.Item = "other"
 			c.Items["i2"] = second
-			c.Selectors["group"] = Selector{Candidates: []string{"i1", "i2"}, Resolved: []string{"i1", "i2"}, Complete: true, Group: true}
+
 			p := Move{When: When{Date: "2026-11-24"}}
 			var want []WriteIntent
 			for _, id := range order {
 				before := clone(c.Items[id])
 				after := clone(before)
 				after.When = p.When
-				p.Targets = append(p.Targets, ItemRef{ItemID: id, Version: before.Version, SelectorID: "group"})
+				p.Targets = append(p.Targets, ItemRef{ItemID: id, Version: before.Version})
 				want = append(want, WriteIntent{OpID: "m", Kind: MoveKind, Mutation: &MutationWrite{ItemID: id, Before: before, After: &after}})
 			}
 			assertIntents(t, mustSimulate(t, mustValidate(t, c, op("m", MoveKind, p))), want)

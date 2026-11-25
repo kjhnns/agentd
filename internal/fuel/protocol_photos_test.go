@@ -109,8 +109,8 @@ func TestProtocolPhotoSelection(t *testing.T) {
 		omitted    int
 	}{
 		{"explicit before newest", "that", []ProtocolSelector{{Complete: true, CandidateItemIDs: []string{"a"}}}, "entry_a,entry_c", 0},
-		{"ties do not select", "", []ProtocolSelector{{Complete: true, CandidateItemIDs: []string{"a", "b"}}}, "", 0},
-		{"incomplete does not select", "", []ProtocolSelector{{Complete: false, CandidateItemIDs: []string{"a"}}}, "", 0},
+		{"ties attach newest context", "", []ProtocolSelector{{Complete: true, CandidateItemIDs: []string{"a", "b"}}}, "entry_c", 0},
+		{"incomplete attaches newest context", "", []ProtocolSelector{{Complete: false, CandidateItemIDs: []string{"a"}}}, "entry_c", 0},
 		{"two entries only", "", []ProtocolSelector{{Complete: true, CandidateItemIDs: []string{"a"}}, {Complete: true, CandidateItemIDs: []string{"b"}}, {Complete: true, CandidateItemIDs: []string{"c"}}}, "entry_c,entry_b", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

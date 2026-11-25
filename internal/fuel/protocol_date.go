@@ -2,6 +2,9 @@ package fuel
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
@@ -48,4 +51,65 @@ func (s *Service) accountToday(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return accountDate(s.o.Now(), loc), nil
+}
+
+// protocolLoadLocation accepts IANA zones and request offsets without DST rules.
+func protocolLoadLocation(name string) (*time.Location, error) {
+	if len(name) == 9 && strings.HasPrefix(name, "UTC") {
+		t, err := time.Parse("-07:00", name[3:])
+		if err != nil {
+			return nil, err
+		}
+		_, offset := t.Zone()
+		return time.FixedZone(name, offset), nil
+	}
+	return time.LoadLocation(name)
+}
+func protocolOffsetZone(offset int) *time.Location {
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	name := fmt.Sprintf("UTC%s%02d:%02d", sign, offset/3600, offset%3600/60)
+	seconds := offset
+	if sign == "-" {
+		seconds = -seconds
+	}
+	return time.FixedZone(name, seconds)
+}
+func (s *Service) protocolRequestLocation(ctx context.Context, localTime string) (*time.Location, error) {
+	fallback := time.UTC
+	if s.o.AccountID == "" {
+		return s.accountLocation(ctx)
+	}
+	saved, err := s.local.db.LocalMeta(ctx, "protocol.utc_offset")
+	if err != nil {
+		return nil, err
+	}
+	if saved != "" {
+		offset, err := strconv.Atoi(saved)
+		if err != nil {
+			return nil, err
+		}
+		fallback = protocolOffsetZone(offset)
+	}
+	if localTime != "" {
+		at, err := time.Parse(time.RFC3339, localTime)
+		if err != nil {
+			return nil, err
+		}
+		_, offset := at.Zone()
+		fallback = protocolOffsetZone(offset)
+		if err := s.withAccountWrites(ctx, func(context.Context) error {
+			return s.local.db.SetLocalMeta(ctx, "protocol.utc_offset", strconv.Itoa(offset))
+		}); err != nil {
+			return nil, err
+		}
+	}
+	doc, _, err := s.consumerGoals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return accountLocation(doc, fallback)
 }

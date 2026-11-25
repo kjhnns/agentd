@@ -379,7 +379,7 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 			if err := json.Unmarshal(t.Metadata, &metadata); err != nil {
 				return err
 			}
-			loc, err := time.LoadLocation(metadata.Turn.TZ)
+			loc, err := protocolLoadLocation(metadata.Turn.TZ)
 			if err != nil {
 				return err
 			}

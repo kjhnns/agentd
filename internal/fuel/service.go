@@ -31,6 +31,7 @@ type Options struct {
 	Consumer bool
 
 	TurnProtocolEnabled                             bool
+	ProtocolDebugDir                                string
 	ProtocolTransport                               Transport
 	ProtocolProvider, ProtocolModel, ProtocolEffort string
 	// ProtocolEffortText and ProtocolEffortPhoto override ProtocolEffort for

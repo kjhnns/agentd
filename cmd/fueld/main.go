@@ -271,6 +271,7 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 	opts := fuel.Options{
 		Consumer:            cfg.ConsumerEnabled && cfg.StoreMode == "local",
 		TurnProtocolEnabled: cfg.TurnProtocolEnabled,
+		ProtocolDebugDir:    cfg.ProtocolDebugDir,
 		ProtocolTransport:   transport, ProtocolProvider: cfg.ModelProvider,
 		ProtocolModel: cfg.Model, ProtocolEffort: cfg.ModelEffort,
 		ProtocolEffortText: cfg.ProtocolEffortText, ProtocolEffortPhoto: cfg.ProtocolEffortPhoto,

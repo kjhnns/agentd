@@ -31,25 +31,21 @@ func TestDishToleranceBeforeRounding(t *testing.T) {
 }
 func TestExplicitNewScaleReading(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		authorized bool
-		reading    float64
-		ok         bool
-	}{{"model span insufficient", false, 120, false}, {"checked new measurement", true, 120, true}, {"different measurement", true, 121, false}} {
+		name    string
+		message string
+		ok      bool
+	}{{"no numeral", "new measurement", false}, {"checked new measurement", "120 g", true}, {"different measurement", "121 g", false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testContext()
 			it := c.Items["i1"]
 			it.Food.ScaleG = ptr(80)
 			c.Items["i1"] = it
-			c.Message = "new measurement 120 g"
+			c.Message = tc.message
 			f := fix("f", "share", 1).Payload.(Fix)
 			food := testFood("rice")
 			food.ScaleG = ptr(120)
 			f.Change = Change{Form: "revised", Revised: &food}
 			f.Evidence = Evidence{Basis: "user_description", UserSpan: sp(c.Message), PhotoIDs: []string{}}
-			if tc.authorized {
-				c.NewMeasurements = map[string]float64{"i1": tc.reading}
-			}
 			if tc.ok {
 				mustValidate(t, c, op("f", FixKind, f))
 			} else {
@@ -174,7 +170,7 @@ func TestLaterSingleAnswerAndPhotoRelog(t *testing.T) {
 	wantInvalid(t, c, "mode", save("s"), ask("q", "answer"), ask("q2", "answer"))
 	c.Mode = "auto"
 	c.PhotoLog = true
-	wantInvalid(t, c, "photo", relog("r", "item", "i1", 1))
+	mustValidate(t, c, relog("r", "item", "i1", 1))
 	mustValidate(t, c, save("s"), relog("r", "item", "i1", 1))
 }
 func TestComparisonMayRepeatFoodAtDifferentPortions(t *testing.T) {

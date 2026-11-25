@@ -75,6 +75,7 @@ func scaleFood(in Food, f float64) Food {
 }
 func normalizedFood(in Food, c Context) (Food, error) {
 	f := clone(in)
+	f.Item, f.Assumption = cleanName(f.Item, f.Assumption)
 	if f.StapleKey != nil {
 		staple, ok := c.Staples[*f.StapleKey]
 		if !ok {
@@ -295,4 +296,45 @@ func pathError(op string, err error) Issue {
 		return e
 	}
 	return issue("operations."+op, "invalid", fmt.Sprint(err))
+}
+
+// cleanName moves bracketed details out of the display name.
+func cleanName(name, assumption string) (string, string) {
+	out, detail := []rune{}, []rune{}
+	depth := 0
+	for _, r := range name {
+		switch r {
+		case '(', '[', '{':
+			depth++
+			if depth > 1 {
+				detail = append(detail, r)
+			}
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+				if depth > 0 {
+					detail = append(detail, r)
+				} else {
+					detail = append(detail, ' ')
+				}
+			}
+		default:
+			if depth > 0 {
+				detail = append(detail, r)
+			} else {
+				out = append(out, r)
+			}
+		}
+	}
+	name = strings.Join(strings.Fields(string(out)), " ")
+	if len([]rune(name)) > 48 {
+		if i := strings.IndexByte(name, ','); i >= 0 {
+			detail = append(detail, []rune(name[i+1:])...)
+			name = strings.TrimSpace(name[:i])
+		}
+	}
+	if (assumption == "" || assumption == "none") && strings.TrimSpace(string(detail)) != "" {
+		assumption = strings.TrimSpace(string(detail))
+	}
+	return name, assumption
 }

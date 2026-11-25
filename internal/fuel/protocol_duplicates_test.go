@@ -16,33 +16,6 @@ func TestProtocolDuplicateRules(t *testing.T) {
 	at := time.Date(2026, 11, 25, 0, 30, 0, 0, time.UTC)
 	turn := ProtocolTurn{Date: "2026-11-25", EffectiveAt: at, Via: "app"}
 	for _, tc := range []struct {
-		name string
-		date string
-		age  time.Duration
-		text string
-		want int
-	}{
-		{"same name", turn.Date, 5 * time.Minute, "rice", 1},
-		{"ten minutes inclusive", turn.Date, 10 * time.Minute, "rice", 1},
-		{"too old", turn.Date, 10*time.Minute + time.Nanosecond, "rice", 0},
-		{"other date", "2026-11-24", time.Minute, "rice", 0},
-		{"future", turn.Date, -time.Minute, "rice", 0},
-		{"different name", turn.Date, time.Minute, "bread", 0},
-		{"shared word", turn.Date, time.Minute, "brown rice", 1},
-		{"photo only", turn.Date, time.Minute, "", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			it := protocolTestItem("a", "Rice", tc.date, at.Add(-tc.age))
-			got, err := BuildProtocolDuplicates([]ProtocolItem{it}, protocolCollection([]ProtocolTelegramTurn{}), tc.text, turn, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got.Local.Items) != tc.want || got.AdditionsBlocked {
-				t.Fatal(got)
-			}
-		})
-	}
-	for _, tc := range []struct {
 		name  string
 		delta time.Duration
 		via   string
@@ -71,7 +44,7 @@ func TestProtocolDuplicateLimits(t *testing.T) {
 		local, tg, padding int
 		complete           bool
 		blocked            bool
-	}{{"24 and 20", 24, 20, 0, true, false}, {"local overflow", 25, 0, 0, true, true}, {"telegram overflow", 0, 21, 0, true, true}, {"bytes", 1, 1, 25 * 1024, true, true}, {"unread local", 0, 0, 0, false, true}} {
+	}{{"24 and 20", 24, 20, 0, true, false}, {"local overflow", 25, 0, 0, true, false}, {"telegram overflow", 0, 21, 0, true, true}, {"bytes", 1, 1, 25 * 1024, true, true}, {"unread local", 0, 0, 0, false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			items := []ProtocolItem{}
 			for i := 0; i < tc.local; i++ {
@@ -91,7 +64,7 @@ func TestProtocolDuplicateLimits(t *testing.T) {
 			if err = protocolSize(got, 24*1024, "duplicates"); err != nil {
 				t.Fatal(err)
 			}
-			if tc.local > 24 && got.Local.OmittedCount != 1 {
+			if len(got.Local.Items) != 0 {
 				t.Fatal(got)
 			}
 		})
@@ -192,7 +165,7 @@ func TestProtocolPendingTelegramReaderAndValidation(t *testing.T) {
 			a := turnproto.Answer{Schema: turnproto.AnswerSchema, ContextID: v.ID, Operations: []turnproto.Operation{executorAdd(c, executorFood("rice"), "add")}, Reply: json.RawMessage(`{"parts":[],"widgets":[]}`)}
 			n, issues := turnproto.Validate(a, v)
 			if tc.want {
-				if n != nil || len(issues) == 0 || issues[0].Code != "duplicate" {
+				if n != nil || len(issues) == 0 || issues[0].Code != "target_guard" {
 					t.Fatalf("pending allowed an addition or wrong refusal: %+v", issues)
 				}
 			} else if n == nil {
@@ -275,31 +248,6 @@ func TestProtocolDuplicatePendingOutcomes(t *testing.T) {
 			}
 			if outcome == StatusPending && got.Telegram.Items[0].State != outcome {
 				t.Fatal("lost original state")
-			}
-		})
-	}
-}
-
-func TestProtocolRelogServingPhrases(t *testing.T) {
-	for _, tc := range []struct {
-		text, name string
-		valid      bool
-	}{
-		{"the usual skyr", "Plain low-fat skyr", true},
-		{"the usual skyr again", "Plain low-fat skyr", true},
-		{"skyr again", "Plain low-fat skyr", true},
-		{"a second cappuccino", "Cappuccino", true},
-		{"and I had a second cappuccino", "Cappuccino", true},
-		{"another cappuccino", "Cappuccino", true},
-		{"not another cappuccino", "Cappuccino", false},
-		{"never skyr again", "Plain low-fat skyr", false},
-		{"a second cappuccino", "Plain low-fat skyr", false},
-		{"another licorice", "Rice", false},
-	} {
-		t.Run(tc.text+"/"+tc.name, func(t *testing.T) {
-			span := protocolServingSpan(tc.text, tc.name)
-			if (span != "") != tc.valid || span != "" && !strings.Contains(tc.text, span) {
-				t.Fatalf("serving span %q", span)
 			}
 		})
 	}

@@ -3,7 +3,10 @@
 // to the caller. No result from this package authorizes a database write.
 package turnproto
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 type Profile string
 
@@ -44,10 +47,15 @@ type Operation struct {
 	Kind    Kind   `json:"kind"`
 	Payload any    `json:"payload"`
 }
+type Disambiguator struct {
+	Kind     string `json:"kind"`
+	Value    string `json:"value"`
+	UserSpan string `json:"user_span"`
+}
 type ItemRef struct {
-	ItemID     string `json:"item_id"`
-	Version    string `json:"version"`
-	SelectorID string `json:"selector_id"`
+	Disambiguator *Disambiguator `json:"disambiguator"`
+	ItemID        string         `json:"item_id"`
+	Version       string         `json:"version"`
 }
 type DishRef struct {
 	SaveOpID  string  `json:"save_op_id"`
@@ -59,9 +67,7 @@ type When struct {
 	Time *string `json:"time"`
 }
 type DuplicateEvidence struct {
-	Choice       string   `json:"choice"`
-	CandidateIDs []string `json:"candidate_ids"`
-	UserSpan     *string  `json:"user_span"`
+	QuestionID *string `json:"question_id"`
 }
 
 // DishItem carries only values that do not belong to the immutable template.
@@ -122,9 +128,10 @@ type Ask struct {
 	Missing []string `json:"missing"`
 }
 type Choice struct {
-	SelectorID string `json:"selector_id"`
-	ItemID     string `json:"item_id"`
-	Label      string `json:"label"`
+	Version string `json:"version"`
+
+	ItemID string `json:"item_id"`
+	Label  string `json:"label"`
 }
 type Change struct {
 	Form    string   `json:"form"`
@@ -137,10 +144,9 @@ type Evidence struct {
 	PhotoIDs []string `json:"photo_ids"`
 }
 type RelogSource struct {
-	Kind       string  `json:"kind"`
-	Key        string  `json:"key"`
-	Version    string  `json:"version"`
-	SelectorID *string `json:"selector_id"`
+	Kind    string `json:"kind"`
+	Key     string `json:"key"`
+	Version string `json:"version"`
 }
 
 type Nutrients struct {
@@ -253,9 +259,9 @@ type NumberSource struct {
 }
 
 type Issue struct {
-	Path    string
-	Code    string
-	Message string
+	Path    string `json:"path"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 func (e Issue) Error() string { return e.Path + ": " + e.Code + ": " + e.Message }
@@ -264,30 +270,31 @@ func (e Issue) Error() string { return e.Path + ": " + e.Code + ": " + e.Message
 // Candidate construction, natural-language evidence and target evaluation
 // belong to the caller. Absent authorization fails closed.
 type Context struct {
-	ID                string
-	Profile           Profile
-	Mode              string
-	Today             string
-	Message           string
-	GoalsRevision     string
-	TimeZones         map[string]bool   // Caller-validated IANA zone names for goals proposals.
-	Metrics           map[string]Metric // Includes retained inactive definitions.
-	Items             map[string]Item   // Keys can be aliases; Item.ID is the canonical identity.
-	Selectors         map[string]Selector
-	Recent            map[string]Source
-	Plans             map[string]FrozenPlan
-	Staples           map[string]Staple
-	Dates             map[string]DateContext
-	PhotoIDs          []string
-	EvidencePhotoIDs  []string
-	PhotoLog          bool
-	TextFoods         []string // Caller-checked food names explicitly named by the caption.
+	PendingQuestionID string
+
+	IncompleteDates map[string]bool
+	ID              string
+	Profile         Profile
+	Mode            string
+	Today           string
+	Message         string
+	GoalsRevision   string
+	TimeZones       map[string]bool   // Caller-validated IANA zone names for goals proposals.
+	Metrics         map[string]Metric // Includes retained inactive definitions.
+	Items           map[string]Item   // Keys can be aliases; Item.ID is the canonical identity.
+
+	Recent           map[string]Source
+	Plans            map[string]FrozenPlan
+	Staples          map[string]Staple
+	Dates            map[string]DateContext
+	PhotoIDs         []string
+	EvidencePhotoIDs []string
+	PhotoLog         bool
+
 	RequiredDishNames []string // Countable or spoonable visible foods, selected by code.
 	DuplicateSets     []DuplicateSet
-	ServingEvidence   []ServingEvidence
-	MoreTargets       map[string]bool
-	NewMeasurements   map[string]float64 // Code checked an explicit replacement scale reading.
-	Limits            Limits
+
+	Limits Limits
 }
 type Metric struct {
 	Unit     string
@@ -300,12 +307,7 @@ type Limits struct {
 	MutationTargets int
 	Dishes          int
 }
-type Selector struct {
-	Candidates []string
-	Resolved   []string // The intersection of all user constraints.
-	Complete   bool
-	Group      bool // A move must name exactly the resolved group.
-}
+
 type DateContext struct {
 	TargetsAvailable bool
 	Projected        bool
@@ -318,6 +320,8 @@ type Association struct {
 	Count    float64
 }
 type Item struct {
+	EntryID      string
+	EatenAt      time.Time
 	ID           string
 	Version      string
 	When         When
@@ -356,13 +360,6 @@ type DuplicateSet struct {
 	Complete     bool
 	Unresolved   bool // Includes incomparable photo-only Telegram input.
 }
-type ServingEvidence struct {
-	Name         string
-	Date         string
-	Span         string // Code checked that this literal span means more of this food.
-	CandidateIDs []string
-	Confirmed    bool // Code resolved a stored pending duplicate question.
-}
 
 // Normalized is an immutable validated snapshot. It has no public constructor.
 type Normalized struct {
@@ -386,7 +383,7 @@ func (a Add) MarshalJSON() ([]byte, error) {
 		return json.Marshal(plain(a))
 	}
 	var duplicate *DuplicateEvidence
-	if a.Duplicate.Choice != "no_candidate" || len(a.Duplicate.CandidateIDs) != 0 || a.Duplicate.UserSpan != nil {
+	if a.Duplicate.QuestionID != nil {
 		duplicate = &a.Duplicate
 	}
 	return json.Marshal(struct {
@@ -414,9 +411,6 @@ func (a *Add) UnmarshalJSON(raw []byte) error {
 	}
 	if _, ok := fields["details"]; ok {
 		out.Template = &DishItem{}
-		if out.Duplicate.Choice == "" {
-			out.Duplicate = DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}
-		}
 		if err := json.Unmarshal(wire.Item, out.Template); err != nil {
 			return err
 		}

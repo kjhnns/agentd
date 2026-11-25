@@ -93,7 +93,7 @@ func TestProviderSchemaSize(t *testing.T) {
 		t.Logf("metrics %v: schema %d -> %d bytes", ids, len(before), len(after))
 	}
 	c := testContext()
-	a := Add{When: When{Date: c.Today}, Dish: &DishRef{SaveOpID: "s", UnitCount: 1}, Template: &DishItem{SugarG: ptr(2), Custom: map[string]*float64{}}, Duplicate: DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}
+	a := Add{When: When{Date: c.Today}, Dish: &DishRef{SaveOpID: "s", UnitCount: 1}, Template: &DishItem{SugarG: ptr(2), Custom: map[string]*float64{}}, Duplicate: DuplicateEvidence{}}
 	answer := testAnswer(save("s"), op("a", AddKind, a))
 	before, after := mustJSON(t, answer), providerFixture(t, answer)
 	if len(after) >= len(before) {
