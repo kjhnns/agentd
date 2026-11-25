@@ -264,7 +264,7 @@ func TestRound8Migration(t *testing.T) {
 			}
 			defer upgraded.Close()
 			upgraded.now = func() time.Time { return testNow }
-			if countSQL(t, upgraded, "PRAGMA user_version") != 1 || countSQL(t, upgraded, "SELECT count(*) FROM tokens WHERE expires_at IS NULL") != 1 {
+			if countSQL(t, upgraded, "PRAGMA user_version") != 2 || countSQL(t, upgraded, "SELECT count(*) FROM tokens WHERE expires_at IS NULL") != 1 {
 				t.Fatal("migration rewrote old data")
 			}
 			if _, _, _, err := upgraded.Resolve(ctx, plain); err != nil {

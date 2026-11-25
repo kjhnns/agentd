@@ -3,6 +3,7 @@ package fuel
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"html"
 	"io"
@@ -20,6 +21,87 @@ import (
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 )
+
+func TestSitePrivacyMinimisation(t *testing.T) {
+	body := siteRequest(siteTestHandler(siteTestConfig()), "GET", "/privacy").Body.String()
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"ignores email addresses supplied by Apple", true},
+		{"anonymous tombstone", true},
+		{"one-way SHA-256 hash of the Apple identifier", true},
+		{"lifecycle generation", true},
+		{"Redeemed invites stay used", true},
+		{"new empty account only when the signup policy allows it", true},
+		{"verified identity matches the tombstone hash", true},
+		{"The hash stays after revocation succeeds", true},
+		{"an email address if Apple supplies one", false},
+		{"including its Apple subject and email", false},
+		{"Deletion does not erase those records", false},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			if strings.Contains(body, tc.text) != tc.want {
+				t.Fatalf("privacy claim %q present = %v", tc.text, !tc.want)
+			}
+		})
+	}
+}
+
+func TestSitePrivacyNewSignupAfterDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		invite bool
+		want   int
+	}{
+		{"open", false, 200}, {"closed", false, 403}, {"closed", true, 403},
+		{"invite", false, 403}, {"invite", true, 200},
+	} {
+		t.Run(tc.policy+strconv.FormatBool(tc.invite), func(t *testing.T) {
+			f := newAccountFixture(t)
+			ctx := context.Background()
+			if err := f.h.lifecycle.BindAppleSub(ctx, f.a.ID, "privacy-identity"); err != nil {
+				t.Fatal(err)
+			}
+			f.h.cfg.Signup = tc.policy
+			f.h.verify = func(context.Context, string, string) (string, string, error) {
+				return "privacy-identity", "discarded@example.test", nil
+			}
+			requireCode(t, f.do("DELETE", "/fuel/account", f.at, map[string]string{"authorization_code": "fresh"}), 204)
+			body := map[string]string{"identity_token": "verified", "nonce": "nonce"}
+			if tc.invite {
+				codes, err := f.store.CreateInvites(ctx, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body["invite_code"] = codes[0]
+			}
+			w := f.do("POST", "/fuel/account/apple", "", body)
+			requireCode(t, w, tc.want)
+			if tc.want == 200 {
+				var out struct {
+					AccountID string `json:"account_id"`
+					Token     string `json:"token"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+					t.Fatal(err)
+				}
+				if out.AccountID == "" || out.AccountID == f.a.ID || strings.Contains(w.Body.String(), "email") {
+					t.Fatal("signup revived account or exposed email", w.Body)
+				}
+				account, _, _, err := f.store.Resolve(ctx, out.Token)
+				if err != nil || account.Email != "" {
+					t.Fatal(account, err)
+				}
+				w = f.do("GET", "/fuel/account", out.Token, nil)
+				requireCode(t, w, 200)
+				if strings.Contains(w.Body.String(), "email") || !strings.Contains(w.Body.String(), `"has_goals":false`) {
+					t.Fatal("new account is not empty", w.Body)
+				}
+			}
+		})
+	}
+}
 
 func siteRequest(h http.Handler, method, path string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, nil)

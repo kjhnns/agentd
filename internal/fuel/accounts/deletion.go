@@ -27,6 +27,34 @@ type SubjectAppleRevoker interface {
 	RevokeForSubject(context.Context, string, string) error
 }
 
+// HashedSubjectAppleRevoker checks a fresh identity against a tombstone hash.
+type HashedSubjectAppleRevoker interface {
+	AppleRevoker
+	RevokeForSubjectHash(context.Context, string, string) error
+}
+
+// WithRevocationSubject adapts older subject-checking clients for this request.
+// The subject stays in memory only. Later retries need a hash-aware client.
+func WithRevocationSubject(client AppleRevoker, sub string) AppleRevoker {
+	if _, ok := client.(HashedSubjectAppleRevoker); ok {
+		return client
+	}
+	return subjectRevoker{AppleRevoker: client, sub: sub}
+}
+
+type subjectRevoker struct {
+	AppleRevoker
+	sub string
+}
+
+func (c subjectRevoker) RevokeForSubjectHash(ctx context.Context, code, hash string) error {
+	verified, ok := c.AppleRevoker.(SubjectAppleRevoker)
+	if !ok || c.sub == "" || subjectHash(c.sub) != hash {
+		return ErrInvalid
+	}
+	return verified.RevokeForSubject(ctx, code, c.sub)
+}
+
 // Delete refuses direct status writes. Use Lifecycle.Delete or Lease.Delete.
 func (s *Store) Delete(ctx context.Context, accountID string) error {
 	return ErrCoordinator
@@ -78,7 +106,7 @@ func (s *Store) deleteAccountTx(ctx context.Context, tx *sql.Tx, accountID strin
 		query string
 		args  []any
 	}{
-		{"UPDATE accounts SET status = 'deleted' WHERE id = ?", []any{accountID}},
+		{"UPDATE accounts SET status = 'deleted', deleted_at = coalesce(deleted_at, ?) WHERE id = ?", []any{stamp(s.now()), accountID}},
 		{"UPDATE tokens SET revoked_at = coalesce(revoked_at, ?) WHERE account_id = ?", []any{stamp(s.now()), accountID}},
 		{"DELETE FROM telegram_links WHERE account_id = ?", []any{accountID}},
 		{"DELETE FROM link_codes WHERE account_id = ? AND used_at IS NULL", []any{accountID}},
@@ -119,9 +147,9 @@ func (s *Store) RetryAppleRevocation(ctx context.Context, id int64, freshCode st
 
 func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, client AppleRevoker) (error, error) {
 	var done sql.NullString
-	var sub string
-	if err := s.read.QueryRowContext(ctx, `SELECT r.done_at, coalesce(a.apple_sub, '')
-        FROM apple_revocations r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?`, id).Scan(&done, &sub); err != nil {
+	var sub, hash string
+	if err := s.read.QueryRowContext(ctx, `SELECT r.done_at, coalesce(a.apple_sub, ''), coalesce(a.apple_sub_hash, '')
+        FROM apple_revocations r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?`, id).Scan(&done, &sub, &hash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = ErrNotFound
 		}
@@ -131,11 +159,18 @@ func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, c
 		return nil, nil
 	}
 	var remoteErr error
-	verifiedClient, ok := client.(SubjectAppleRevoker)
-	if !ok || code == "" || sub == "" {
+	if code == "" {
 		remoteErr = ErrInvalid
+	} else if sub != "" {
+		if verifiedClient, ok := client.(SubjectAppleRevoker); ok {
+			remoteErr = verifiedClient.RevokeForSubject(ctx, code, sub)
+		} else {
+			remoteErr = ErrInvalid
+		}
+	} else if verifiedClient, ok := client.(HashedSubjectAppleRevoker); ok && hash != "" {
+		remoteErr = verifiedClient.RevokeForSubjectHash(ctx, code, hash)
 	} else {
-		remoteErr = verifiedClient.RevokeForSubject(ctx, code, sub)
+		remoteErr = ErrInvalid
 	}
 	var completed any
 	lastError := ""
@@ -147,9 +182,20 @@ func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, c
 	}
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, err := s.db.ExecContext(recordCtx, `UPDATE apple_revocations
-        SET attempts = attempts + 1, done_at = ?, last_error = ? WHERE id = ? AND done_at IS NULL`, completed, lastError, id)
-	return remoteErr, err
+	tx, err := s.db.BeginTx(recordCtx, nil)
+	if err != nil {
+		return remoteErr, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(recordCtx, `UPDATE apple_revocations
+        SET attempts = attempts + 1, done_at = ?, last_error = ? WHERE id = ? AND done_at IS NULL`, completed, lastError, id); err != nil {
+		return remoteErr, err
+	}
+	if _, err = tx.ExecContext(recordCtx, `DELETE FROM apple_revocations WHERE id = ? AND done_at IS NOT NULL
+ AND account_id IN (SELECT id FROM accounts WHERE created_at = '')`, id); err != nil {
+		return remoteErr, err
+	}
+	return remoteErr, tx.Commit()
 }
 
 func (s *Store) PendingAppleRevocations(ctx context.Context) ([]AppleRevocation, error) {

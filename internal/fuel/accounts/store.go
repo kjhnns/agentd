@@ -51,7 +51,7 @@ type Account struct {
 	CreatedAt time.Time
 	Status    string
 	AppleSub  string
-	Email     string
+	Email     string `json:"-"`
 }
 
 // Store serializes local writes. SQLite also serializes independent processes.
@@ -159,7 +159,7 @@ func AccountDir(root, id string) (string, error) {
 
 type scanner interface{ Scan(...any) error }
 
-const accountColumns = `id, created_at, status, coalesce(apple_sub, ''), coalesce(email, '')`
+const accountColumns = `id, created_at, status, coalesce(apple_sub, ''), ''`
 
 func scanAccount(row scanner) (Account, error) {
 	var a Account
@@ -168,18 +168,18 @@ func scanAccount(row scanner) (Account, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
-	if err == nil {
+	if err == nil && created != "" {
 		a.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
 	}
 	return a, err
 }
 
 func (s *Store) GetAccount(ctx context.Context, id string) (Account, error) {
-	return scanAccount(s.read.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ?", id))
+	return scanAccount(s.read.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ? AND created_at <> ''", id))
 }
 
 func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.read.QueryContext(ctx, "SELECT "+accountColumns+" FROM accounts ORDER BY created_at, id")
+	rows, err := s.read.QueryContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE created_at <> '' ORDER BY created_at, id")
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +197,7 @@ func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 
 func newAccount(now time.Time, sub, email string) (Account, error) {
 	id, err := randomHex("ac_", 10)
-	return Account{ID: id, CreatedAt: now.UTC(), Status: StatusActive, AppleSub: sub, Email: email}, err
+	return Account{ID: id, CreatedAt: now.UTC(), Status: StatusActive, AppleSub: sub}, err
 }
 
 func insertAccount(ctx context.Context, tx *sql.Tx, a Account) error {
@@ -206,7 +206,7 @@ func insertAccount(ctx context.Context, tx *sql.Tx, a Account) error {
 		sub = a.AppleSub
 	}
 	_, err := tx.ExecContext(ctx, "INSERT INTO accounts(id, created_at, status, apple_sub, email) VALUES (?, ?, ?, ?, ?)",
-		a.ID, stamp(a.CreatedAt), a.Status, sub, a.Email)
+		a.ID, stamp(a.CreatedAt), a.Status, sub, "")
 	return err
 }
 
@@ -229,8 +229,8 @@ func (s *Store) CreateAccount(ctx context.Context, email string) (Account, error
 	return a, nil
 }
 
-// SignInApple accepts a verified subject. Email never selects an account.
-// Disabled and deleted identities stay bound and cannot create new accounts.
+// SignInApple accepts a verified subject and ignores email.
+// Completed deletions release the subject for a new signup.
 func (s *Store) SignInApple(ctx context.Context, sub, email string) (Account, error) {
 	if sub == "" {
 		return Account{}, ErrInvalid

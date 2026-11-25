@@ -56,7 +56,7 @@ func TestLifecycleOptIn(t *testing.T) {
 			if got := countSQL(t, s, "SELECT count(*) FROM sqlite_master WHERE name IN ('account_lifecycle', 'lifecycle_owner')"); got != want {
 				t.Fatalf("control tables = %d", got)
 			}
-			if got := countSQL(t, s, "PRAGMA user_version"); got != 1 {
+			if got := countSQL(t, s, "PRAGMA user_version"); got != 2 {
 				t.Fatalf("changed ordinary schema version: %d", got)
 			}
 		})

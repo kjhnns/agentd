@@ -89,7 +89,7 @@ func TestOpen(t *testing.T) {
 	for _, tc := range []struct {
 		pragma string
 		want   string
-	}{{"journal_mode", "wal"}, {"foreign_keys", "1"}, {"user_version", "1"}} {
+	}{{"journal_mode", "wal"}, {"foreign_keys", "1"}, {"user_version", "2"}} {
 		t.Run(tc.pragma, func(t *testing.T) {
 			var got string
 			if err := s.db.QueryRow("PRAGMA " + tc.pragma).Scan(&got); err != nil || got != tc.want {

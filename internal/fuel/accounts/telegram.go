@@ -60,6 +60,10 @@ func (l *Lifecycle) BeginTelegram(ctx context.Context, userID int64, accountID, 
 
 // setTelegramLink preserves timestamp versions across unlink and clock rollback.
 func setTelegramLink(ctx context.Context, tx *sql.Tx, userID int64, accountID string, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO telegram_account_users(account_id, telegram_user_id) VALUES (?, ?)
+		ON CONFLICT DO NOTHING`, accountID, userID); err != nil {
+		return err
+	}
 	var previous sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT max(linked_at) FROM (
 		SELECT linked_at FROM telegram_links WHERE telegram_user_id = ?
@@ -98,7 +102,7 @@ func commandReceipt(ctx context.Context, db queryRower, updateID, userID int64) 
 }
 
 // ExecuteTelegramCommand commits a link transition and its replay result together.
-// Receipts remain durable even after unlink, account deletion or code expiration.
+// Receipts remain durable after unlink or code expiration until account cleanup.
 func (l *Lifecycle) ExecuteTelegramCommand(ctx context.Context, updateID, userID int64, name, code, accountID, version string) (string, error) {
 	release, err := l.owner.retain()
 	if err != nil {

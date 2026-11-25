@@ -31,10 +31,10 @@
 //
 // Store.CreateAccount(ctx, email) (Account, error) creates an unbound identity.
 // GetAccount(ctx, id) and ListAccounts(ctx) return Account metadata. Account has
-// ID, CreatedAt, Status, AppleSub and Email. StatusActive, StatusDisabled and
+// ID, CreatedAt, Status and AppleSub. Email stays empty and is omitted from JSON. StatusActive, StatusDisabled and
 // StatusDeleted define status values. An account ID is ac_ plus 20 hex characters.
 // SignInApple(ctx, sub, email) (Account, error) finds by verified subject or creates
-// an account. It never attaches by email or revives disabled/deleted identities.
+// an account. Email arguments are ignored. Completed deletions permit a new signup.
 // Callers enforce signup=open/closed; SignInApple itself allows unknown subjects.
 //
 // Store.CreateInvites(ctx, n) ([]string, error) requires n > 0 and returns all
@@ -159,12 +159,12 @@
 // Cleanup.Drain(ctx) error cancels and waits for registered users. Cleanup.Close
 // and Cleanup.Remove(ctx, func(context.Context) error) error enforce the order
 // drain, close service, remove directory. Failed callbacks do not advance the
-// step. Cleanup.Done(ctx) error clears the obligation only after all steps succeed.
+// step. Cleanup.Done(ctx) erases personal rows and clears the obligation atomically.
 // Callbacks must tolerate retries. Steps before Done are intentionally not durable.
 // A crash repeats them. Multiple handles can repeat callbacks, so callbacks must
 // tolerate an already closed service or absent directory. Do not open a Service
 // to clean it up. Lifecycle.PendingCleanups(ctx) ([]*Cleanup, error) lists open
-// obligations for startup and periodic retries. Cleanup never clears Apple work.
+// obligations for startup and periodic retries. Cleanup preserves pending Apple work.
 // The older Lifecycle.Cleanup(ctx, accountID, fn) error remains available: it
 // drains, runs a combined close/remove callback and clears only on success.
 //
@@ -305,6 +305,7 @@
 // Keys. ParseApplePrivateKey([]byte) loads the ES256 key. ClientSecret(time.Time)
 // returns the signed secret. Revoke(ctx, code) exchanges and revokes;
 // RevokeForSubject(ctx, code, expectedSub) also verifies the exchanged identity.
+// RevokeForSubjectHash(ctx, code, expectedHash) matches a completed deletion.
 // SubjectAppleRevoker embeds AppleRevoker and requires RevokeForSubject. A
 // revocation attempt refuses a client that only implements Revoke. Store.DeleteWithApple(ctx,
 // accountID, code, client) error is the older admin convenience; it requires an
@@ -313,6 +314,7 @@
 // ([]AppleRevocation, error) lists ID, AccountID, CreatedAt, DoneAt, Attempts and
 // LastError. RetryAppleRevocation(ctx, id, freshCode, client) error needs a new
 // authorization code; it reports remote errors and preserves the obligation.
+// Completed cleanup requires HashedSubjectAppleRevoker for later retries.
 // No refresh token or authorization code is stored.
 //
 // Sentinels also include ErrNotFound, ErrConflict, ErrInactive, ErrInvalid,

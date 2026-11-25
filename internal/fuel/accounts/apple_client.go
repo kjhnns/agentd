@@ -102,7 +102,7 @@ func jwtJSON(value any) (string, error) {
 // Revoke verifies the exchange identity without an expected account subject.
 // Account deletion must use RevokeForSubject.
 func (c *AppleClient) Revoke(ctx context.Context, code string) error {
-	return c.revoke(ctx, code, "")
+	return c.revoke(ctx, code, "", "")
 }
 
 // RevokeForSubject verifies the exchange belongs to the account being deleted.
@@ -110,10 +110,18 @@ func (c *AppleClient) RevokeForSubject(ctx context.Context, code, expectedSub st
 	if expectedSub == "" {
 		return ErrInvalid
 	}
-	return c.revoke(ctx, code, expectedSub)
+	return c.revoke(ctx, code, expectedSub, "")
 }
 
-func (c *AppleClient) revoke(ctx context.Context, code, expectedSub string) error {
+// RevokeForSubjectHash matches a fresh identity to a completed deletion.
+func (c *AppleClient) RevokeForSubjectHash(ctx context.Context, code, expectedHash string) error {
+	if len(expectedHash) != 64 {
+		return ErrInvalid
+	}
+	return c.revoke(ctx, code, "", expectedHash)
+}
+
+func (c *AppleClient) revoke(ctx context.Context, code, expectedSub, expectedHash string) error {
 	if code == "" {
 		return ErrInvalid
 	}
@@ -153,7 +161,7 @@ func (c *AppleClient) revoke(ctx context.Context, code, expectedSub string) erro
 		now = c.Now()
 	}
 	sub, _, err := VerifyAppleIdentityToken(ctx, tokens.IdentityToken, c.ClientID, keys, now)
-	if err != nil || (expectedSub != "" && sub != expectedSub) {
+	if err != nil || (expectedSub != "" && sub != expectedSub) || (expectedHash != "" && subjectHash(sub) != expectedHash) {
 		return ErrAppleIdentity
 	}
 	form = url.Values{"client_id": {c.ClientID}, "client_secret": {secret}, "token": {tokens.RefreshToken}, "token_type_hint": {"refresh_token"}}

@@ -56,6 +56,22 @@ CREATE TABLE usage (
     photo_turns INTEGER NOT NULL CHECK(photo_turns >= 0 AND photo_turns <= turns),
     PRIMARY KEY(account_id, day)
 );
+`, `
+ALTER TABLE accounts ADD COLUMN deleted_at TEXT;
+ALTER TABLE accounts ADD COLUMN apple_sub_hash TEXT;
+UPDATE accounts SET email = '';
+CREATE TABLE apple_revocations_minimal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    created_at TEXT NOT NULL,
+    done_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    last_error TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO apple_revocations_minimal SELECT * FROM apple_revocations;
+DROP TABLE apple_revocations;
+ALTER TABLE apple_revocations_minimal RENAME TO apple_revocations;
+CREATE INDEX apple_revocations_pending ON apple_revocations(done_at);
 `}
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -83,6 +99,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	if err = migrateRound8(ctx, tx); err != nil {
+		return err
+	}
+	if err = migrateMinimisation(ctx, tx, version < 2); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -562,8 +562,7 @@ func (l *Lifecycle) Cleanup(ctx context.Context, accountID string, fn func(conte
 	if err = fn(ctx); err != nil {
 		return err
 	}
-	_, err = l.store.db.ExecContext(ctx, "UPDATE account_lifecycle SET cleanup_pending = 0 WHERE account_id = ?", accountID)
-	return err
+	return l.store.completeCleanup(ctx, accountID)
 }
 
 func (l *Lifecycle) codeAccount(ctx context.Context, code, purpose string) (string, error) {

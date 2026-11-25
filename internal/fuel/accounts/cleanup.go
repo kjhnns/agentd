@@ -80,9 +80,7 @@ func (c *Cleanup) Done(ctx context.Context) error {
 		return ErrInvalid
 	}
 	return c.lifecycle.withAccount(ctx, c.AccountID, func() error {
-		_, err := c.lifecycle.store.db.ExecContext(ctx, `UPDATE account_lifecycle SET cleanup_pending = 0
-   WHERE account_id = ? AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND status = 'deleted')`, c.AccountID, c.AccountID)
-		return err
+		return c.lifecycle.store.completeCleanup(ctx, c.AccountID)
 	})
 }
 

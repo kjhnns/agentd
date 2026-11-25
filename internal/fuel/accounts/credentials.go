@@ -91,7 +91,7 @@ func (s *Store) Resolve(ctx context.Context, plain string) (Account, string, str
 	var scope, id, created string
 	var lastUsed, expires, renewed sql.NullString
 	var kind, tokenCreated string
-	err := s.read.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), coalesce(a.email, ''), t.scope, t.id, t.last_used_at, t.kind, t.created_at, t.expires_at, t.renewed_at
+	err := s.read.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), '', t.scope, t.id, t.last_used_at, t.kind, t.created_at, t.expires_at, t.renewed_at
         FROM tokens t JOIN accounts a ON a.id = t.account_id
         WHERE t.hash = ? AND t.revoked_at IS NULL AND a.status = 'active'`, secretHash(plain)).
 		Scan(&a.ID, &created, &a.Status, &a.AppleSub, &a.Email, &scope, &id, &lastUsed, &kind, &tokenCreated, &expires, &renewed)

@@ -214,7 +214,7 @@ func (a *AccountHandler) signIn(w http.ResponseWriter, r *http.Request) {
 		accountError(w, accounts.ErrInvalid)
 		return
 	}
-	sub, email, err := a.verify(r.Context(), in.IdentityToken, in.Nonce)
+	sub, _, err := a.verify(r.Context(), in.IdentityToken, in.Nonce)
 	if err != nil {
 		accountError(w, accounts.ErrUnauthorized)
 		return
@@ -239,9 +239,9 @@ func (a *AccountHandler) signIn(w http.ResponseWriter, r *http.Request) {
 	}
 	var account accounts.Account
 	if a.cfg.Signup == "invite" {
-		account, err = a.store.SignInAppleWithInvite(r.Context(), sub, email, in.InviteCode)
+		account, err = a.store.SignInAppleWithInvite(r.Context(), sub, "", in.InviteCode)
 	} else {
-		account, err = a.store.SignInApple(r.Context(), sub, email)
+		account, err = a.store.SignInApple(r.Context(), sub, "")
 	}
 	if errors.Is(err, accounts.ErrInvite) {
 		writeErr(w, errf(403, "signup_closed", false, "signup is closed"))
@@ -390,6 +390,12 @@ func (a *AccountHandler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		accountError(w, accounts.ErrUnauthorized)
 		return
 	}
+	account, err := a.store.GetAccount(r.Context(), p.AccountID)
+	if err != nil {
+		accountError(w, err)
+		return
+	}
+	apple := accounts.WithRevocationSubject(a.apple, account.AppleSub)
 	cleanup, err := lease.lease.Delete()
 	if err != nil {
 		accountError(w, err)
@@ -407,7 +413,7 @@ func (a *AccountHandler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 			defer a.appleWorkers.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			_ = a.store.RetryAppleRevocation(ctx, cleanup.AppleRevocationID, in.Code, a.apple)
+			_ = a.store.RetryAppleRevocation(ctx, cleanup.AppleRevocationID, in.Code, apple)
 		}()
 	}
 

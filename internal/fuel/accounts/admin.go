@@ -44,8 +44,12 @@ func (s *Store) Submit(ctx context.Context, kind, account, argument string) (int
 	if !validAdmin(kind, account, argument) {
 		return 0, ErrInvalid
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO admin_requests(kind, account_id, argument, created_at) VALUES (?, ?, ?, ?)`, kind, account, argument, stamp(s.now()))
+	res, err := s.db.ExecContext(ctx, `INSERT INTO admin_requests(kind, account_id, argument, created_at)
+ SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE id = ? AND status = 'deleted')`, kind, account, argument, stamp(s.now()), account)
 	if err != nil {
+		return 0, err
+	}
+	if err = affected(res, nil, ErrInactive); err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
@@ -147,6 +151,9 @@ func (l *Lifecycle) RunPending(ctx context.Context) error {
 
 func (l *Lifecycle) runPending(ctx context.Context, id int64) error {
 	r, err := readAdmin(ctx, l.store.read, id)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
 	if err != nil || r.DoneAt != nil {
 		return err
 	}
@@ -172,6 +179,9 @@ func (l *Lifecycle) commitAdmin(ctx context.Context, r AdminRequest, b *accountB
 	}
 	defer tx.Rollback()
 	r, err = readAdmin(ctx, tx, r.ID)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil || r.DoneAt != nil {
 		return nil, err
 	}

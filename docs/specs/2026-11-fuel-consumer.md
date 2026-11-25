@@ -158,8 +158,11 @@ calibration, activity factors). It never fails on an unknown key; it notes it.
 One SQLite database `accounts.sqlite` (WAL, foreign keys on), opened with the module the
 repo has. Tables:
 
-- `accounts(id TEXT PRIMARY KEY, created_at, status, apple_sub TEXT UNIQUE, email)`;
+- `accounts(id TEXT PRIMARY KEY, created_at, status, apple_sub TEXT UNIQUE, email,
+  deleted_at, apple_sub_hash)`;
   `id` is `ac_` plus 20 hex characters; `status` is `active`, `disabled` or `deleted`.
+  Email is ignored on sign-in and creation. Schema 2 blanks historical `email` values;
+  the compatibility column stays empty and no response or export includes email.
 - `tokens(id TEXT PRIMARY KEY, account_id, name, kind, scope, hash BLOB UNIQUE, created_at,
   last_used_at, revoked_at)`; `kind` is `app`, `api` or `web`; `scope` is `full` or `read`.
 - `link_codes(code_hash BLOB PRIMARY KEY, account_id, purpose, created_at, expires_at,
@@ -183,13 +186,20 @@ Behaviour:
 - `AddUsage(account, day, photo)` and `CheckQuota(account, day, Limits{Turns, PhotoTurns})`.
 - `Disable`, `Enable`, `Delete`. Delete sets the status, revokes every token and removes
   the links and open codes in one transaction. Removing the data directory is the caller's
-  job.
+  job. Cleanup completion erases the subject, creation time, tokens, all link codes,
+  Telegram links and command history, usage, admissions and personal admin records in the
+  same transaction that clears the cleanup obligation. Only an anonymous tombstone remains:
+  account id, deleted status, deletion time, lifecycle generation and lowercase hex SHA-256
+  of the Apple subject. Empty compatibility columns carry no retained values. A pending
+  Apple revocation obligation remains separately until fulfilled; completed obligations
+  are erased. The hash remains after revocation succeeds and never blocks signup.
 - `AccountDir(root, id)` returns `root/accounts/<id>` and refuses an id that does not match
   the id format.
 - Invites: table `invites(code_hash BLOB PRIMARY KEY, created_at, used_by_sub, used_at)`.
   Redeeming an invite and creating the account are ONE transaction; a retry with the same
-  verified subject after a crash finds its own redemption and succeeds. Invite codes use
-  the link code alphabet with 12 characters; only hashes are stored.
+  verified subject after a crash finds its own redemption and succeeds. Cleanup blanks
+  `used_by_sub` to an empty string while preserving `used_at`, so the invite stays used.
+  Invite codes use the link code alphabet with 12 characters; only hashes are stored.
 - Owner: exactly one process serves the accounts of a root. `AcquireOwner(root)` takes an
   exclusive advisory file lock (flock) on `root/owner.lock` and fails at once when another
   process holds it. Status changes (disable, enable, delete, bind) run only in the owner.
@@ -221,8 +231,11 @@ fetch, and after any fetch (success or failure) the next one may start no sooner
 seconds later. An unknown `kid` inside that window fails at once. Unknown ids are never
 cached.
 
-An account is found by `apple_sub` only, never by email. A sign-in with an unknown
-`apple_sub` creates a new account. It never attaches to an existing account. The owner's
+An account is found by `apple_sub` only, never by email or tombstone hash. A completed
+deletion is never returned by account lookups or account lists. A sign-in with its former
+`apple_sub` is a new signup under the current policy and never revives the deleted account.
+A sign-in with an unknown `apple_sub` creates a new account. It never attaches to an
+existing account. The owner's
 existing data is bound to his Apple identity by an explicit admin step
 (`BindAppleSub(accountID, sub)`), which fails when the account or the sub is already bound.
 
@@ -233,8 +246,9 @@ new Sign in with Apple. `AppleClient.Revoke(ctx, code)` exchanges it at
 the team id, the key id and the private key of the config (crypto/ecdsa, standard library).
 A failed revocation never blocks the deletion: it stays in `apple_revocations`. No Apple
 refresh token is stored. The exchange returns an identity token; the client verifies it
-and compares its subject with the `apple_sub` of the account that is deleted. On a
-mismatch nothing is revoked and the obligation stays open.
+and compares its subject with the `apple_sub` while cleanup is pending, or its SHA-256
+with the tombstone hash after cleanup. On a mismatch nothing is revoked and the obligation
+stays open. An outstanding revocation record contains no Apple credentials or raw subject.
 
 ## C4. Buttons, workouts, weight
 
@@ -372,8 +386,15 @@ Rules added after the review of round 2:
   answers 401. Account mode refuses to start while any writer does not use the lease.
 - Deletion is recoverable: `Lifecycle.Delete` marks the account and records a cleanup
   obligation in one transaction; then drain, close the Service, remove the directory,
-  clear the obligation. At startup the owner finishes every open obligation without
-  opening the Service of that account.
+  erase the personal database rows and clear the obligation in one transaction. At startup
+  the owner finishes every open obligation without opening the Service of that account.
+  Migration requeues older deleted accounts so files are checked before erasure; when no
+  historical deletion time exists, cleanup records its completion time. Browser links and
+  sessions live in a separate database and are removed before this transaction, under the
+  durable cleanup obligation. Telegram ownership history supports erasure after unlink;
+  migration discards old orphan command and version rows whose owner cannot be recovered.
+  A Telegram identity currently linked to another account keeps that account's link,
+  version and replay receipts. Deletion never removes another account's current identity.
 - Quota is charged only when a NEW turn is admitted (after the replay check of the
   Service). A replay of a known client id costs nothing; concurrent retries of one client
   id charge once; a request that fails validation charges nothing.
