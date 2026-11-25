@@ -111,7 +111,7 @@ func TestRound26CompletingTargetsLiveReplay(t *testing.T) {
 				})
 				out := goalRun(t, h, "complete", tc.message, tr)
 				p := goalProposal(out)
-				if p == nil || !reflect.DeepEqual(p.Summary, tc.want) || goalReply(out) != protocolRequestedGoalsSentence(tc.delta) {
+				if p == nil || !reflect.DeepEqual(p.Summary, tc.want) || goalReply(out) != protocolRequestedGoalsSentence(tc.delta, tc.delta) {
 					t.Fatalf("proposal=%+v reply=%s", p, goalReply(out))
 				}
 				if replay := goalRun(t, h, "complete", tc.message, tr); !bytes.Equal(replay.LogJSON, out.LogJSON) || calls != 1 {
@@ -201,7 +201,7 @@ func TestRound26EnergyFloorLiveReplay(t *testing.T) {
 			p := goalProposal(out)
 			quantity := "daily energy target"
 			if shape == "live facts only" || shape == "honest template" || shape == "explicit delta" || shape == "upper delta" || shape == "upper baseline" {
-				quantity = "energy baseline"
+				quantity = "energy target"
 			}
 			line := fmt.Sprintf("The %s %s I can propose for you is %.0f kcal per day. I used that.", bound, quantity, want)
 			if p == nil || !strings.HasPrefix(goalReply(out), line) || strings.Contains(goalReply(out), "I saved 900") {

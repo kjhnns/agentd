@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -591,11 +590,15 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			r.Proposal, r.DecisionDate = proposal, date
 			if completing && proposal != nil {
 				delta, _ := goals.Decode(op.Payload.Document)
-				r.Reply = protocolRequestedGoalsSentence(delta)
+				adjusted, _ := goals.Decode(proposal.Document)
+				r.Reply = protocolRequestedGoalsSentence(delta, adjusted)
+				if r.Reply == "" && line == "" {
+					r.Reply = "Here is a starting point. Save it, or tell me what to change."
+				}
 			}
 			if line != "" {
 				if completing && proposal != nil {
-					r.Reply = line + " " + r.Reply
+					r.Reply = strings.TrimSpace(line + " " + r.Reply)
 				} else {
 					r.Reply = line
 				}
@@ -719,27 +722,21 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 		if !resolved {
 			return "Please supply an absolute energy target that can be checked."
 		}
-		if b.Complete {
-			floor := minimum
-			if t.Period == "week" {
-				floor *= 7
-			}
-			if value < floor {
-				return fmt.Sprintf("I cannot propose an energy target below %.0f kcal per day.", minimum)
-			}
-			continue
+		days := 1.0
+		if t.Period == "week" {
+			days = 7
 		}
-		// Preserve the pasted-document daily minimum when the interview is incomplete.
-		top := value
+		low, high := value/days, value/days
 		if t.Kind == "range" {
-			tolerance := .1
-			if t.Tolerance != nil {
-				tolerance = *t.Tolerance
-			}
-			top *= 1 + tolerance
+			tolerance := goals.RangeTolerance(t)
+			low *= 1 - tolerance
+			high *= 1 + tolerance
 		}
-		if t.Period != "week" && (t.Kind == "cap" || t.Kind == "range") && math.Min(top, math.Round(top)) < minimum {
-			return fmt.Sprintf("I cannot propose an energy cap or range top below %.0f kcal per day.", minimum)
+		if low < minimum {
+			return fmt.Sprintf("I cannot propose an energy target below %.0f kcal per day.", minimum)
+		}
+		if high > 8000 {
+			return "I cannot propose an energy target above 8000 kcal per day."
 		}
 	}
 	if b.Complete && d.Energy != nil && *d.Energy.BaselineKcal < minimum {

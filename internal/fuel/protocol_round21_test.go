@@ -371,6 +371,9 @@ func TestProtocolRound21RouteGuards(t *testing.T) {
 							value *= 7
 						}
 						d := goals.Doc{Schema: goals.Schema, Targets: []goals.Target{{Metric: tc.metric, Kind: kind, Period: period, Value: goals.Value{Abs: &value}}}}
+						if tc.name == "adult safe" && kind == "range" {
+							d.Targets[0].Tolerance = gp(0.0)
+						}
 						raw, _ := json.Marshal(d)
 						if route == "PUT" {
 							code := 422

@@ -83,12 +83,19 @@ func Evaluate(doc Doc, in Input) Result {
 		v, basis, reason := ResolveTarget(doc, t, in)
 		s.Basis, s.Unresolved = basis, reason
 		if v != nil {
+			tolerance := RangeTolerance(t)
 			if floor := safetyFloor(doc, in); floor > 0 && t.Metric == "kcal" {
+				high := 8000.0
 				if period(t) == "week" {
 					floor *= 7
+					high *= 7
 				}
-				if *v < floor {
-					v = number(floor)
+				adjusted := math.Max(floor, math.Min(high, *v))
+				if t.Kind == "range" {
+					adjusted, tolerance = ClampEnergyRange(*v, tolerance, floor, high)
+				}
+				if adjusted != *v || t.Kind == "range" && tolerance != RangeTolerance(t) {
+					v = number(adjusted)
 					s.AdjustedForSafety = true
 					s.Basis += ". Energy target adjusted for safety."
 				}
@@ -105,10 +112,6 @@ func Evaluate(doc Doc, in Input) Result {
 					s.Status = "over"
 				}
 			case "range":
-				tolerance := 0.1
-				if t.Tolerance != nil {
-					tolerance = *t.Tolerance
-				}
 				s.Low, s.High = number(roundMetric(*v*(1-tolerance), m.Unit)), number(roundMetric(*v*(1+tolerance), m.Unit))
 				if s.Consumed < *s.Low {
 					s.Status = "under"

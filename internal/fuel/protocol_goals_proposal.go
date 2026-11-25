@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"time"
 
@@ -72,11 +73,35 @@ func protocolOverlayGoals(base, delta goals.Doc, inputs ...goals.Input) (goals.D
 	return base, nil
 }
 
-func protocolRequestedGoalsSentence(delta goals.Doc) string {
+func protocolRequestedGoalsSentence(delta, proposed goals.Doc) string {
+	unchanged := func(requested goals.Target) bool {
+		normalize := func(t goals.Target) goals.Target {
+			if t.Period == "" {
+				t.Period = "day"
+			}
+			if t.Kind == "range" {
+				tolerance := goals.RangeTolerance(t)
+				t.Tolerance = &tolerance
+			}
+			return t
+		}
+		for _, target := range proposed.Targets {
+			if reflect.DeepEqual(normalize(requested), normalize(target)) {
+				return true
+			}
+		}
+		return false
+	}
+	changed := map[string]bool{}
+	for _, target := range delta.Targets {
+		if !unchanged(target) {
+			changed[target.Metric] = true
+		}
+	}
 	labels := []string{}
 	seen := map[string]bool{}
 	for _, target := range delta.Targets {
-		if seen[target.Metric] {
+		if seen[target.Metric] || changed[target.Metric] {
 			continue
 		}
 		seen[target.Metric] = true
@@ -92,7 +117,7 @@ func protocolRequestedGoalsSentence(delta goals.Doc) string {
 		}
 	}
 	if len(labels) == 0 {
-		return "Here is a starting point. Save it, or tell me what to change."
+		return ""
 	}
 	return "I used your requested targets for " + strings.Join(labels, ", ") + "."
 }
@@ -174,11 +199,9 @@ func (e *ProtocolExecutor) prepareGoalProposal(ctx context.Context, doc goals.Do
 	if refusal, err := e.Service.protocolGoalsGuard(ctx, e.Service.local.db, doc, facts, message, pasted || line != "", input); err != nil || refusal != "" {
 		return nil, refusal, "", err
 	}
-	if line != "" {
-		raw, err = json.Marshal(doc)
-		if err != nil {
-			return nil, "", "", err
-		}
+	raw, err = json.Marshal(doc)
+	if err != nil {
+		return nil, "", "", err
 	}
 	p := &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: revision, Document: raw, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now()}
 	return p, line, input.Date, nil
@@ -219,6 +242,7 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		return adjusted
 	}
 	original := *doc
+	doc.Targets = append([]goals.Target(nil), doc.Targets...)
 	if doc.Energy != nil {
 		low := 800.0
 		if complete {
@@ -242,21 +266,6 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 			days = 7
 		}
 		low := minimum * days
-		if !complete {
-			low = 0
-			if days == 1 && (target.Kind == "cap" || target.Kind == "range") {
-				low = minimum
-				if target.Kind == "range" {
-					tolerance := .1
-					if target.Tolerance != nil {
-						tolerance = *target.Tolerance
-					}
-					if value*(1+tolerance) >= minimum {
-						low = 0
-					}
-				}
-			}
-		}
 		high := 8000 * days
 		originalValue, _ := protocolGoalEnergy(original, target, input)
 		if original.Energy != nil && *original.Energy.BaselineKcal == originalValue/days {
@@ -274,13 +283,36 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 			}
 			adjustments = append(adjustments, adjustment{quantity, bound, adjusted / days})
 		}
-		if adjusted != value {
+		if adjusted != value || originalValue != adjusted {
 			doc.Targets[i].Value = goals.Value{Abs: &adjusted}
+		}
+		if target.Kind == "range" {
+			tolerance := goals.RangeTolerance(target)
+			rangeHigh := 8000 * days
+			_, narrowed := goals.ClampEnergyRange(adjusted, tolerance, low, rangeHigh)
+			doc.Targets[i].Tolerance = &narrowed
+			if narrowed != tolerance && adjusted == value && originalValue == adjusted {
+				bound, limit := "lowest", low
+				if adjusted*(1-tolerance) >= low {
+					bound, limit = "highest", rangeHigh
+				}
+				if adjusted*(1-tolerance) < low || adjusted*(1+tolerance) > rangeHigh {
+					adjustments = append(adjustments, adjustment{quantity, bound, limit / days})
+				}
+			}
 		}
 	}
 	lines := []string{}
 	seen := map[adjustment]bool{}
 	for _, a := range adjustments {
+		for _, other := range adjustments {
+			if a.bound == other.bound && a.value == other.value &&
+				(a.quantity == "energy baseline" && other.quantity != a.quantity ||
+					other.quantity == "energy baseline" && a.quantity != other.quantity) {
+				a.quantity = "energy target"
+				break
+			}
+		}
 		if !seen[a] {
 			lines = append(lines, fmt.Sprintf("The %s %s I can propose for you is %.0f kcal per day. I used that.", a.bound, a.quantity, a.value))
 			seen[a] = true

@@ -53,7 +53,7 @@ func TestRound21Evaluation(t *testing.T) {
 							if st.Target == nil || *st.Target != want || !st.AdjustedForSafety {
 								t.Fatalf("floor: %+v want %g", st, want)
 							}
-							if kind == "range" && (*st.Low != math.Round(want*.9) || *st.High != math.Round(want*1.1)) {
+							if kind == "range" && (*st.Low != want || *st.High != want) {
 								t.Fatal(st)
 							}
 						}

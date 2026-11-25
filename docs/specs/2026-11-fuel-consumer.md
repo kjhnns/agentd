@@ -557,10 +557,19 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   "mifflin_st_jeor", activity_factor}` (factors 1.2, 1.375, 1.55, 1.725). A proposal must
   take its energy numbers from this block. The context also carries the current goals
   document, the draft and the last 10 goals turns.
-- Guards on a proposal, in code: the document passes `goals.Decode`, `goals.Validate` and `goals.CompatibleWith`; the daily energy minimum is `max(bmr_kcal, 1200, 0.75 * tdee_kcal)` with a complete basis, and without a complete basis a daily cap or range top must reach `max(bmr_kcal, 1200)` when BMR can be computed, or 1200 otherwise.
+- Guards on a proposal, in code: the document passes `goals.Decode`, `goals.Validate` and `goals.CompatibleWith`; the daily energy minimum is `max(bmr_kcal, 1200, 0.75 * tdee_kcal)` with a complete basis, and without a complete basis the minimum is `max(bmr_kcal, 1200)` when BMR can be computed, or 1200 otherwise.
+  These limits apply to both bounds of a range, not only its top, and to weekly energy targets by their daily equivalent.
+  The upper limit is 8000 kcal per day for targets and 6000 for the energy baseline.
+  For a range, code first moves the centre inside the limits, then reduces tolerance until both bounds fit.
+  It stores tolerance explicitly at three decimal places, rounding down when needed to keep both bounds inside and never below zero.
+  A centre at the minimum therefore has zero tolerance and shows one value.
+  Read-time safety adjustments obey the same bounds without writing the document.
   Numeric energy limits propose the nearest allowed value with a fixed clamp sentence; structural errors, changed custom meanings, unresolved energy and energy for minors are still refused.
   Clamp sentences name each adjusted quantity, such as "daily energy target" or "energy baseline", use its final adjustment, and deduplicate identical adjustments.
-  PUT and acceptance validate the exact document without clamping.
+  When the baseline and target move to the same number for the same reason, code uses one sentence: "The lowest energy target I can propose for you is 1300 kcal per day. I used that."
+  Different resulting numbers keep separate sentences.
+  "I used your requested targets for ..." lists only metrics whose requested targets remain unchanged; code omits that sentence when none remain.
+  PUT and acceptance validate the exact document without clamping, including both range bounds, and refuse an out-of-bounds target with the fixed refusal sentence and nearest allowed limit.
   No clinical advice: the existing clinical rule applies.
 - These energy guards also apply to `PUT /fuel/goals` when the account has a complete basis; without a basis the PUT route retains its C7 behavior, including the unconditional minor restriction.
   A goals-chat document whose valid `profile.birth_year` gives an age under 18 at the decision date durably marks the safety record through the guarded writer, even if the proposal is refused.
