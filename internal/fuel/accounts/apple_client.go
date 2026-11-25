@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,6 +28,9 @@ type AppleClient struct {
 	PrivateKey *ecdsa.PrivateKey
 	Transport  http.RoundTripper
 	Now        func() time.Time
+	Keys       KeySource
+	keysOnce   sync.Once
+	httpKeys   *HTTPKeySource
 }
 
 // ParseApplePrivateKey accepts Apple's PKCS#8 PEM or an SEC1 EC PEM.
@@ -95,7 +99,21 @@ func jwtJSON(value any) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), err
 }
 
+// Revoke verifies the exchange identity without an expected account subject.
+// Account deletion must use RevokeForSubject.
 func (c *AppleClient) Revoke(ctx context.Context, code string) error {
+	return c.revoke(ctx, code, "")
+}
+
+// RevokeForSubject verifies the exchange belongs to the account being deleted.
+func (c *AppleClient) RevokeForSubject(ctx context.Context, code, expectedSub string) error {
+	if expectedSub == "" {
+		return ErrInvalid
+	}
+	return c.revoke(ctx, code, expectedSub)
+}
+
+func (c *AppleClient) revoke(ctx context.Context, code, expectedSub string) error {
 	if code == "" {
 		return ErrInvalid
 	}
@@ -113,8 +131,9 @@ func (c *AppleClient) Revoke(ctx context.Context, code string) error {
 		return err
 	}
 	var tokens struct {
-		RefreshToken string `json:"refresh_token"`
-		Error        string `json:"error"`
+		RefreshToken  string `json:"refresh_token"`
+		IdentityToken string `json:"id_token"`
+		Error         string `json:"error"`
 	}
 	err = readAppleJSON(resp.Body, &tokens)
 	resp.Body.Close()
@@ -123,6 +142,19 @@ func (c *AppleClient) Revoke(ctx context.Context, code string) error {
 	}
 	if tokens.Error != "" || tokens.RefreshToken == "" {
 		return errors.New("accounts: Apple code exchange failed")
+	}
+	keys := c.Keys
+	if keys == nil {
+		c.keysOnce.Do(func() { c.httpKeys = NewHTTPKeySource(c.Transport) })
+		keys = c.httpKeys
+	}
+	now = time.Now()
+	if c.Now != nil {
+		now = c.Now()
+	}
+	sub, _, err := VerifyAppleIdentityToken(ctx, tokens.IdentityToken, c.ClientID, keys, now)
+	if err != nil || (expectedSub != "" && sub != expectedSub) {
+		return ErrAppleIdentity
 	}
 	form = url.Values{"client_id": {c.ClientID}, "client_secret": {secret}, "token": {tokens.RefreshToken}, "token_type_hint": {"refresh_token"}}
 	resp, err = c.post(ctx, "/auth/revoke", form)

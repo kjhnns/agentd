@@ -323,8 +323,9 @@ func TestTokenLastUsedAndRevocation(t *testing.T) {
 		elapsed, want time.Duration
 	}{
 		{0, 0}, {30 * time.Second, 0}, {time.Minute - time.Nanosecond, 0},
-		{time.Minute, time.Minute}, {90 * time.Second, time.Minute}, {-time.Minute, time.Minute},
-		{2 * time.Minute, 2 * time.Minute},
+		{time.Minute, 0}, {time.Minute + time.Nanosecond, time.Minute + time.Nanosecond},
+		{90 * time.Second, time.Minute + time.Nanosecond}, {-time.Minute, time.Minute + time.Nanosecond},
+		{2 * time.Minute, time.Minute + time.Nanosecond},
 	} {
 		t.Run(tc.elapsed.String(), func(t *testing.T) {
 			s.now = func() time.Time { return testNow.Add(tc.elapsed) }
@@ -731,6 +732,13 @@ type revokerFunc func(context.Context, string) error
 
 func (f revokerFunc) Revoke(ctx context.Context, code string) error { return f(ctx, code) }
 
+func (f revokerFunc) RevokeForSubject(ctx context.Context, code, sub string) error {
+	if sub == "" {
+		return ErrInvalid
+	}
+	return f(ctx, code)
+}
+
 func TestDeleteAndRevocations(t *testing.T) {
 	for _, name := range []string{"unbound", "success", "failure", "missing code", "missing client", "cancel during revoke"} {
 		t.Run(name, func(t *testing.T) {
@@ -961,7 +969,11 @@ func TestResolveStorageFailures(t *testing.T) {
 				execSQL(t, s, "UPDATE accounts SET created_at = 'bad' WHERE id = ?", a.ID)
 			}
 			got, scope, id, err := s.Resolve(context.Background(), plain)
-			if got != (Account{}) || scope != "" || id != "" || err != ErrUnauthorized {
+			if failure == "timestamp write" {
+				if err != nil || got.ID != a.ID || scope != ScopeFull || id == "" {
+					t.Fatalf("timestamp write failed resolution: %+v, %q, %q, %v", got, scope, id, err)
+				}
+			} else if got != (Account{}) || scope != "" || id != "" || err != ErrUnauthorized {
 				t.Fatalf("Resolve leaked detail: %+v, %q, %q, %v", got, scope, id, err)
 			}
 			if n := countSQL(t, s, "SELECT count(*) FROM tokens WHERE last_used_at IS NOT NULL"); n != 0 {

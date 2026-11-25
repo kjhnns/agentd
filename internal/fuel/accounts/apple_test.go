@@ -343,6 +343,7 @@ func TestHTTPKeySourceConcurrentAndFailedRefresh(t *testing.T) {
 		t.Fatalf("concurrent refresh count = %d", calls)
 	}
 	fail = true
+	source.now = func() time.Time { return testNow.Add(time.Minute) }
 	if _, err := source.Key(context.Background(), "unknown"); err == nil {
 		t.Fatal("failed refresh accepted")
 	}
@@ -488,6 +489,10 @@ func (b *trackedBody) Close() error { b.closed = true; return nil }
 
 func TestAppleClientRevoke(t *testing.T) {
 	key := ecKey(t)
+	identityKey := rsaKey(t)
+	identity := signIdentity(t, identityKey, map[string]any{"alg": "RS256", "kid": "known"}, map[string]any{
+		"iss": appleIssuer, "aud": "fuel.app", "sub": "subject", "iat": testNow.Unix(), "exp": testNow.Add(time.Hour).Unix(),
+	})
 	for _, tc := range []struct {
 		name           string
 		exchangeStatus int
@@ -513,6 +518,7 @@ func TestAppleClientRevoke(t *testing.T) {
 			calls := 0
 			var bodies []*trackedBody
 			client := AppleClient{TeamID: "team-id", KeyID: "key-id", ClientID: "fuel.app", PrivateKey: key, Now: func() time.Time { return testNow }}
+			client.Keys = keySourceFunc(func(context.Context, string) (*rsa.PublicKey, error) { return &identityKey.PublicKey, nil })
 			client.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if req.Method != http.MethodPost || req.URL.Host != "appleid.apple.com" || req.URL.Scheme != "https" || req.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
@@ -537,6 +543,9 @@ func TestAppleClientRevoke(t *testing.T) {
 					t.Error("clock was not injected")
 				}
 				status, body := tc.exchangeStatus, tc.exchangeBody
+				if strings.Contains(body, `"refresh_token"`) {
+					body = strings.TrimSuffix(body, "}") + `,"id_token":"` + identity + `"}`
+				}
 				if calls == 1 {
 					if req.URL.Path != "/auth/token" || form.Get("code") != "fresh-code" || form.Get("grant_type") != "authorization_code" || form.Get("token") != "" {
 						t.Error("invalid exchange request")

@@ -90,6 +90,14 @@ type HTTPKeySource struct {
 	keys      map[string]*rsa.PublicKey
 	expires   time.Time
 	now       func() time.Time
+	nextFetch time.Time
+	refresh   *keyRefresh
+}
+
+type keyRefresh struct {
+	done chan struct{}
+	keys map[string]*rsa.PublicKey
+	err  error
 }
 
 func NewHTTPKeySource(transport http.RoundTripper) *HTTPKeySource {
@@ -107,29 +115,68 @@ func appleHTTPClient(transport http.RoundTripper) *http.Client {
 }
 
 func (s *HTTPKeySource) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if kid == "" {
 		return nil, ErrAppleIdentity
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	if s.now != nil {
-		now = s.now()
-	}
+	now := s.clock()
 	key := s.keys[kid]
 	if key != nil && now.Before(s.expires) {
+		s.mu.Unlock()
 		return cloneRSAKey(key), nil
 	}
-	// An unknown kid refreshes once, including when the cache is still fresh.
-	keys, err := s.fetch(ctx)
-	if err != nil {
+	refresh := s.refresh
+	if refresh == nil {
+		if now.Before(s.nextFetch) {
+			s.mu.Unlock()
+			return nil, ErrAppleIdentity
+		}
+		refresh = &keyRefresh{done: make(chan struct{})}
+		s.refresh = refresh
+		// A caller's cancellation does not cancel work shared by other callers.
+		go s.refreshKeys(context.WithoutCancel(ctx), refresh)
+	}
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-refresh.done:
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.keys, s.expires = keys, now.Add(24*time.Hour)
-	if key = keys[kid]; key == nil {
+	if refresh.err != nil {
+		return nil, refresh.err
+	}
+	if key = refresh.keys[kid]; key == nil {
 		return nil, ErrAppleIdentity
 	}
 	return cloneRSAKey(key), nil
+}
+
+func (s *HTTPKeySource) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *HTTPKeySource) refreshKeys(ctx context.Context, refresh *keyRefresh) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	refresh.keys, refresh.err = s.fetch(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.clock()
+	if refresh.err == nil {
+		s.keys, s.expires = refresh.keys, now.Add(24*time.Hour)
+	}
+	s.nextFetch = now.Add(time.Minute)
+	s.refresh = nil
+	close(refresh.done)
 }
 
 func cloneRSAKey(key *rsa.PublicKey) *rsa.PublicKey {
