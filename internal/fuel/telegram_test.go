@@ -26,9 +26,21 @@ const (
 	tgElse = int64(42)
 )
 
+// telegramTestTransport runs the Bot API without listening sockets.
+type telegramTestTransport struct{ handler http.Handler }
+
+func (tr telegramTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	rec := httptest.NewRecorder()
+	tr.handler.ServeHTTP(rec, r)
+	return rec.Result(), nil
+}
+
 type fakeTG struct {
 	mu      sync.Mutex
-	srv     *httptest.Server
+	client  *http.Client
 	updates []map[string]any
 	sent    []map[string]any
 	actions int
@@ -38,7 +50,7 @@ type fakeTG struct {
 
 func newFakeTG(t *testing.T) *fakeTG {
 	f := &fakeTG{files: map[string][]byte{}}
-	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f.client = &http.Client{Transport: telegramTestTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/file/bot"+tgTok+"/") {
 			f.mu.Lock()
 			b, ok := f.files[strings.TrimPrefix(r.URL.Path, "/file/bot"+tgTok+"/")]
@@ -94,8 +106,7 @@ func newFakeTG(t *testing.T) *fakeTG {
 			w.WriteHeader(404)
 			_, _ = w.Write([]byte(`{"ok":false,"error_code":404,"description":"Not Found"}`))
 		}
-	}))
-	t.Cleanup(f.srv.Close)
+	})}}
 	return f
 }
 
@@ -139,8 +150,8 @@ func tgMsg(h *harness, from int64, id int, extra map[string]any) map[string]any 
 
 func startBot(t *testing.T, h *harness, f *fakeTG, mut ...func(*TelegramOptions)) (stop func()) {
 	t.Helper()
-	o := TelegramOptions{Token: tgTok, AllowUser: tgJoe, API: f.srv.URL, AppToken: testToken, Handler: h.h,
-		StateDir: h.opts.StateDir, Client: loopbackClient(), PollSecs: 1, EntryWait: 8 * time.Second, Now: h.clk.Now,
+	o := TelegramOptions{Token: tgTok, AllowUser: tgJoe, API: "http://telegram.test", AppToken: testToken, Handler: h.h,
+		StateDir: h.opts.StateDir, Client: f.client, PollSecs: 1, EntryWait: 8 * time.Second, Now: h.clk.Now,
 		Convert: func(context.Context, []byte) ([]byte, error) { return testWAV(1), nil }}
 	for _, m := range mut {
 		m(&o)
