@@ -118,7 +118,14 @@ func protocolEntryOutcome(s *Service, e Entry) string { return s.entryStatus(e) 
 
 func protocolWriteSummary(s *Service, e Entry) string {
 	parts := []string{}
-	for _, op := range s.journal.Ops() {
+	ops := s.journal.Ops()
+	sort.Slice(ops, func(i, j int) bool {
+		if !ops[i].CreatedAt.Equal(ops[j].CreatedAt) {
+			return ops[i].CreatedAt.Before(ops[j].CreatedAt)
+		}
+		return ops[i].ID < ops[j].ID
+	})
+	for _, op := range ops {
 		if op.State != OpDone || (op.EntryID != e.ID && !protocolContains(e.FixOps, op.ID)) {
 			continue
 		}

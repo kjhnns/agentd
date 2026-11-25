@@ -92,3 +92,23 @@ func TestProtocolDuplicateLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolWriteSummaryOrder(t *testing.T) {
+	for _, order := range [][]string{{"a", "b"}, {"b", "a"}} {
+		t.Run(strings.Join(order, ""), func(t *testing.T) {
+			j := newJournalState()
+			at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+			e := Entry{ID: "entry"}
+			ops := []Op{}
+			for _, id := range order {
+				ops = append(ops, Op{ID: id, EntryID: e.ID, State: OpDone, Kind: "original", CreatedAt: at, Data: map[string]any{"item": id}})
+			}
+			j.apply(journalRec{T: "txn", Entry: &e, Ops: ops})
+			for i := 0; i < 20; i++ {
+				if got := protocolWriteSummary(&Service{journal: j}, e); got != "original a; original b" {
+					t.Fatal(got)
+				}
+			}
+		})
+	}
+}

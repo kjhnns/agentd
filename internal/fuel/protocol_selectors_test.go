@@ -8,7 +8,7 @@ import (
 
 func protocolNumber(n float64) *float64 { return &n }
 func protocolTestItem(id, name, date string, at time.Time) ProtocolItem {
-	return ProtocolItem{ItemID: id, RowKey: id, EntryID: "entry_" + id, Version: "v1", Name: name, Kind: "food", RecordDate: date, EatenAt: at, CreatedAt: at, Effective: ProtocolAmount{PortionG: protocolNumber(100), VolumeML: protocolNumber(250), UnitCount: protocolNumber(2)}, Base: ProtocolAmount{PortionG: protocolNumber(200)}, Nutrients: map[string]*float64{"kcal": protocolNumber(123)}, Custom: map[string]*float64{"x_servings": protocolNumber(0.04)}, PhotoIDs: []string{}, Aliases: []string{}, Changes: protocolCollection([]string{})}
+	return ProtocolItem{ItemID: id, RowKey: id, EntryID: "entry_" + id, PhotoEntryID: "entry_" + id, Version: "v1", Name: name, Kind: "food", RecordDate: date, EatenAt: at, CreatedAt: at, Effective: ProtocolAmount{PortionG: protocolNumber(100), VolumeML: protocolNumber(250), UnitCount: protocolNumber(2)}, Base: ProtocolAmount{PortionG: protocolNumber(200)}, Nutrients: map[string]*float64{"kcal": protocolNumber(123)}, Custom: map[string]*float64{"x_servings": protocolNumber(0.04)}, PhotoIDs: []string{}, Aliases: []string{}, Changes: protocolCollection([]string{})}
 }
 func TestProtocolSelectors(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
@@ -81,6 +81,48 @@ func TestProtocolSelectors(t *testing.T) {
 		})
 	}
 }
+func TestProtocolAlternativeConstraintsCannotSelect(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	a := protocolTestItem("a", "rice", "2026-11-25", at)
+	a.Aliases = []string{"Reis"}
+	b := protocolTestItem("b", "rice", "2026-11-24", at.Add(-time.Hour))
+	b.Aliases = []string{"Reis"}
+	b.Effective.PortionG = protocolNumber(200)
+	c := protocolTestItem("c", "toast", "2026-11-25", at)
+	for _, text := range []string{
+		"remove 100 g rice or 200 g rice", "entferne 100 g Reis oder 200 g Reis",
+		"remove 100 g rice and 200 g rice", "entferne 100 g Reis und 200 g Reis",
+		"remove rice or toast", "entferne Reis oder Toast",
+		"remove rice and toast", "entferne Reis und Toast",
+		"remove 100 g rice; remove 200 g rice", "entferne 100 g Reis; entferne 200 g Reis",
+
+		"remove the first or the second", "entferne den ersten oder den zweiten",
+		"remove rice yesterday or today", "entferne Reis gestern oder heute",
+		"remove rice on 2026-11-24 and 2026-11-25", "entferne Reis am 2026-11-24 und 2026-11-25",
+	} {
+		t.Run(text, func(t *testing.T) {
+			for _, items := range [][]ProtocolItem{{a, b, c}, {a}} {
+				qs := ProtocolTextSelectors(text, items, at, time.UTC)
+				sels, err := BuildProtocolSelectors(items, qs, true, time.UTC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sels.Items) == 0 {
+					t.Fatal("lost unresolved candidates")
+				}
+				for _, s := range sels.Items {
+					if _, ok := s.AuthorizedItem(); ok {
+						t.Fatalf("authorized: %+v", s)
+					}
+					if len(items) > 1 && len(s.CandidateItemIDs) < 2 {
+						t.Fatalf("narrowed candidates: %+v", s)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestProtocolTextSelectors(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	rice := protocolTestItem("a", "Rice", "2026-11-25", now)

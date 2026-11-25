@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,10 +16,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
+	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 const ProtocolContextSchema = "fuel.turn.context/1"
+
+type protocolLocationKey struct{}
 
 // ProtocolCollection distinguishes an empty read from unavailable or omitted data.
 type ProtocolCollection[T any] struct {
@@ -43,7 +45,7 @@ func (c *ProtocolCollection[T]) omit(i int) {
 }
 
 // Readers return full account-scoped collections, before protocol truncation.
-// A caller must hold its snapshot/lifecycle boundary across BuildProtocolContext.
+// Readers without Snapshot must already refer to one immutable account copy.
 type ProtocolDayReader interface {
 	ProtocolDay(context.Context, string) (ProtocolDay, error)
 }
@@ -71,6 +73,7 @@ type ProtocolPhotoReader interface {
 }
 
 type ProtocolReaders struct {
+	Snapshot func(context.Context, ProtocolReaders) (ProtocolReaders, func(), error)
 	Days     ProtocolDayReader
 	Recent   ProtocolRecentReader
 	Staples  ProtocolStapleReader
@@ -124,6 +127,7 @@ type ProtocolItem struct {
 	BaseCustom    map[string]*float64        `json:"base_custom"`
 	Levers        Levers                     `json:"levers"`
 	Source        string                     `json:"source"`
+	PhotoEntryID  string                     `json:"photo_entry_id"`
 	PhotoIDs      []string                   `json:"photo_ids"`
 	Changes       ProtocolCollection[string] `json:"changes"`
 	Aliases       []string                   `json:"aliases"`
@@ -193,13 +197,20 @@ type ProtocolLegacyGoals struct {
 	Budgets []Budget     `json:"budgets"`
 	Levers  []LeverState `json:"levers"`
 }
+type ProtocolMetric struct {
+	goals.Metric
+	Active bool `json:"active"`
+}
+
 type ProtocolGoalsData struct {
+	Metrics  []ProtocolMetric
 	Raw      []byte
 	Revision string
 	Inputs   ProtocolCollection[ProtocolGoalInput]
 	Legacy   *ProtocolLegacyGoals
 }
 type ProtocolGoals struct {
+	Metrics       []ProtocolMetric                      `json:"metrics"`
 	Revision      string                                `json:"revision"`
 	Document      *goals.Doc                            `json:"document"`
 	Result        *goals.Result                         `json:"result"`
@@ -330,6 +341,15 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	if r.Days == nil || r.Goals == nil {
 		return out, errors.New("protocol: days and goals readers are required")
 	}
+	ctx = context.WithValue(ctx, protocolLocationKey{}, loc)
+	if r.Snapshot != nil {
+		frozen, closeSnapshot, e := r.Snapshot(ctx, r)
+		if e != nil {
+			return out, e
+		}
+		defer closeSnapshot()
+		r = frozen
+	}
 	c := ProtocolContext{Schema: ProtocolContextSchema, Turn: req.Turn, Message: req.Message, selectedRecent: map[string]bool{}}
 	for _, key := range req.SelectedRecentKeys {
 		c.selectedRecent[key] = true
@@ -338,12 +358,12 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	if err != nil {
 		return out, fmt.Errorf("protocol goals: %w", err)
 	}
-	c.Goals = ProtocolGoals{Revision: gd.Revision, Inputs: gd.Inputs}
+	c.Goals = ProtocolGoals{Revision: gd.Revision, Inputs: gd.Inputs, Metrics: gd.Metrics}
 	if len(gd.Raw) == 0 {
-		if gd.Legacy == nil {
-			return out, errors.New("protocol: no goals or legacy targets")
+		c.Goals.RequiresSetup = true
+		if gd.Legacy != nil {
+			c.Goals.Legacy, c.Goals.LegacyTargets = true, gd.Legacy
 		}
-		c.Goals.Legacy, c.Goals.RequiresSetup, c.Goals.LegacyTargets = true, true, gd.Legacy
 	} else {
 		doc, e := goals.Decode(gd.Raw)
 		if e != nil {
@@ -378,7 +398,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 			return out, errors.New("protocol: complete goals inputs required")
 		}
 	}
-	if c.Goals.Revision == "" {
+	if c.Goals.Revision == "" && (len(gd.Raw) > 0 || gd.Legacy != nil) {
 		return out, errors.New("protocol: goals revision required")
 	}
 	if c.Turn.GoalsRevision != "" && c.Turn.GoalsRevision != gd.Revision {
@@ -756,15 +776,19 @@ func protocolBuildPlans(ctx context.Context, r ProtocolPlanReader, selected stri
 }
 
 // ProtocolServiceReader reads account data without refreshing caches or persisting projections.
-// Plans needs an adapter from the durable store and retained metric registry.
-// Callers must serialize the snapshot with all writers before enabling turn execution.
+// Readers captures a private database copy before building any context block.
 type ProtocolServiceReader struct {
 	Service *Service
 	Plans   ProtocolPlanReader
+	frozen  bool
 }
 
 func (r *ProtocolServiceReader) Readers() ProtocolReaders {
-	return ProtocolReaders{Days: r, Recent: r, Staples: r, History: r, Plans: r, Goals: r, Telegram: r, Photos: r}
+	out := ProtocolReaders{Days: r, Recent: r, Staples: r, History: r, Plans: r, Goals: r, Telegram: r, Photos: r}
+	if !r.frozen {
+		out.Snapshot = r.protocolSnapshot
+	}
+	return out
 }
 
 // ProtocolPlans delegates store-owned frozen values and retained definitions.
@@ -848,9 +872,10 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 		}
 		if e, ok := s.journal.Entry(it.EntryID); ok {
 			it.CreatedAt = e.CreatedAt
-			it.PhotoIDs = append(it.PhotoIDs, e.PhotoIDs...)
-		} else if refs, ok := g.orig.Data["photo_ref"].(string); ok && refs != "" {
+		}
+		if refs, ok := g.orig.Data["photo_ref"].(string); ok && refs != "" {
 			it.PhotoIDs = strings.Split(refs, ",")
+			it.PhotoEntryID = r.protocolPhotoOwner(it.PhotoIDs)
 		}
 		if strings.HasPrefix(it.ItemID, "v:") {
 			it.ItemID = "ref_" + protocolHash(it.RowKey)[:24]
@@ -913,11 +938,29 @@ func protocolNutrients(m Macros) map[string]*float64 {
 }
 func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCollection[ProtocolRecent], error) {
 	byKey := map[string]ProtocolRecent{}
-	targets, err := r.protocolTargets()
-	if err != nil {
-		return ProtocolCollection[ProtocolRecent]{}, err
+	loc := time.UTC
+	if accepted, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
+		loc = accepted
 	}
-	today := r.Service.o.Now().In(targets.loc).Format("2006-01-02")
+	if r.Service.o.Consumer {
+		_, doc, err := consumerGoals(ctx, r.Service.local.db)
+		if err != nil {
+			return ProtocolCollection[ProtocolRecent]{}, err
+		}
+		if doc != nil && doc.TZ != "" {
+			loc, err = time.LoadLocation(doc.TZ)
+			if err != nil {
+				return ProtocolCollection[ProtocolRecent]{}, err
+			}
+		}
+	} else {
+		targets, err := r.protocolTargets()
+		if err != nil {
+			return ProtocolCollection[ProtocolRecent]{}, err
+		}
+		loc = targets.loc
+	}
+	today := r.Service.o.Now().In(loc).Format("2006-01-02")
 	for i := 0; i < recentDays; i++ {
 		d, err := r.ProtocolDay(ctx, dateAdd(today, -i))
 		if err != nil {
@@ -949,6 +992,9 @@ func (r *ProtocolServiceReader) ProtocolStaples(context.Context) (ProtocolCollec
 
 // protocolTargets avoids loadTargets, whose reload schedules background work.
 func (r *ProtocolServiceReader) protocolTargets() (*Targets, error) {
+	if r.frozen && r.Service.targets != nil {
+		return r.Service.targets, nil
+	}
 	path := r.Service.o.TargetsFile
 	if path == "" {
 		path = filepath.Join(r.Service.o.StateDir, "no-targets-file")
@@ -982,33 +1028,55 @@ func (r *ProtocolServiceReader) protocolLegacySnapshot(date string) (Snapshot, e
 func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) (ProtocolGoalsData, error) {
 	s := r.Service
 	out := ProtocolGoalsData{Inputs: protocolCollection([]ProtocolGoalInput{})}
-	f, err := os.Open(filepath.Join(s.o.StateDir, "goals.json"))
-	if errors.Is(err, os.ErrNotExist) {
+	if !s.o.Consumer {
 		s.stateMu.RLock()
-		snap, e := r.protocolLegacySnapshot(date)
+		snap, err := r.protocolLegacySnapshot(date)
 		s.stateMu.RUnlock()
-		if e != nil {
-			return out, e
+		if err != nil {
+			return out, err
 		}
 		out.Legacy = &ProtocolLegacyGoals{Date: date, Macros: snap.Macros, Intake: snap.Intake, Budgets: snap.Budgets, Levers: snap.Levers}
 		out.Revision = "legacy_" + protocolHash(out.Legacy)
 		return out, nil
 	}
+	if s.local == nil {
+		return out, errors.New("protocol: consumer goals require the account store")
+	}
+	raw, doc, err := consumerGoals(ctx, s.local.db)
 	if err != nil {
 		return out, err
 	}
-	defer f.Close()
-	out.Raw, err = io.ReadAll(io.LimitReader(f, 64*1024+1))
+	out.Raw = []byte(raw)
+	if rev := consumerRevision(raw); rev != nil {
+		out.Revision = *rev
+	}
+	definitions, err := s.local.db.ListMetricDefinitions(ctx)
 	if err != nil {
 		return out, err
 	}
-	doc, err := goals.Decode(out.Raw)
-	if err != nil {
-		return out, err
+	active := map[string]goals.Metric{}
+	if doc != nil {
+		for _, m := range doc.Metrics {
+			active[m.ID] = m
+		}
 	}
-	out.Revision = "goals_" + protocolHash(json.RawMessage(out.Raw))
-	if s.local == nil || !s.o.Consumer {
-		return out, errors.New("protocol: goals inputs need the consumer local store")
+	out.Metrics = []ProtocolMetric{}
+	for _, m := range definitions {
+		metric := ProtocolMetric{Metric: goals.Metric{ID: m.ID, Label: m.ID, Unit: m.Unit, Describe: m.Describe}}
+		if a, ok := active[m.ID]; ok {
+			if a.Unit != m.Unit || a.Describe != m.Describe {
+				return out, errors.New("protocol: goals differ from retained metric meaning")
+			}
+			metric.Label, metric.Active = a.Label, true
+			delete(active, m.ID)
+		}
+		out.Metrics = append(out.Metrics, metric)
+	}
+	if len(active) != 0 {
+		return out, errors.New("protocol: goals metric missing from registry")
+	}
+	if doc == nil {
+		return out, nil
 	}
 	sums := map[string]float64{}
 	for d := mondayOf(date); d <= date; d = dateAdd(d, 1) {
@@ -1089,4 +1157,157 @@ func (r *ProtocolServiceReader) ProtocolHistory(ctx context.Context, at time.Tim
 		out = append(out, line)
 	}
 	return protocolCollection(out), nil
+}
+
+// protocolSnapshot replays all SQL projections from one online database copy.
+func (r *ProtocolServiceReader) protocolSnapshot(ctx context.Context, requested ProtocolReaders) (ProtocolReaders, func(), error) {
+	s := r.Service
+	if s.local == nil {
+		return ProtocolReaders{}, nil, errors.New("protocol: a consistent context requires the local account store")
+	}
+	dir, err := os.MkdirTemp(s.o.StateDir, "protocol-snapshot-")
+	if err != nil {
+		return ProtocolReaders{}, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	// Keep configuration and photo ownership stable while SQL is copied.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.varMu.Lock()
+	defer s.varMu.Unlock()
+	s.photos.mu.Lock()
+	defer s.photos.mu.Unlock()
+	// The read-only source avoids recording a backup on the live account.
+	source, err := sqlstore.OpenReadOnly(s.o.StorePath)
+	if err != nil {
+		cleanup()
+		return ProtocolReaders{}, nil, err
+	}
+	err = source.Backup(ctx, filepath.Join(dir, "store.sqlite"))
+	err = errors.Join(err, source.Close())
+	if err != nil {
+		cleanup()
+		return ProtocolReaders{}, nil, err
+	}
+	options := []sqlstore.OpenOption{}
+	if s.o.Consumer || r.Plans != nil {
+		options = append(options, sqlstore.WithConsumerSchema())
+	}
+	db, err := sqlstore.Open(filepath.Join(dir, "store.sqlite"), options...)
+	if err != nil {
+		cleanup()
+		return ProtocolReaders{}, nil, err
+	}
+	closeSnapshot := func() { _ = db.Close(); cleanup() }
+	fail := func(err error) (ProtocolReaders, func(), error) { closeSnapshot(); return ProtocolReaders{}, nil, err }
+	view := &Service{o: s.o, journal: newJournalState(), feed: &Feed{}, recal: s.recal,
+		photos: s.photos, steps: s.steps, calib: s.calib, records: s.records, strava: s.strava}
+	now := s.o.Now()
+	view.o.Now = func() time.Time { return now }
+	view.local = &localStore{db: db, food: s.local.food}
+	view.photos = &photoStore{dir: filepath.Join(dir, "photos"), meta: map[string]photoMeta{}, now: view.o.Now}
+	if err = os.Mkdir(view.photos.dir, 0700); err != nil {
+		return fail(err)
+	}
+	for id, meta := range s.photos.meta {
+		if now.Sub(meta.At) > 30*24*time.Hour {
+			continue
+		}
+		file := filepath.Base(meta.File)
+		// Stored photo files are immutable. A link survives retention cleanup.
+		err = os.Link(filepath.Join(s.photos.dir, file), filepath.Join(view.photos.dir, file))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fail(err)
+		}
+		view.photos.meta[id] = meta
+	}
+	view.cache = newCache(view.local, s.ids, view.journal, view.o.Now)
+	for _, stream := range []string{"journal", "feed"} {
+		events, e := db.LocalEvents(ctx, stream)
+		if e != nil {
+			return fail(e)
+		}
+		for _, raw := range events {
+			if stream == "journal" {
+				var record journalRec
+				if e = json.Unmarshal(raw, &record); e != nil {
+					return fail(e)
+				}
+				view.journal.apply(record)
+			} else {
+				var item FeedItem
+				if e = json.Unmarshal(raw, &item); e != nil {
+					return fail(e)
+				}
+				view.feed.items = append(view.feed.items, item)
+			}
+		}
+	}
+	view.staples, err = protocolCopy(s.staples)
+	if err != nil {
+		return fail(err)
+	}
+	view.varList, err = protocolCopy(s.varList)
+	if err != nil {
+		return fail(err)
+	}
+	if !s.o.Consumer {
+		view.targets, err = r.protocolTargets()
+		if err != nil {
+			return fail(err)
+		}
+		if err = view.cache.refreshLocalLocked(ctx, now.In(view.targets.loc).Format("2006-01-02")); err != nil {
+			return fail(err)
+		}
+	}
+	frozen := &ProtocolServiceReader{Service: view, frozen: true}
+	if r.Plans != nil {
+		switch r.Plans.(type) {
+		case ProtocolPlanStore, *ProtocolPlanStore:
+			frozen.Plans = ProtocolPlanStore{Store: db}
+		default:
+			return fail(errors.New("protocol: plan reader cannot join the account snapshot"))
+		}
+	}
+	readers := frozen.Readers()
+	// Explicit reader overrides must already be immutable, like standalone readers.
+	if requested.Days != r {
+		readers.Days = requested.Days
+	}
+	if requested.Recent != r {
+		readers.Recent = requested.Recent
+	}
+	if requested.Staples != r {
+		readers.Staples = requested.Staples
+	}
+	if requested.History != r {
+		readers.History = requested.History
+	}
+	if requested.Plans != r {
+		readers.Plans = requested.Plans
+	}
+	if requested.Telegram != r {
+		readers.Telegram = requested.Telegram
+	}
+	if requested.Photos != r {
+		readers.Photos = requested.Photos
+	}
+	switch requested.Goals.(type) {
+	case *ProtocolServiceReader, protocolLockedGoals:
+	default:
+		readers.Goals = requested.Goals
+	}
+	return readers, closeSnapshot, nil
+}
+
+func protocolCopy[T any](value T) (T, error) {
+	var out T
+	raw, err := json.Marshal(value)
+	if err == nil {
+		err = json.Unmarshal(raw, &out)
+	}
+	return out, err
 }
