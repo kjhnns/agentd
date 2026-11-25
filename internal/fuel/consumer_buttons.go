@@ -365,6 +365,13 @@ func (s *Service) handleButtonLog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.LocalTime != "" {
+		_, offset := eatenAt.Zone()
+		if err = s.consumerWrite(ctx, func() error { return s.protocolRememberOffset(ctx, &offset) }); err != nil {
+			consumerError(w, err)
+			return
+		}
+	}
 	date := eatenAt.In(loc).Format("2006-01-02")
 
 	entry := Entry{ID: newID("en_"), ClientID: body.ClientID, Date: date, EatenAt: eatenAt, CreatedAt: now,

@@ -125,3 +125,14 @@ func protocolCalendarFallback(ctx context.Context, db consumerMetaReader) (*time
 	}
 	return protocolOffsetZone(offset), nil
 }
+
+// Call after admission under the account write guard.
+func (s *Service) protocolRememberOffset(ctx context.Context, offset *int) error {
+	if s.o.AccountID == "" || offset == nil {
+		return nil
+	}
+	if *offset < -12*3600 || *offset > 14*3600 {
+		return errf(400, "bad_input", false, "offset must be between -12:00 and +14:00")
+	}
+	return s.local.db.SetLocalMeta(ctx, "protocol.utc_offset", strconv.Itoa(*offset))
+}

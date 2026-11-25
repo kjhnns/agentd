@@ -7,12 +7,85 @@ import (
 	"errors"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 )
 
-const goalSafetyFactsKey = "consumer.goal_safety_facts/1"
+const goalSafetyKey = "consumer.goal_safety/1"
+
+type protocolGoalSafety struct {
+	Ineligible  bool        `json:"ineligible"`
+	AgeStatedAt time.Time   `json:"age_stated_at,omitempty"`
+	Facts       goals.Facts `json:"facts"`
+}
+
+// Every goals guard reads this independent account record.
+func protocolReadGoalSafety(ctx context.Context, db consumerMetaReader) (protocolGoalSafety, error) {
+	var safety protocolGoalSafety
+	raw, err := db.LocalMeta(ctx, goalSafetyKey)
+	if err != nil {
+		return safety, err
+	}
+	if raw != "" {
+		err = json.Unmarshal([]byte(raw), &safety)
+		return safety, err
+	}
+
+	return safety, nil
+}
+
+func completeSafetyFacts(f goals.Facts) bool {
+	return f.Sex != nil && f.AgeYears != nil && f.HeightCM != nil && f.WeightKG != nil && f.Activity != nil
+}
+
+// Only a goals turn can update eligibility or the retained interview basis.
+func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, facts, patch goals.Facts) error {
+	return e.guarded(ctx, func() error {
+		safety, err := protocolReadGoalSafety(ctx, e.Service.local.db)
+		if err != nil {
+			return err
+		}
+		if patch.AgeYears != nil {
+			safety.Ineligible = *patch.AgeYears < 18
+			safety.AgeStatedAt = e.Service.o.Now()
+		}
+		facts = protocolMergeGoalFacts(safety.Facts, facts)
+		if completeSafetyFacts(facts) {
+			safety.Facts = goals.Facts{Sex: facts.Sex, AgeYears: facts.AgeYears, HeightCM: facts.HeightCM, WeightKG: facts.WeightKG, Activity: facts.Activity}
+		}
+		raw, err := json.Marshal(safety)
+		if err != nil {
+			return err
+		}
+		return e.Service.local.db.SetLocalMeta(ctx, goalSafetyKey, string(raw))
+	})
+}
+
+func goalHasEnergy(doc goals.Doc) bool {
+	if doc.Energy != nil {
+		return true
+	}
+	for _, t := range doc.Targets {
+		if t.Metric == "kcal" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) protocolGoalsGuard(ctx context.Context, db consumerMetaReader, doc goals.Doc, facts goals.Facts, message string, pasted bool, input goals.Input) (string, error) {
+	safety, err := protocolReadGoalSafety(ctx, db)
+	if err != nil {
+		return "", err
+	}
+	if safety.Ineligible && goalHasEnergy(doc) {
+		return goalMinorReply, nil
+	}
+	facts = protocolMergeGoalFacts(facts, safety.Facts)
+	return protocolGoalsRefusal(doc, facts, message, pasted, s.o.Now(), input), nil
+}
 
 // Read through a separate connection so PUT can hold its writer transaction.
 func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, tz string) (goals.Input, error) {
@@ -51,50 +124,30 @@ func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, tz strin
 	return in, err
 }
 
-// Keep the last complete basis after saving clears the interview draft.
-func (s *Service) protocolCheckGoalsPut(ctx context.Context, db *sqlstore.ConsumerTransaction, doc goals.Doc) (string, error) {
-	var facts goals.Facts
-	raw, err := db.LocalMeta(ctx, goalSafetyFactsKey)
+// PUT preserves C7 direct authority only when no complete basis is known.
+func (s *Service) protocolCheckGoalsPut(ctx context.Context, db *sqlstore.ConsumerTransaction, doc goals.Doc) error {
+	safety, err := protocolReadGoalSafety(ctx, db)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &facts); err != nil {
-			return "", err
-		}
+	if safety.Ineligible && goalHasEnergy(doc) {
+		return consumerInvalid("goals", goalMinorReply)
 	}
-	raw, err = db.LocalMeta(ctx, goalDraftKey)
-	if err != nil {
-		return "", err
-	}
-	if raw != "" {
-		var draft ProtocolGoalDraft
-		if err := json.Unmarshal([]byte(raw), &draft); err != nil {
-			return "", err
-		}
-		if s.o.Now().Sub(draft.UpdatedAt).Hours() < 30*24 {
-			// Current corrections take precedence over the retained basis.
-			facts = protocolMergeGoalFacts(facts, draft.Facts)
-		}
+	if !completeSafetyFacts(safety.Facts) {
+		return nil
 	}
 	input, err := s.protocolGoalInput(ctx, doc, "")
 	if err != nil {
-		return "", err
+		return err
 	}
-	if input.WeightKg != nil {
-		facts.WeightKG = input.WeightKg
-	}
-	if !goals.Basis(facts).Complete {
-		return "", nil
-	}
-	if line := protocolGoalsRefusal(doc, facts, "", true, s.o.Now(), input); line != "" {
-		return "", consumerInvalid("goals", line)
-	}
-	rawFacts, err := json.Marshal(facts)
+	line, err := s.protocolGoalsGuard(ctx, db, doc, goals.Facts{}, "", true, input)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return string(rawFacts), nil
+	if line != "" {
+		return consumerInvalid("goals", line)
+	}
+	return nil
 }
 
 // Keep known safety facts when a new interview supplies only a partial correction.

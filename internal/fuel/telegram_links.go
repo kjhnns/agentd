@@ -137,3 +137,91 @@ func (a *AccountHandler) ProtocolPendingTelegram(ctx context.Context, accountID 
 	}
 	return out, rows.Err()
 }
+
+// Read only turns admitted by this private chat under its current link.
+func (s *Service) telegramActionTarget(ctx context.Context, p TelegramPrincipal, command string) (string, error) {
+	u := url.URL{Scheme: "file", Path: s.o.StorePath}
+	u.RawQuery = "mode=ro"
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT r.outcome FROM turn_receipts r JOIN turns t ON t.id=r.turn_id
+ WHERE json_extract(t.metadata,'$.audit.telegram_user_id')=? AND json_extract(t.metadata,'$.audit.link_version')=? ORDER BY r.rowid DESC`, p.UserID, p.LinkVersion)
+	if err != nil {
+		return "", err
+	}
+	var receipts []ProtocolReceipt
+	for rows.Next() {
+		var raw []byte
+		if err = rows.Scan(&raw); err != nil {
+			rows.Close()
+			return "", err
+		}
+		var receipt ProtocolReceipt
+		if err = json.Unmarshal(raw, &receipt); err != nil {
+			rows.Close()
+			return "", err
+		}
+		receipts = append(receipts, receipt)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", err
+	}
+	e, err := protocolTurnExecutor(s)
+	if err != nil {
+		return "", err
+	}
+	for _, receipt := range receipts {
+		if command != "/undo" {
+			if receipt.Confirm == nil {
+				continue
+			}
+			pending, err := e.pending(ctx, receipt.Confirm.PendingID)
+			if err != nil {
+				return "", err
+			}
+			if pending == nil || pending.Consumed || !s.o.Now().Before(pending.ExpiresAt) {
+				return "", nil
+			}
+			return pending.ID, nil
+		}
+		if receipt.RevertedTurnID != "" || len(receipt.RevertBindings) == 0 {
+			continue
+		}
+		reverted, err := e.wasReverted(ctx, receipt.TurnID)
+		if err != nil {
+			return "", err
+		}
+		if reverted {
+			continue
+		}
+		valid := true
+		for _, binding := range receipt.RevertBindings {
+			values, err := e.protocolRows(ctx, binding.Date)
+			if err != nil {
+				return "", err
+			}
+			if protocolGroupVersion(values, binding.ID) != binding.Version {
+				valid = false
+				break
+			}
+			var later int
+			err = db.QueryRowContext(ctx, `SELECT count(*) FROM turn_receipts r,json_each(r.outcome,'$.revert_bindings') b WHERE json_extract(r.outcome,'$.reverted_turn_id') IS NOT NULL AND json_extract(b.value,'$.id')=? AND r.rowid>(SELECT rowid FROM turn_receipts WHERE turn_id=?)`, binding.ID, receipt.TurnID).Scan(&later)
+			if err != nil {
+				return "", err
+			}
+			if later > 0 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return receipt.TurnID, nil
+		}
+	}
+	return "", nil
+}

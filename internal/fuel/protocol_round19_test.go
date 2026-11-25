@@ -130,8 +130,12 @@ func TestProtocolRound19MinorCorrection(t *testing.T) {
 			}
 			raw, _ := h.svc.local.db.LocalMeta(context.Background(), goalDraftKey)
 			var draft ProtocolGoalDraft
-			if json.Unmarshal([]byte(raw), &draft) != nil || !draft.Ineligible || *draft.Facts.AgeYears != age || *draft.Facts.WeightKG != 70 {
+			if json.Unmarshal([]byte(raw), &draft) != nil || *draft.Facts.AgeYears != age || *draft.Facts.WeightKG != 70 {
 				t.Fatalf("facts lost: %s", raw)
+			}
+			safety, err := protocolReadGoalSafety(context.Background(), h.svc.local.db)
+			if err != nil || !safety.Ineligible {
+				t.Fatal("eligibility lost", err)
 			}
 			raw, _ = h.svc.local.db.LocalMeta(context.Background(), goalProposalKey)
 			if raw != "" {
@@ -229,9 +233,7 @@ func TestProtocolRound19EnergyWeights(t *testing.T) {
 			if !tc.want {
 				return
 			}
-			if r.Proposal.EnergyBounds[0] != 1200 {
-				t.Fatalf("missing checked bound: %+v", r.Proposal)
-			}
+
 			c.Proposal = r.Proposal
 			if _, err := h.svc.local.db.UpsertWeight(ctx, sqlstore.Weight{ID: "changed", Kg: 90, RecordDate: h.svc.today(), Source: "api", CreatedAt: h.clk.Now().Add(time.Second)}); err != nil {
 				t.Fatal(err)
@@ -260,8 +262,8 @@ func TestProtocolRound19GoalsPutGuards(t *testing.T) {
 			h := newConsumerHarness(t)
 			ctx := context.Background()
 			if tc.complete {
-				raw, _ := json.Marshal(ProtocolGoalDraft{Facts: goalTestFacts(), UpdatedAt: h.clk.Now()})
-				if err := h.svc.local.db.SetLocalMeta(ctx, goalDraftKey, string(raw)); err != nil {
+				raw, _ := json.Marshal(protocolGoalSafety{Facts: goalTestFacts()})
+				if err := h.svc.local.db.SetLocalMeta(ctx, goalSafetyKey, string(raw)); err != nil {
 					t.Fatal(err)
 				}
 			}

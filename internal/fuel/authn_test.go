@@ -686,8 +686,8 @@ func TestC6SQLWriterCallSites(t *testing.T) {
 		// The goals turn functions and the client offset write of Execute and executeGoals run inside the executor guard (e.guarded), which is the account write guard.
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight applyGoalsReceipt",
 		"CommitLocal":      "initLocal projectProtocolFailure goalsTurnResponse", // projectProtocolFailure commits inside the executor guard
-		// protocolRequestLocation stores the client's UTC offset inside withAccountWrites.
-		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals protocolRequestLocation goalContext applyGoalsReceipt Execute executeGoals",
+		// Safety facts and calendar offsets use the account write guard.
+		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals goalContext applyGoalsReceipt rememberGoalSafety protocolRememberOffset",
 		"RegisterMetric": "consumerPutGoals", "UpsertButton": "consumerPutButton",
 		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",
 		"UpsertWeight": "consumerPostWeight", "DeleteWorkoutButton": "consumerDeleteWorkoutButton",

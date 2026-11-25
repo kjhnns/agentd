@@ -1,11 +1,13 @@
 package fuel
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -203,6 +205,7 @@ func NewTelegramAccountsBot(o TelegramOptions, cfg TelegramAccountsOptions) (*Te
 	}
 	for _, column := range []struct{ name, decl string }{
 		{"turn_mode", "TEXT"},
+		{"action_target", "TEXT"},
 		{"update_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"kind", "TEXT NOT NULL DEFAULT 'food'"},
 		{"work_done", "INTEGER NOT NULL DEFAULT 0"},
@@ -488,19 +491,20 @@ type telegramReply struct {
 }
 
 type telegramAcceptedJob struct {
-	id         int64
-	updateID   int64
-	kind       string
-	principal  TelegramPrincipal
-	msgs       []*tgMessage
-	accepted   time.Time
-	retry      time.Time
-	workDone   bool
-	replies    []telegramReply
-	delivery   string
-	replyIndex int
-	attempts   int
-	mode       sql.NullString
+	id           int64
+	updateID     int64
+	kind         string
+	principal    TelegramPrincipal
+	msgs         []*tgMessage
+	accepted     time.Time
+	retry        time.Time
+	workDone     bool
+	replies      []telegramReply
+	delivery     string
+	replyIndex   int
+	attempts     int
+	mode         sql.NullString
+	actionTarget sql.NullString
 }
 
 func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJob, error) {
@@ -508,7 +512,7 @@ func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJo
 }
 
 func (b *TelegramAccountsBot) readJobs(ctx context.Context, id int64) ([]telegramAcceptedJob, error) {
-	query := `SELECT id,principal,messages,accepted_at,retry_at,update_id,kind,work_done,replies,delivery,reply_index,attempts,turn_mode FROM telegram_jobs INDEXED BY telegram_jobs_ready WHERE done=0 AND terminal_at=0`
+	query := `SELECT id,principal,messages,accepted_at,retry_at,update_id,kind,work_done,replies,delivery,reply_index,attempts,turn_mode,action_target FROM telegram_jobs INDEXED BY telegram_jobs_ready WHERE done=0 AND terminal_at=0`
 	var args []any
 	if id != 0 {
 		query += " AND id=?"
@@ -525,7 +529,7 @@ func (b *TelegramAccountsBot) readJobs(ctx context.Context, id int64) ([]telegra
 		var j telegramAcceptedJob
 		var p, m, replies []byte
 		var at, retry string
-		if err := rows.Scan(&j.id, &p, &m, &at, &retry, &j.updateID, &j.kind, &j.workDone, &replies, &j.delivery, &j.replyIndex, &j.attempts, &j.mode); err != nil {
+		if err := rows.Scan(&j.id, &p, &m, &at, &retry, &j.updateID, &j.kind, &j.workDone, &replies, &j.delivery, &j.replyIndex, &j.attempts, &j.mode, &j.actionTarget); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(p, &j.principal); err != nil {
@@ -804,7 +808,14 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 				r.Header.Del("Authorization")
 				r = r.WithContext(requestCtx)
 				rec := httptest.NewRecorder()
-				if j.mode.String == "goals" && strings.TrimSpace(j.msgs[0].Text) == "/save" && r.Method == http.MethodPost {
+				if command := strings.TrimSpace(j.msgs[0].Text); r.Method == http.MethodPost && (command == "/yes" || command == "/no" || command == "/undo") {
+					service, ok := svc.(*Service)
+					if !ok {
+						accountError(rec, accounts.ErrInvalid)
+					} else {
+						b.telegramAction(rec, r, service, &j, command)
+					}
+				} else if j.mode.String == "goals" && strings.TrimSpace(j.msgs[0].Text) == "/save" && r.Method == http.MethodPost {
 					service, ok := svc.(*Service)
 					if !ok {
 						accountError(rec, accounts.ErrInvalid)
@@ -922,10 +933,7 @@ func (b *TelegramBot) deliverReply(ctx context.Context, r telegramReply) (string
 		child.accountMode = true
 		err = child.sendPhoto(ctx, r.Chat, r.ReplyTo, r.Photo, r.Text)
 	} else {
-		text := r.Text
-		if runes := []rune(text); len(runes) > tgMaxText {
-			text = string(runes[:tgMaxText]) + " ..."
-		}
+		text := telegramAccountText(r.Text)
 		p := map[string]any{"chat_id": r.Chat, "text": text, "link_preview_options": map[string]any{"is_disabled": true}}
 		if r.ReplyTo != 0 {
 			p["reply_parameters"] = map[string]any{"message_id": r.ReplyTo, "allow_sending_without_reply": true}
@@ -1059,4 +1067,67 @@ func (s *Service) telegramGoalsSaved(ctx context.Context, id string) (bool, erro
 		return false, err
 	}
 	return t.State == sqlstore.TurnCommitted && result.Receipt != nil && result.Receipt.Goals != nil && result.Receipt.Goals.Save != nil, nil
+}
+
+// Pin the action before dispatch so a retry cannot select a newer turn.
+func (b *TelegramAccountsBot) telegramAction(w http.ResponseWriter, r *http.Request, s *Service, j *telegramAcceptedJob, command string) {
+	if !s.o.Consumer || !s.o.TurnProtocolEnabled {
+		writeErr(w, errf(409, "unavailable", false, "Food confirmation and undo are unavailable."))
+		return
+	}
+	if !j.actionTarget.Valid {
+		err := s.withAccountWrites(r.Context(), func(ctx context.Context) error {
+			target, err := s.telegramActionTarget(ctx, j.principal, command)
+			if err != nil {
+				return err
+			}
+			_, err = b.db.ExecContext(r.Context(), "UPDATE telegram_jobs SET action_target=? WHERE id=? AND action_target IS NULL", target, j.id)
+			if err == nil {
+				j.actionTarget = sql.NullString{String: target, Valid: true}
+			}
+			return err
+		})
+		if err != nil {
+			protocolHTTPError(w, err)
+			return
+		}
+	}
+	if j.actionTarget.String == "" {
+		message := "There is no pending food confirmation in this chat."
+		if command == "/undo" {
+			message = "There is no turn in this chat that can be undone."
+		}
+		writeErr(w, errf(409, "unavailable", false, message))
+		return
+	}
+	body := map[string]any{"client_id": tgClientID(j.msgs[0])}
+	path := "/fuel/log"
+	if command == "/undo" {
+		path = "/fuel/turn/" + j.actionTarget.String + "/revert"
+	} else {
+		body["confirm"] = ProtocolConfirm{PendingID: j.actionTarget.String, Accept: command == "/yes"}
+	}
+	raw, _ := json.Marshal(body)
+	request := r.Clone(r.Context())
+	request.URL.Path = path
+	request.Body = io.NopCloser(bytes.NewReader(raw))
+	request.ContentLength = int64(len(raw))
+	request.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(w, request)
+}
+
+// Preserve the structured action footer when a long account reply is clipped.
+func telegramAccountText(text string) string {
+	runes := []rune(text)
+	if len(runes) <= tgMaxText {
+		return text
+	}
+	suffix := " ..."
+	for _, action := range []string{"Undo: /undo", "Apply: /yes\nCancel: /no"} {
+		if strings.HasSuffix(text, action) {
+			suffix += "\n\n" + action
+			break
+		}
+	}
+	return string(runes[:tgMaxText-len([]rune(suffix))]) + suffix
 }

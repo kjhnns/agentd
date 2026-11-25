@@ -216,11 +216,12 @@ type ProtocolMetric struct {
 }
 
 type ProtocolGoalsData struct {
-	Metrics  []ProtocolMetric
-	Raw      []byte
-	Revision string
-	Inputs   ProtocolCollection[ProtocolGoalInput]
-	Legacy   *ProtocolLegacyGoals
+	SafetyFacts *goals.Facts
+	Metrics     []ProtocolMetric
+	Raw         []byte
+	Revision    string
+	Inputs      ProtocolCollection[ProtocolGoalInput]
+	Legacy      *ProtocolLegacyGoals
 }
 type ProtocolGoals struct {
 	Metrics       []ProtocolMetric                      `json:"metrics"`
@@ -391,6 +392,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		if doc.TZ != "" && doc.TZ != req.Turn.TZ {
 			return out, errors.New("protocol: goals timezone differs from accepted turn")
 		}
+		doc.SafetyFacts = gd.SafetyFacts
 		c.Goals.Document = &doc
 		expected := mondayOf(date)
 		for _, in := range gd.Inputs.Items {
@@ -1117,6 +1119,9 @@ func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) 
 		return out, err
 	}
 	out.Raw = []byte(raw)
+	if doc != nil {
+		out.SafetyFacts = doc.SafetyFacts
+	}
 	if rev := consumerRevision(raw); rev != nil {
 		out.Revision = *rev
 	}

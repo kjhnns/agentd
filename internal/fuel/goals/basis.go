@@ -139,7 +139,7 @@ func Basis(f Facts) GoalBasis {
 			break
 		}
 	}
-	if len(CheckFacts(f)) != 0 || f.AgeYears == nil || f.HeightCM == nil || f.WeightKG == nil || f.Activity == nil {
+	if len(CheckFacts(f)) != 0 || f.Sex == nil || f.AgeYears == nil || f.HeightCM == nil || f.WeightKG == nil || f.Activity == nil {
 		return b
 	}
 	b.ActivityFactor = map[string]float64{"sedentary": 1.2, "light": 1.375, "moderate": 1.55, "high": 1.725}[*f.Activity]

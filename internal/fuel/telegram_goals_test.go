@@ -227,8 +227,12 @@ func TestTelegramGoalsLifecycle(t *testing.T) {
 				m := telegramMessage(tgJoe, 6, "another goal")
 				m.Date = now.Unix()
 				telegramAccept(t, b, 6, m)
-				if b.execute(ctx, telegramOnlyJob(t, b)) {
-					t.Fatal("over-quota turn completed")
+				if !b.execute(ctx, telegramOnlyJob(t, b)) {
+					t.Fatal("over-quota refusal did not complete")
+				}
+				send(7, "/done")
+				if mode() {
+					t.Fatal("quota refusal trapped goals mode")
 				}
 			}
 			if (ending == "done" || ending == "unsafe") && doc != nil {

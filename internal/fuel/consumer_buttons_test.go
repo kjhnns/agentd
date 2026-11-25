@@ -679,6 +679,16 @@ func TestC7ButtonLogProtocolDate(t *testing.T) {
 				if !ok || entry.Date != tc.want {
 					t.Fatalf("entry date %q, want %q", entry.Date, tc.want)
 				}
+				today, err := svc.accountToday(context.Background())
+				if err != nil || today != tc.want {
+					t.Fatalf("shared calendar %s: %v", today, err)
+				}
+				if tc.local != "" {
+					offset, err := svc.local.db.LocalMeta(context.Background(), "protocol.utc_offset")
+					if err != nil || offset != "50400" {
+						t.Fatalf("offset %s: %v", offset, err)
+					}
+				}
 			})
 		}
 	}

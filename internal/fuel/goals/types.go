@@ -3,6 +3,8 @@ package goals
 const Schema = "fuel.goals/1"
 
 type Doc struct {
+	// SafetyFacts comes from account metadata and is never part of the document.
+	SafetyFacts  *Facts        `json:"-"`
 	Schema       string        `json:"schema"`
 	Updated      string        `json:"updated,omitempty"`
 	TZ           string        `json:"tz,omitempty"`
@@ -83,19 +85,20 @@ type Result struct {
 }
 
 type State struct {
-	Metric       string   `json:"metric"`
-	Label        string   `json:"label"`
-	Unit         string   `json:"unit"`
-	Kind         string   `json:"kind"`
-	Period       string   `json:"period"`
-	Target       *float64 `json:"target,omitempty"`
-	Low          *float64 `json:"low,omitempty"`
-	High         *float64 `json:"high,omitempty"`
-	Consumed     float64  `json:"consumed"`
-	Status       string   `json:"status,omitempty"`
-	Basis        string   `json:"basis"`
-	Unresolved   string   `json:"unresolved,omitempty"`
-	UnknownItems int      `json:"unknown_items"`
+	AdjustedForSafety bool     `json:"adjusted_for_safety,omitempty"`
+	Metric            string   `json:"metric"`
+	Label             string   `json:"label"`
+	Unit              string   `json:"unit"`
+	Kind              string   `json:"kind"`
+	Period            string   `json:"period"`
+	Target            *float64 `json:"target,omitempty"`
+	Low               *float64 `json:"low,omitempty"`
+	High              *float64 `json:"high,omitempty"`
+	Consumed          float64  `json:"consumed"`
+	Status            string   `json:"status,omitempty"`
+	Basis             string   `json:"basis"`
+	Unresolved        string   `json:"unresolved,omitempty"`
+	UnknownItems      int      `json:"unknown_items"`
 }
 
 type FixedMetric struct {

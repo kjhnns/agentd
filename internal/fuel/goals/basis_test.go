@@ -19,7 +19,7 @@ func TestBasisHandComputed(t *testing.T) {
 		activity          string
 		bmr, tdee, factor float64
 	}{
-		{fp("male"), "sedentary", 1730, 2076, 1.2}, {fp("female"), "light", 1564, 2150.5, 1.375}, {nil, "moderate", 1647, 2552.85, 1.55}, {fp(""), "high", 1647, 2841.075, 1.725},
+		{fp("male"), "sedentary", 1730, 2076, 1.2}, {fp("female"), "light", 1564, 2150.5, 1.375}, {fp(""), "moderate", 1647, 2552.85, 1.55}, {fp(""), "high", 1647, 2841.075, 1.725},
 	} {
 		t.Run(tc.activity, func(t *testing.T) {
 			f := basisFacts()
@@ -41,7 +41,7 @@ func TestBasisHandComputed(t *testing.T) {
 		clear    func(*Facts)
 		complete bool
 	}{
-		{"aim", func(f *Facts) { f.Aim = nil }, true}, {"sex", func(f *Facts) { f.Sex = nil }, true}, {"age_years", func(f *Facts) { f.AgeYears = nil }, false}, {"height_cm", func(f *Facts) { f.HeightCM = nil }, false}, {"weight_kg", func(f *Facts) { f.WeightKG = nil }, false}, {"activity", func(f *Facts) { f.Activity = nil }, false}, {"pace", func(f *Facts) { f.Pace = nil }, true}, {"diet", func(f *Facts) { f.Diet = nil }, true},
+		{"aim", func(f *Facts) { f.Aim = nil }, true}, {"sex", func(f *Facts) { f.Sex = nil }, false}, {"age_years", func(f *Facts) { f.AgeYears = nil }, false}, {"height_cm", func(f *Facts) { f.HeightCM = nil }, false}, {"weight_kg", func(f *Facts) { f.WeightKG = nil }, false}, {"activity", func(f *Facts) { f.Activity = nil }, false}, {"pace", func(f *Facts) { f.Pace = nil }, true}, {"diet", func(f *Facts) { f.Diet = nil }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cp := f

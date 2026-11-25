@@ -35,6 +35,11 @@ func consumerGoals(ctx context.Context, db consumerMetaReader) (string, *goals.D
 		return raw, nil, err
 	}
 	doc, err := goals.Decode([]byte(raw))
+	if err != nil {
+		return raw, nil, err
+	}
+	safety, err := protocolReadGoalSafety(ctx, db)
+	doc.SafetyFacts = &safety.Facts
 	return raw, &doc, err
 }
 
@@ -119,14 +124,8 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 		if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
 			return consumerIssues(issues)
 		}
-		safetyFacts, err := s.protocolCheckGoalsPut(r.Context(), db, doc)
-		if err != nil {
+		if err := s.protocolCheckGoalsPut(r.Context(), db, doc); err != nil {
 			return err
-		}
-		if safetyFacts != "" {
-			if err := db.SetLocalMeta(r.Context(), goalSafetyFactsKey, safetyFacts); err != nil {
-				return err
-			}
 		}
 		// Publish the document and its retained definitions together.
 		for _, m := range doc.Metrics {

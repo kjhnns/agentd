@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
@@ -187,7 +188,7 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 		now := s.o.Now()
 		turnID := newID("en_")
 		t := sqlstore.Turn{ID: turnID, ClientID: clientID, RequestHash: hash, AcceptedAt: now}
-		_, receipt, journal := protocolEmptyReceipt(t, old.Turn, "Reverted the changes from this turn.")
+		_, receipt, journal := protocolEmptyReceipt(t, old.Turn, protocolRevertSummary(old))
 		receipt.RevertedTurnID = id
 		receipt.RevertBindings = old.RevertBindings
 		for date, totals := range old.Days {
@@ -263,4 +264,30 @@ func (e *ProtocolExecutor) wasReverted(ctx context.Context, id string) (bool, er
 	var count int
 	err = db.QueryRowContext(ctx, `SELECT count(*) FROM turn_receipts WHERE json_extract(outcome,'$.reverted_turn_id')=?`, id).Scan(&count)
 	return count > 0, err
+}
+
+func protocolRevertSummary(r ProtocolReceipt) string {
+	lines := []string{"Reverted the changes from this turn."}
+	for _, c := range r.Changes {
+		if len(c.RowIDs) == 0 {
+			continue
+		}
+		if c.Before != nil {
+			line := "Restored " + protocolReplyLabel(c.Before.Item) + " to " + protocolFoodAmount(*c.Before) + " (" + protocolReplyNumber(c.Before.Kcal) + " kcal)"
+			date := c.Date
+			if c.PreviousDate != "" {
+				date = c.PreviousDate
+			}
+			if date != "" {
+				line += " on " + date
+			}
+			lines = append(lines, line+".")
+		} else if c.After != nil {
+			lines = append(lines, "Removed "+protocolReplyLabel(c.After.Item)+" ("+protocolFoodAmount(*c.After)+").")
+		}
+		if c.PlanID != "" && c.Kind == "relog" {
+			lines = append(lines, "The plan is available again.")
+		}
+	}
+	return strings.Join(lines, " ")
 }

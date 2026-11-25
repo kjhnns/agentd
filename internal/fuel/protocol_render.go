@@ -234,6 +234,9 @@ func protocolConfirmation(r ProtocolReceipt) string {
 				lines = append(lines, "Updated "+name+" from "+protocolReplyNumber(c.Before.Kcal)+" kcal to "+protocolReplyNumber(c.After.Kcal)+" kcal.")
 			}
 			lines = append(lines, protocolChangedValues(*c.Before, *c.After)...)
+			if c.BeforeShare != nil && c.AfterShare != nil && *c.BeforeShare != *c.AfterShare {
+				lines = append(lines, "Reset the revision base for "+name+"; share 1 now means "+protocolFoodAmount(*c.AfterBase)+" ("+protocolReplyNumber(c.AfterBase.Kcal)+" kcal).")
+			}
 			lines = append(lines, protocolChangedPlacement(c)...)
 		case turnproto.RemoveKind:
 			if c.Before != nil && c.After == nil {

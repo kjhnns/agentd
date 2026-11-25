@@ -601,7 +601,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 			switch pattern {
 			case "GET /fuel/goals", "GET /fuel/buttons", "GET /fuel/workouts", "GET /fuel/weights":
 				class = "list"
-				// Telegram accepts proposals through this same guarded save function.
+				// Telegram /save shares the safety record guard; PUT and DELETE preserve it.
 			case "PUT /fuel/goals", "DELETE /fuel/goals":
 				class = "self-only"
 				if method == "DELETE" {
@@ -667,6 +667,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				if strings.HasSuffix(path, "fix") {
 					body["share"] = 0.5
 				}
+			// Telegram /undo pins a turn from its chat before entering this route.
 			case "POST /fuel/turn/{turn_id}/revert":
 				class = "object"
 				path = strings.ReplaceAll(path, "{turn_id}", "{id}")
@@ -716,6 +717,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				ownMarker = f.bid
 			case "GET /fuel/export":
 				class = "export"
+			// Telegram /yes and /no use this structured confirmation route.
 			case "POST /fuel/log":
 				class = "create"
 				body["text"] = "beta-private meal"

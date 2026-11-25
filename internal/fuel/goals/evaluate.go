@@ -69,6 +69,29 @@ func Evaluate(doc Doc, in Input) Result {
 		v, basis, reason := ResolveTarget(doc, t, in)
 		s.Basis, s.Unresolved = basis, reason
 		if v != nil {
+			tolerance := .1
+			if t.Tolerance != nil {
+				tolerance = *t.Tolerance
+			}
+			if floor, ok := safetyFloor(doc, in); ok && t.Metric == "kcal" && (t.Kind == "cap" || t.Kind == "range") {
+				if period(t) == "week" {
+					floor *= 7
+				}
+				top := *v
+				if t.Kind == "range" {
+					top *= 1 + tolerance
+				}
+				if top < floor || math.Round(top) < floor {
+					top = math.Ceil(floor)
+					adjusted := top
+					if t.Kind == "range" {
+						adjusted /= 1 + tolerance
+					}
+					v = number(adjusted)
+					s.AdjustedForSafety = true
+					s.Basis += ". Energy target adjusted for safety."
+				}
+			}
 			s.Target = number(roundMetric(*v, m.Unit))
 			s.Status = "ok"
 			switch t.Kind {
@@ -152,4 +175,23 @@ func roundMetric(v float64, unit string) float64 {
 	default:
 		return v
 	}
+}
+
+// Current logged weight takes precedence over the interview weight for safety.
+func safetyFloor(doc Doc, in Input) (float64, bool) {
+	if doc.SafetyFacts == nil {
+		return 0, false
+	}
+	f := *doc.SafetyFacts
+	if f.Sex == nil {
+		return 0, false
+	}
+	if in.WeightKg != nil {
+		f.WeightKG = in.WeightKg
+	}
+	b := Basis(f)
+	if !b.Complete {
+		return 0, false
+	}
+	return math.Max(b.BMRKcal, 1200), true
 }

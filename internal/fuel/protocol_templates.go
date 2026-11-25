@@ -119,5 +119,8 @@ func protocolBudgetText(s goals.State) string {
 	if s.UnknownItems > 0 {
 		line += fmt.Sprintf("; %d items unknown", s.UnknownItems)
 	}
+	if s.AdjustedForSafety {
+		line += ". Energy target adjusted for safety"
+	}
 	return line + "."
 }

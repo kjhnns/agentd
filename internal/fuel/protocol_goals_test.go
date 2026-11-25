@@ -250,8 +250,10 @@ func TestGoalsGuards(t *testing.T) {
 		{"relative supplied", goals.Facts{}, `{"schema":"fuel.goals/1","energy":{"mode":"fixed","baseline_kcal":2000},"targets":[{"metric":"kcal","kind":"cap","value":{"of_energy":1}}]}`, "2000", false, ""},
 		{"1200 floor", goals.Facts{}, `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"cap","value":{"abs":1199.9}}]}`, "1199.9", false, "below 1200"},
 		{"no energy", goals.Facts{}, `{"schema":"fuel.goals/1","targets":[{"metric":"protein_g","kind":"floor","value":{"abs":120}}]}`, "", false, ""},
-		{"minor", goals.Facts{AgeYears: gp(17)}, `{"schema":"fuel.goals/1"}`, "", true, "age 18"},
-		{"minor document", goals.Facts{}, `{"schema":"fuel.goals/1","profile":{"birth_year":2010}}`, "", true, "age 18"},
+		{"minor without energy", goals.Facts{AgeYears: gp(17)}, `{"schema":"fuel.goals/1"}`, "", true, ""},
+		{"minor", goals.Facts{AgeYears: gp(17)}, `{"schema":"fuel.goals/1","energy":{"mode":"fixed","baseline_kcal":2000}}`, "", true, "age 18"},
+		{"minor document without energy", goals.Facts{}, `{"schema":"fuel.goals/1","profile":{"birth_year":2010}}`, "", true, ""},
+		{"minor document", goals.Facts{}, `{"schema":"fuel.goals/1","profile":{"birth_year":2010},"energy":{"mode":"fixed","baseline_kcal":2000}}`, "", true, "age 18"},
 		{"baseline deficit", goalTestFacts(), `{"schema":"fuel.goals/1","energy":{"mode":"fixed","baseline_kcal":1800}}`, "", true, "below 2012"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -290,7 +292,7 @@ func TestGoalsGuards(t *testing.T) {
 }
 
 func TestGoalsFoodPrefixFrozen(t *testing.T) {
-	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "928ed1140dc9c36e49c35cf4a3a7fd8cf6bc00cc7237429957e9c08fca9e39c7"}, {ProtocolOptimizedInstructions, "e68dd198299d0c06ae8517256319d00765b9ba21d361d9756c094840bc933ee1"}} {
+	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "18c7ae2db5956e0501bf3fe283eb86e929e0fba1976eed0f8595b3e43edd0273"}, {ProtocolOptimizedInstructions, "798b77de36476bea3c2ec75ac935f62f329fea740b7b07899524bbe82c24aa90"}} {
 		if fmt.Sprintf("%x", sha256.Sum256([]byte(tc.text))) != tc.sha {
 			t.Fatal("food prefix instructions changed")
 		}
@@ -494,7 +496,8 @@ func TestGoalsOperationRules(t *testing.T) {
 			}
 			if tc.name == "minor" || tc.clinical {
 				raw, _ := h.svc.local.db.LocalMeta(context.Background(), goalDraftKey)
-				if tc.clinical && raw != "" || tc.name == "minor" && !strings.Contains(raw, `"ineligible":true`) || goalProposal(out) != nil {
+				safety, _ := h.svc.local.db.LocalMeta(context.Background(), goalSafetyKey)
+				if tc.clinical && raw != "" || tc.name == "minor" && !strings.Contains(safety, `"ineligible":true`) || goalProposal(out) != nil {
 					t.Fatal("unsafe draft/proposal")
 				}
 			}

@@ -124,6 +124,10 @@ type ProtocolDayTotals struct {
 	After  ProtocolTotals `json:"after"`
 }
 type ProtocolChange struct {
+	BeforeBase     *turnproto.Food `json:"before_base,omitempty"`
+	AfterBase      *turnproto.Food `json:"after_base,omitempty"`
+	BeforeShare    *float64        `json:"before_share,omitempty"`
+	AfterShare     *float64        `json:"after_share,omitempty"`
 	OpID           string          `json:"op_id"`
 	Kind           turnproto.Kind  `json:"kind"`
 	ItemID         string          `json:"item_id,omitempty"`
@@ -288,7 +292,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			return e.fail(ctx, turn, "offset", nil, nil)
 		}
 		if err := e.guarded(ctx, func() error {
-			return s.local.db.SetLocalMeta(ctx, "protocol.utc_offset", fmt.Sprint(*req.ClientOffset))
+			return s.protocolRememberOffset(ctx, req.ClientOffset)
 		}); err != nil {
 			return e.fail(ctx, turn, "offset", nil, err)
 		}
@@ -1216,6 +1220,10 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 						return fail(err)
 					}
 					op = s.protocolRevision(it, g, m.After.Food)
+					if op != nil {
+						change.BeforeBase, change.AfterBase = &m.Before.Base, &m.After.Food
+						change.BeforeShare, change.AfterShare = protocolFloat(m.Before.Share), protocolFloat(1)
+					}
 				} else {
 					tgt := protocolMutationTarget(m)
 					var ae *apiError

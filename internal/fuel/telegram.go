@@ -541,6 +541,9 @@ func (b *TelegramBot) handle(ctx context.Context, msgs []*tgMessage) bool {
 	_ = b.call(ctx, "sendChatAction", map[string]any{"chat_id": chat, "action": "typing"}, nil)
 	code, body := b.post(ctx, in)
 	ae := apiErrOf(body)
+	if b.accountMode && telegramQuotaDenied(code, ae) {
+		return reply("Daily account quota exhausted. Try again tomorrow; /done leaves goals mode.")
+	}
 	switch {
 	case code == 0 || code == http.StatusServiceUnavailable || code == http.StatusTooManyRequests:
 		return false
@@ -824,11 +827,15 @@ func (b *TelegramBot) sendPhoto(ctx context.Context, chat, replyTo int64, raw []
 // renderTelegram turns reply blocks into plain text: the text blocks, then one
 // totals line from the macros widget.
 func renderTelegram(blocks []Block) string {
+	var actions string
 	var parts []string
 	for _, bl := range blocks {
 		switch {
 		case bl.Type == "text" && strings.TrimSpace(bl.Text) != "":
 			parts = append(parts, strings.TrimSpace(bl.Text))
+		case bl.Type == "confirm":
+			parts = append(parts, bl.Question)
+			actions = "Apply: /yes\nCancel: /no"
 		case bl.Type == "goals_proposal":
 			parts = append(parts, strings.Join(bl.Summary, "\n"), "Send /save to save these goals or /done to leave goals mode.")
 		case bl.Type == "widget" && bl.Widget == "macros_today":
@@ -839,6 +846,15 @@ func renderTelegram(blocks []Block) string {
 	}
 	if len(parts) == 0 {
 		return "Done. Details are in the app."
+	}
+	if actions != "" {
+		parts = append(parts, actions)
+	}
+	for _, bl := range blocks {
+		if bl.Type == "undo" {
+			parts = append(parts, "Undo: /undo")
+			break
+		}
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -1037,4 +1053,8 @@ func oggToWAV(ctx context.Context, dir string, in []byte) ([]byte, error) {
 		return nil, errors.New("tmp read")
 	}
 	return out, nil
+}
+
+func telegramQuotaDenied(code int, e tgAPIErr) bool {
+	return code == http.StatusTooManyRequests && e.Code == "rate_limited" && e.Message == "daily account quota exhausted"
 }

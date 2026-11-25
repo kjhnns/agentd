@@ -67,6 +67,9 @@ func checkJSON(dec *json.Decoder, typ reflect.Type, path string, root bool) erro
 		fields := map[string]reflect.Type{}
 		for i := 0; i < typ.NumField(); i++ {
 			f := typ.Field(i)
+			if f.Tag.Get("json") == "-" {
+				continue
+			}
 			fields[strings.Split(f.Tag.Get("json"), ",")[0]] = f.Type
 		}
 		seen := map[string]bool{}
