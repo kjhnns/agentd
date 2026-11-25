@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
@@ -93,7 +92,7 @@ func TestProtocolStoredMetrics(t *testing.T) {
 						return []turnproto.Operation{{OpID: "move", Kind: turnproto.MoveKind, Payload: turnproto.Move{Targets: []turnproto.ItemRef{target}, When: turnproto.When{Date: dateAdd(c.Turn.Date, -1)}}}}
 					case "revised":
 						revised := food
-						revised.Kcal = 150
+						revised.Kcal, revised.ProteinG = 120, 15
 						return []turnproto.Operation{executorFix(c, target, action, 0, &revised)}
 					default:
 						value := 50.0
@@ -116,33 +115,30 @@ func TestProtocolStoredMetrics(t *testing.T) {
 				if action == "move" {
 					req.Context.Message.Text = "move Nuts to yesterday"
 				}
-				if action == "move" || action == "revised" {
-					result, err := e.Execute(context.Background(), req)
-					if err != nil || result.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 1 {
-						t.Fatalf("unsupported writer: %+v %v", result, err)
-					}
-				} else {
-					result := executorRun(t, e, req)
-					change := result.Receipt.Changes[len(result.Receipt.Changes)-1]
-					switch action {
-					case "relog":
-						id = change.ItemID
-						scale = .5
-					case "plan":
-						id = change.ItemID
-					case "undo":
-						scale = 0
-					case "portion_g_delta", "volume_ml_delta", "count_delta":
-						scale = 1.5
-					default:
-						scale = .5
-					}
-					if action != "undo" {
-						protocolCheckMetrics(t, protocolFoodMetrics(*change.After), food, scale)
-					}
+				result := executorRun(t, e, req)
+				change := result.Receipt.Changes[len(result.Receipt.Changes)-1]
+				switch action {
+				case "relog":
+					id = change.ItemID
+					scale = .5
+				case "plan", "move", "revised":
+					id = change.ItemID
+				case "undo":
+					scale = 0
+				case "portion_g_delta", "volume_ml_delta", "count_delta":
+					scale = 1.5
+				default:
+					scale = .5
+				}
+				if action != "undo" {
+					protocolCheckMetrics(t, protocolFoodMetrics(*change.After), food, scale)
 				}
 			}
-			rows, err := e.protocolRows(context.Background(), h.svc.today())
+			date := h.svc.today()
+			if action == "move" {
+				date = dateAdd(date, -1)
+			}
+			rows, err := e.protocolRows(context.Background(), date)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +156,7 @@ func TestProtocolStoredMetrics(t *testing.T) {
 				}
 			}
 			reader := &ProtocolServiceReader{Service: h.svc}
-			day, err := reader.ProtocolDay(context.Background(), h.svc.today())
+			day, err := reader.ProtocolDay(context.Background(), date)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,7 +167,7 @@ func TestProtocolStoredMetrics(t *testing.T) {
 			if math.Abs(day.Totals["x_nuts"]-*food.Custom["x_nuts"]*totalScale) > 1e-16 || day.Unknown["x_nuts"] != 0 {
 				t.Fatalf("day totals %+v", day)
 			}
-			goals, err := reader.ProtocolGoals(context.Background(), h.svc.today())
+			goals, err := reader.ProtocolGoals(context.Background(), date)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -182,7 +178,7 @@ func TestProtocolStoredMetrics(t *testing.T) {
 			// Reopening the service must preserve the exact stored custom numbers.
 			h.restart()
 			h.svc.Stop()
-			after, err := (&ProtocolServiceReader{Service: h.svc}).ProtocolDay(context.Background(), h.svc.today())
+			after, err := (&ProtocolServiceReader{Service: h.svc}).ProtocolDay(context.Background(), date)
 			if err != nil {
 				t.Fatal(err)
 			}

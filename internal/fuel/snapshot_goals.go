@@ -4,9 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"math"
-	"strings"
-	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
@@ -55,54 +52,48 @@ func (s *Service) loadSnapshotGoals(in *snapInput) error {
 		g.workouts[w.RecordDate] = day
 	}
 	in.goals = g
+	// Keep all snapshot date checks on the same account calendar.
+	targets := *in.targets
+	targets.loc, err = accountLocation(doc, targets.loc)
+	if err != nil {
+		return err
+	}
+	in.targets = &targets
 	return nil
 }
 
 // goalsItemValue reads sugar_g and custom metric values from stored item data.
 // Corrections use the same fields for deltas; absent and null remain unknown.
 func goalsItemValue(data map[string]any, metric string) (float64, bool) {
-	if strings.HasPrefix(metric, "x_") {
-		data, _ = data["custom"].(map[string]any)
-	}
-	v, ok := data[metric].(float64)
-	return v, ok && !math.IsNaN(v) && !math.IsInf(v, 0)
+	return ItemMetricValue(data, metric)
 }
 
 func goalsItemAmount(g *group, metric string) (float64, bool) {
-	if g.c.undone {
-		return 0, true
-	}
-	var sum float64
-	known := false
-	for _, r := range g.rows {
-		// A revision supplies a new absolute base, even for an unknown original.
-		if reason, _ := r.Data["reason"].(string); reason == "revise" || reason == "recalibrate" {
-			if meta, ok := r.Data["recalibrated"].(map[string]any); ok {
-				if to, ok := meta["to"].(map[string]any); ok {
-					sum, known = goalsItemValue(to, metric)
-					continue
-				}
-			}
+	return itemMetricAmount(g, metric)
+}
+
+// accountUnknown counts missing values on one day for every target period.
+func accountUnknown(totals DayTotals, metrics map[string]itemMetricTotal) map[string]int {
+	unknown := map[string]int{}
+	for _, key := range AllKeys {
+		metric := key
+		if key == "volume_ml" {
+			metric = "water_ml"
 		}
-		v, ok := goalsItemValue(r.Data, metric)
-		if !isCorrection(r) {
-			sum, known = v, ok
-		} else if !ok {
-			known = false
-		} else if known {
-			sum += v
-		}
+		unknown[metric] = totals.Unknown[key]
 	}
-	return math.Max(0, sum), known
+	for id, total := range metrics {
+		unknown[id] = total.UnknownItems
+	}
+	return unknown
 }
 
 // goalsIntake sums active items without changing legacy nutrient reduction.
 func goalsIntake(doc goals.Doc, rows []Value) (map[string]float64, map[string]int) {
 	tot := totalsFromRows(rows)
-	intake, unknown := map[string]float64{}, map[string]int{}
+	intake := map[string]float64{}
 	for _, m := range goals.FixedMetrics() {
 		intake[m.ID] = float64(tot.Sum[m.ID]) / 10
-		unknown[m.ID] = tot.Unknown[m.ID]
 	}
 	fl, caf, alc := intakeSums(rows)
 	intake["water_ml"], intake["caffeine_mg"], intake["alcohol_g"] = float64(fl)/10, float64(caf)/10, float64(alc)/10
@@ -110,34 +101,23 @@ func goalsIntake(doc goals.Doc, rows []Value) (map[string]float64, map[string]in
 	for _, m := range doc.Metrics {
 		metrics = append(metrics, m.ID)
 	}
-	for _, metric := range metrics {
-		intake[metric], unknown[metric] = 0, 0
+	totals := itemMetricTotals(rows, metrics...)
+	for id, total := range totals {
+		intake[id] = total.Consumed
 	}
-	for _, g := range groupRows(rows) {
-		for _, metric := range metrics {
-			if value, ok := goalsItemAmount(g, metric); ok {
-				intake[metric] += value
-			} else {
-				unknown[metric]++
-			}
-		}
-	}
-	return intake, unknown
+	return intake, accountUnknown(tot, totals)
 }
 
 func (in *snapInput) goalsResult(date string) goals.Result {
 	g := in.goals
 	rows, _ := in.rowsFor(date)
 	intake, unknown := goalsIntake(g.doc, rows)
-	week, weekUnknown := map[string]float64{}, map[string]int{}
+	week := map[string]float64{}
 	for d := mondayOf(date); d <= date; d = dateAdd(d, 1) {
 		r, _ := in.rowsFor(d)
-		sums, counts := goalsIntake(g.doc, r)
+		sums, _ := goalsIntake(g.doc, r)
 		for key, v := range sums {
 			week[key] += v
-		}
-		for key, n := range counts {
-			weekUnknown[key] += n
 		}
 	}
 	var weight *float64
@@ -149,29 +129,19 @@ func (in *snapInput) goalsResult(date string) goals.Result {
 	workout := g.workouts[date]
 	input := goals.Input{Date: date, WeightKg: weight, WorkoutKcal: workout.Kcal, WorkoutMinutes: float64(workout.Minutes),
 		Intake: intake, WeekIntake: week, Unknown: unknown}
-	result := goals.Evaluate(g.doc, input)
-	// Evaluate has one unknown map, so evaluate week states with week counts.
-	input.Unknown = weekUnknown
-	weekResult := goals.Evaluate(g.doc, input)
-	for i := range result.States {
-		if result.States[i].Period == "week" {
-			result.States[i] = weekResult.States[i]
-		}
-	}
-	return result
+	// C2.3 counts unknown items on the requested day for every target period.
+	return goals.Evaluate(g.doc, input)
 }
 
 func (in *snapInput) goalsPace(date string) (*Targets, float64, float64) {
 	t := *in.targets
-	if in.goals.doc.TZ != "" {
-		t.loc, _ = time.LoadLocation(in.goals.doc.TZ)
-	}
+	t.loc, _ = accountLocation(&in.goals.doc, t.loc)
 	if w := in.goals.doc.EatingWindow; w != nil {
 		t.startMin, _ = parseHHMM(w.Start)
 		t.endMin, _ = parseHHMM(w.End)
 	}
 	minute := float64(24 * 60)
-	if date == in.now.In(t.loc).Format("2006-01-02") {
+	if date == accountDate(in.now, t.loc) {
 		now := in.now.In(t.loc)
 		minute = float64(now.Hour()*60+now.Minute()) + float64(now.Second())/60
 	}

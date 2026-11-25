@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
@@ -189,6 +192,9 @@ func (e *ProtocolExecutor) publishProtocolEvent(event sqlstore.LocalEvent) {
 // Locks cover both the snapshot read and publication, including live admission.
 func (e *ProtocolExecutor) RebuildProtocolMemory(ctx context.Context) error {
 	s := e.Service
+	if err := e.guarded(ctx, s.sweepProtocolSnapshots); err != nil {
+		return err
+	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	unlock := e.lockProtocolMemory()
@@ -219,6 +225,22 @@ func (e *ProtocolExecutor) RebuildProtocolMemory(ctx context.Context) error {
 	}
 	unlock()
 	return s.cache.refreshLocalLocked(ctx, s.today())
+}
+
+// sweepProtocolSnapshots runs under startup authority after prior owners stop.
+func (s *Service) sweepProtocolSnapshots() error {
+	entries, err := os.ReadDir(s.o.StateDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "protocol-snapshot-") {
+			if err := os.RemoveAll(filepath.Join(s.o.StateDir, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Repair a legacy finalization from the receipt before completing projection.
@@ -361,7 +383,7 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 			if err != nil {
 				return err
 			}
-			date := metadata.Turn.EffectiveAt.In(loc).Format("2006-01-02")
+			date := accountDate(metadata.Turn.EffectiveAt, loc)
 			snap, err := s.snapshotFor(date)
 			if err != nil {
 				return err
