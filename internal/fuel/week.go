@@ -53,6 +53,9 @@ type PeriodBudget struct {
 // WeekBudget adds the week target, what is left and the pace value.
 type WeekBudget struct {
 	PeriodBudget
+	UnknownItems    int      `json:"unknown_items,omitempty"`
+	Unresolved      string   `json:"unresolved,omitempty"`
+	Status          string   `json:"status,omitempty"`
 	Target          *float64 `json:"target"`
 	TargetEstimated bool     `json:"target_estimated"`
 	Remaining       *float64 `json:"remaining"`
@@ -150,6 +153,9 @@ type WeekView struct {
 
 // WeekCompactBudget is one budget of the snapshot's `week_budgets`.
 type WeekCompactBudget struct {
+	UnknownItems    int      `json:"unknown_items,omitempty"`
+	Unresolved      string   `json:"unresolved,omitempty"`
+	Status          string   `json:"status,omitempty"`
 	Key             string   `json:"key"`
 	Unit            string   `json:"unit"`
 	Kind            string   `json:"kind"`
@@ -576,6 +582,7 @@ func (in *snapInput) weekView() WeekView {
 			v.DataAsOf = f.UTC()
 		}
 	}
+	in.fillGoalsWeek(&v)
 	return v
 }
 
@@ -625,9 +632,13 @@ func (in *snapInput) weekCompact() *WeekCompact {
 	}
 	v := in.weekView()
 	c := &WeekCompact{From: v.Week.From, To: v.Week.To, IncompleteDays: v.Week.IncompleteDays, ConsumedIsPartial: v.Week.ConsumedIsPartial}
+	if in.goals != nil {
+		c.Budgets = []WeekCompactBudget{}
+	}
 	for i, b := range v.Week.Budgets {
 		l := v.Last7.Budgets[i]
 		c.Budgets = append(c.Budgets, WeekCompactBudget{Key: b.Key, Unit: b.Unit, Kind: b.Kind, Target: b.Target, TargetEstimated: b.TargetEstimated,
+			UnknownItems: b.UnknownItems, Unresolved: b.Unresolved, Status: b.Status,
 			Consumed: b.Consumed, Remaining: b.Remaining, PaceNow: b.PaceNow, Last7DaysMet: l.DaysMet, Last7DaysJudged: l.DaysJudged})
 	}
 	return c
@@ -665,6 +676,10 @@ func (s *Service) handleWeek(w http.ResponseWriter, r *http.Request) {
 	s.stateMu.RUnlock()
 	if err != nil {
 		writeErr(w, errf(http.StatusServiceUnavailable, "targets_invalid", false, "targets invalid"))
+		return
+	}
+	if err := s.loadSnapshotGoals(&in); err != nil {
+		consumerError(w, err)
 		return
 	}
 	for _, d := range weekDates(date, today) {

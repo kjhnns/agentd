@@ -17,9 +17,11 @@ const wireVersion = 7
 // Budget is a MacroState with the v7 marks.
 type Budget struct {
 	MacroState
-	Provisional bool    `json:"provisional"`
-	Basis       *string `json:"basis"`
-	Info        string  `json:"info"`
+	Provisional bool     `json:"provisional"`
+	Basis       *string  `json:"basis"`
+	Info        string   `json:"info"`
+	Low         *float64 `json:"low,omitempty"`
+	High        *float64 `json:"high,omitempty"`
 }
 
 // LeverState is one lever of the day (no status, no score).

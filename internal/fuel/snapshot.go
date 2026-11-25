@@ -54,6 +54,8 @@ type MacroState struct {
 	Target        *float64 `json:"target"`
 	PaceTargetNow *float64 `json:"pace_target_now"`
 	Status        string   `json:"status"`
+	UnknownItems  int      `json:"unknown_items,omitempty"`
+	Unresolved    string   `json:"unresolved,omitempty"`
 }
 
 type NextAction struct {
@@ -152,6 +154,7 @@ type snapInput struct {
 	calib   CalibResult
 	drift   bool
 	days    map[string]*dayData // memo of day()
+	goals   *snapshotGoals
 }
 
 func dateAdd(date string, days int) string {
@@ -395,6 +398,7 @@ func computeSnapshot(in snapInput) Snapshot {
 		s.Missing = append(s.Missing, "food_log")
 	}
 	in.fillV7(&s, isToday, minute, el)
+	in.fillGoalsSnapshot(&s)
 	return s
 }
 
