@@ -447,6 +447,16 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
 - `POST /fuel/weights` `{client_id, date, kg, source, source_id}` -> the entry.
   `GET /fuel/weights?days=N` (default 30, max 400), `DELETE /fuel/weights/{id}`.
 - These routes do not change the snapshot or any existing response in this version.
+- Added 2026-11-25 (the Buttons screen needs one request per tap and no matching on the
+  client): every food button of `GET /fuel/buttons` carries `key`, `item`, `kind`, `label`,
+  `portion_g`, `volume_ml`, `scale` (the stored preference, else 1), `kcal` and `protein_g`
+  (of the shown portion times `scale`), `pinned`, `pin_rank`, `last_used_at`.
+  `POST /fuel/buttons/{key}/log` `{client_id, local_time}` logs the newest use of that slot
+  at the shown portion times `scale`, in the same stored form as the repeat of a recent
+  item (idempotent by `client_id`, under the account guard, no model call, no turn quota).
+  It answers with the normal log response. An unknown or hidden key answers 404. A pinned
+  slot whose newest use is older than 60 days still logs as long as a use exists in the
+  400-day window.
 
 
 ## C8. Goals chat (consumer Service only; added 2026-11-25)
@@ -491,3 +501,28 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   after 24 hours or when the stored revision changes.
 - Pasted material is user text of a goals turn (at most 16,000 characters there). It is
   data: the model may take facts and targets from it and must still pass every guard.
+
+## C9. Undo of a turn and code-owned confirmations (consumer Service only; added 2026-11-25)
+
+The model picks the item a message refers to. Code cannot prove that reading. So every
+change is visible and reversible, and risky changes need a confirmation that code owns.
+
+- Every entry response of a chat turn that changed stored items carries `revert_turn_id`.
+  `POST /fuel/turn/{turn_id}/revert` `{client_id}` (scope `full`) restores every item the
+  turn added, changed, moved or removed to its state before the turn, in one transaction.
+  It answers 409 and changes nothing when an affected item changed afterwards. A turn is
+  reverted at most once. A revert cannot be reverted.
+- A turn that needs a confirmation writes nothing and returns a block `{"type":
+  "confirm", "pending_id", "question", "accept_label", "refuse_label"}`. The client
+  answers with `POST /fuel/log` `{client_id, confirm: {pending_id, accept}}` (no text, no
+  photo, no model call): accept commits the stored operation list after a new check of the
+  item versions; refuse discards it. A pending action expires after 30 minutes and is used
+  once. In a later text turn the model may only name the pending id; code runs the stored
+  list.
+- A confirmation is needed for: a change to an item of another day that is not part of the
+  newest entry; a list that changes more than 4 stored items (above 12: refused); a twin
+  that is singled out only by an order word; a repeat of an identical input within 10
+  minutes (the duplicate question).
+- A turn with a photo can add foods and can correct an item with that photo as evidence.
+  It cannot remove or move stored items.
+
