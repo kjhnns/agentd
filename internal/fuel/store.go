@@ -38,6 +38,7 @@ const (
 
 // Item is one logged food (the original row).
 type Item struct {
+	ItemMetrics
 	SpreadItem
 	ID            string    `json:"id"`
 	EntryID       string    `json:"entry_id"`

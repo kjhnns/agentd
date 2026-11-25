@@ -10,6 +10,7 @@ import (
 
 // DayItem is one ACTIVE item of a day, from any writer (spec section 15.4).
 type DayItem struct {
+	ItemMetrics
 	SpreadItem
 	RowKey     string    `json:"row_key"` // item_id (Fuel) or "v:<value_id>"
 	Item       string    `json:"item"`
@@ -93,6 +94,9 @@ func (s *Service) dayItems(date string) []DayItem {
 		it := DayItem{SpreadItem: spreadItemFromGroup(g), RowKey: rowKeyOf(g), Item: strings.TrimSpace(name), Kind: kind, PortionG: portion, VolumeML: volume,
 			Macros: eff, CaffeineMG: eff.CaffeineMG.ptr(), AlcoholG: eff.AlcoholG.ptr(), EatenAt: at.UTC(), Source: src,
 			Actions: []string{"delete", "repeat", "fix"}, RecentKey: recentKey(kind, name, portion, volume)}
+		if s.o.Consumer {
+			it.ItemMetrics = itemMetricsForGroup(g)
+		}
 		if p, ok := d["portion_g"].(float64); ok && p > 0 {
 			it.origPortion = &p
 		}
@@ -160,6 +164,13 @@ func (s *Service) handleDay(w http.ResponseWriter, r *http.Request) {
 	// Items and snapshot from one view of the day.
 	s.stateMu.RLock()
 	items := s.dayItems(date)
+	var metrics map[string]itemMetricTotal
+	if s.o.Consumer {
+		rows, _, _ := s.cache.Rows(date)
+		if hasItemMetrics(rows) {
+			metrics = itemMetricTotals(rows)
+		}
+	}
 	snap, err := s.snapshotFor(date)
 	s.stateMu.RUnlock()
 	if err != nil {
@@ -169,7 +180,11 @@ func (s *Service) handleDay(w http.ResponseWriter, r *http.Request) {
 	if items == nil {
 		items = []DayItem{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"date": date, "items": items, "snapshot": snap})
+	body := map[string]any{"date": date, "items": items, "snapshot": snap}
+	if metrics != nil {
+		body["item_metrics"] = metrics
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // findRow locates an external row ("v:<value id>") in the cached window and
@@ -214,6 +229,7 @@ func externalItem(rowKey, date string, rows []Value) (Item, bool) {
 	m := macrosFromData(d)
 	m.normalizeNetCarbs()
 	it.Orig = m
+	it.ItemMetrics = itemMetricsFromData(d)
 	return it, true
 }
 
