@@ -1,0 +1,10 @@
+{
+  "intent": "log",
+  "clinical_topic": false,
+  "items": [
+    {"item":"skyr","staple_key":null,"portion_g":250,"portion_basis":"stated","kcal":157.5,"protein_g":27.5,"carbs_g":10,"net_carbs_g":null,"fat_g":0.5,"sat_fat_g":0.3,"fiber_g":0,"needs_fraction":false},
+    {"item":"walnuts","staple_key":null,"portion_g":30,"portion_basis":"photo_estimate","kcal":196,"protein_g":4.6,"carbs_g":4.1,"net_carbs_g":2.1,"fat_g":19.6,"sat_fat_g":1.8,"fiber_g":2,"needs_fraction":true}
+  ],
+  "text": "Logged the meal.",
+  "widgets": ["macros_today", "next_action", "weight_trend", "body_fat_trend", "week", "streaks", "fluids"]
+}
