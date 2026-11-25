@@ -561,3 +561,288 @@ func TestProtocolLiveGoalsAndReplies(t *testing.T) {
 		})
 	}
 }
+
+// The evidence records operation shapes and names, not complete model JSON.
+// Replay those shapes with account-owned IDs and representative nutrient values.
+func TestProtocolLiveRunTwoFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		photo      bool
+	}{
+		{"second_cappuccino", "and I had a second cappuccino", false},
+		{"menu_scope", "I am at this restaurant. What should I order for my goals?", true},
+		{"salt_and_eggs", "4x eggs and a little bit of butter and salt", true},
+		{"extra_eggs", "I had another two eggs", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			foods := []turnproto.Food{executorFood("Cappuccino")}
+			if strings.Contains(tc.name, "eggs") {
+				foods = []turnproto.Food{executorFood("Cottage cheese"), executorFood("Scrambled eggs, without added fat"), executorFood("Butter for scrambled eggs")}
+				foods[1].PortionG = protocolFloat(150)
+			}
+			for i, f := range foods {
+				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation { return []turnproto.Operation{executorAdd(c, f, "seed")} }, &calls)
+				executorRun(t, e, executorRequest(h, fmt.Sprint("seed", i), "fixture"))
+				h.clk.Add(time.Second)
+			}
+			req := executorRequest(h, "replay", tc.text)
+			if tc.photo {
+				raw := testJPEG(8, 8)
+				id, err := h.svc.photos.save(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Context.CurrentPhotos = []ProtocolCurrentPhoto{{ID: id, Bytes: raw}}
+			}
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				switch tc.name {
+				case "second_cappuccino":
+					a := executorAdd(c, foods[0], "second_cappuccino")
+					p := a.Payload.(turnproto.Add)
+					p.Duplicate = liveDuplicate(c, foods[0].Item)
+					p.Duplicate.Choice = "confirmed_second_serving"
+					span := "a second cappuccino"
+					p.Duplicate.UserSpan = &span
+					a.Payload = p
+					return []turnproto.Operation{a}
+				case "menu_scope":
+					return []turnproto.Operation{{OpID: "menu", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "scope", Choices: []turnproto.Choice{}, Missing: []string{}}}}
+				case "salt_and_eggs":
+					target := executorTarget(t, c, foods[1].Item)
+					revised := foods[1]
+					revised.PortionG = protocolFloat(200)
+					fix := executorFix(c, target, "revised", 0, &revised)
+					salt := executorFood("Salt")
+					salt.PortionG = protocolFloat(1)
+					salt.Nutrients = turnproto.Nutrients{}
+					return []turnproto.Operation{fix, executorAdd(c, salt, "add_salt")}
+				default:
+					target := executorTarget(t, c, foods[1].Item)
+					target.SelectorID = "eggs"
+					fix := executorFix(c, target, "portion_g_delta", 100, nil)
+					fix.OpID = "extra_eggs"
+					return []turnproto.Operation{fix}
+				}
+			}, &calls)
+			prior := calls
+			result := executorRun(t, e, req)
+			if calls != prior+1 {
+				t.Fatal("extra model call")
+			}
+			reader := &ProtocolServiceReader{Service: h.svc}
+			day, err := reader.ProtocolDay(context.Background(), h.svc.today())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := len(foods)
+			if tc.name == "second_cappuccino" || tc.name == "salt_and_eggs" {
+				want++
+			}
+			if len(day.Items) != want {
+				t.Fatalf("items=%d want=%d", len(day.Items), want)
+			}
+			if strings.Contains(tc.name, "eggs") {
+				for _, it := range day.Items {
+					if it.Name == foods[1].Item {
+						grams := 200.0
+						if tc.name == "extra_eggs" {
+							grams = 250
+						}
+						if it.Effective.PortionG == nil || *it.Effective.PortionG != grams {
+							t.Fatalf("eggs %+v", it)
+						}
+					}
+					if it.Name == foods[2].Item && *it.Effective.PortionG != 100 {
+						t.Fatal("butter changed")
+					}
+				}
+			}
+			rendered := replyRender(t, *result.Receipt, replySnapshot(t, h, *result.Receipt))
+			text := liveText(rendered.Log.Blocks)
+			if tc.name == "menu_scope" && (strings.Contains(text, protocolScopeText) || strings.Contains(text, protocolNoAnswerText) || !strings.Contains(text, "Nothing logged")) {
+				t.Fatal(text)
+			}
+		})
+	}
+}
+
+func TestProtocolLiveServingAnnotations(t *testing.T) {
+	for _, phrase := range []string{"a second cappuccino", "another cappuccino", "one more cappuccino", "noch einen cappuccino", "ein zweiter cappuccino"} {
+		for _, choice := range []string{"no_candidate", "additional_serving", "confirmed_second_serving"} {
+			t.Run(phrase+"/"+choice, func(t *testing.T) {
+				h, e := executorHarness(t)
+				calls := 0
+				f := executorFood("Cappuccino")
+				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation { return []turnproto.Operation{executorAdd(c, f, "seed")} }, &calls)
+				executorRun(t, e, executorRequest(h, "seed", "fixture"))
+				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+					o := executorAdd(c, f, "second_cappuccino")
+					a := o.Payload.(turnproto.Add)
+					a.Duplicate = liveDuplicate(c, f.Item)
+					a.Duplicate.Choice = choice
+					a.Duplicate.UserSpan = nil
+					o.Payload = a
+					return []turnproto.Operation{o}
+				}, &calls)
+				result := executorRun(t, e, executorRequest(h, "extra", phrase))
+				if len(result.Receipt.Entry.ItemIDs) != 1 {
+					t.Fatal("missing additional serving")
+				}
+			})
+		}
+	}
+}
+
+func TestProtocolLiveHeadSelectors(t *testing.T) {
+	for _, suffix := range []string{", eggs", " for eggs", " with eggs", " on eggs", " in eggs", " aus eggs", " mit eggs", " für eggs", " auf eggs"} {
+		for _, ambiguous := range []bool{false, true} {
+			t.Run(fmt.Sprint(suffix, ambiguous), func(t *testing.T) {
+				items := []ProtocolItem{{ItemID: "eggs", Name: "Scrambled eggs, without added fat"}, {ItemID: "butter", Name: "Butter" + suffix}}
+				if ambiguous {
+					items = append(items, ProtocolItem{ItemID: "fried", Name: "Fried eggs"})
+				}
+				sels, err := BuildProtocolSelectors(items, []ProtocolSelectorQuery{{Name: "eggs"}}, true, time.UTC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, ok := sels.Items[0].AuthorizedItem()
+				if ok == ambiguous || ok && id != "eggs" {
+					t.Fatalf("selector %+v", sels)
+				}
+			})
+		}
+	}
+}
+
+func TestProtocolLiveMenuPicks(t *testing.T) {
+	for _, withGoals := range []bool{false, true} {
+		t.Run(fmt.Sprint(withGoals), func(t *testing.T) {
+			h := newConsumerHarness(t)
+			if withGoals {
+				c7PutGoals(t, h, `{"schema":"fuel.goals/1","targets":[{"metric":"protein_g","kind":"floor","value":{"abs":80}}]}`, nil, 200)
+			}
+			e, err := protocolTurnExecutor(h.svc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{livePlan(c, []turnproto.Food{executorFood("Grilled chicken with vegetables")}, "comparison")}
+			}, &calls)
+			req := executorRequest(h, "menu", "I am at this restaurant. What should I order for my goals?")
+			raw := testJPEG(8, 8)
+			id, err := h.svc.photos.save(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Context.CurrentPhotos = []ProtocolCurrentPhoto{{ID: id, Bytes: raw}}
+			result := executorRun(t, e, req)
+			rendered := replyRender(t, *result.Receipt, replySnapshot(t, h, *result.Receipt))
+			text := liveText(rendered.Log.Blocks)
+			for _, want := range []string{"Grilled chicken with vegetables", "Nothing logged"} {
+				if !strings.Contains(text, want) {
+					t.Fatal(text)
+				}
+			}
+			reason := "No goals are set; lean protein and vegetables"
+			if withGoals {
+				reason = "protein goal"
+			}
+			if !strings.Contains(text, reason) || len(result.Receipt.Entry.ItemIDs) != 0 {
+				t.Fatal(text)
+			}
+		})
+	}
+}
+
+func TestProtocolLiveWording(t *testing.T) {
+	for _, tc := range []string{"photo", "mixed", "later", "protein", "unknown_protein"} {
+		t.Run(tc, func(t *testing.T) {
+			r, s := replyFixture(t)
+			switch tc {
+			case "protein", "unknown_protein":
+				day := r.Days[r.Turn.Date]
+				day.Goals = nil
+				day.After.Values["protein_g"] = 79.8
+				if tc == "unknown_protein" {
+					day.After.Unknown["protein_g"] = 1
+				}
+				r.Days[r.Turn.Date] = day
+				r.Reply = replyRawParts(t, turnproto.NumbersPart{Kind: "numbers", Source: turnproto.NumberSource{Kind: "day", Key: r.Turn.Date, Metrics: []string{"protein_g"}}})
+			default:
+				r.Entry.PhotoIDs = []string{"photo"}
+				r.Turn.Mode = "auto"
+				r.Spreads = []Spread{{ID: "spread", PhotoIDs: []string{"photo"}, Dishes: []Dish{{}, {}, {}}}}
+				r.Changes = []ProtocolChange{{Kind: turnproto.SaveDishesKind, SpreadID: "spread"}}
+				for i, name := range []string{"roast chicken", "roasted lemon", "roasting oil"} {
+					f := executorFood(name)
+					f.PortionG = protocolFloat([]float64{240, 20, 3}[i])
+					f.Kcal = []float64{576, 6, 27}[i]
+					r.Changes = append(r.Changes, ProtocolChange{Kind: turnproto.AddKind, After: &f})
+				}
+				if tc == "mixed" {
+					r.Changes[1].Kind = turnproto.FixKind
+					r.Changes[2].Kind = turnproto.RemoveKind
+					r.Changes[2].Before, r.Changes[2].After = r.Changes[2].After, nil
+				}
+				if tc == "later" {
+					r.Turn.Mode = "later"
+					r.Changes = r.Changes[:1]
+				}
+			}
+			out := replyRender(t, r, s)
+			text := liveText(out.Log.Blocks)
+			switch tc {
+			case "photo":
+				want := "Logged roast chicken (240 g, 576 kcal), roasted lemon (20 g, 6 kcal) and roasting oil (3 g, 27 kcal)."
+				if text != want {
+					t.Fatalf("%q != %q", text, want)
+				}
+			case "mixed":
+				if strings.Contains(text, "Saved") || strings.Count(text, ".") > 2 || !strings.Contains(text, " and ") {
+					t.Fatal(text)
+				}
+			case "later":
+				if text != "Saved 3 dishes for later." {
+					t.Fatal(text)
+				}
+			default:
+				if !strings.Contains(text, "You have had 79.8 g of protein today.") {
+					t.Fatal(text)
+				}
+				if (tc == "unknown_protein") != strings.Contains(text, "unknown") {
+					t.Fatal(text)
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolLiveMenuRejectsFoodWrites(t *testing.T) {
+	for _, kind := range []string{"add", "save"} {
+		t.Run(kind, func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				f := executorFood("Chicken")
+				if kind == "save" {
+					return []turnproto.Operation{liveDishes([]turnproto.Food{f}, 1)}
+				}
+				return []turnproto.Operation{executorAdd(c, f, "add")}
+			}, &calls)
+			req := executorRequest(h, "menu", "What should I order for my goals?")
+			raw := testJPEG(8, 8)
+			id, err := h.svc.photos.save(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Context.CurrentPhotos = []ProtocolCurrentPhoto{{ID: id, Bytes: raw}}
+			result, err := e.Execute(context.Background(), req)
+			if err != nil || result.Failure == nil || result.Failure.Code != "invalid_operations" {
+				t.Fatalf("%+v %v", result, err)
+			}
+		})
+	}
+}

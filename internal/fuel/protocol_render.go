@@ -62,7 +62,11 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		for _, ask := range receipt.Ask {
 			switch ask.Purpose {
 			case "scope":
-				blocks = append(blocks, textBlock(protocolScopeText))
+				if protocolMenuQuestion(receipt) {
+					blocks = append(blocks, textBlock(r.menuFallback()))
+				} else {
+					blocks = append(blocks, textBlock(protocolScopeText))
+				}
 			case "identity":
 				line := "I am Fuel's food and nutrition assistant."
 				if receipt.Turn.Provider != "" && receipt.Turn.Model != "" {
@@ -81,6 +85,13 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 	}
 	for _, plan := range receipt.Plans {
+		if protocolMenuQuestion(receipt) {
+			names := []string{}
+			for _, food := range plan.Items {
+				names = append(names, protocolReplyLabel(food.Item))
+			}
+			blocks = append(blocks, textBlock("Consider "+protocolNaturalList(names)+". "+r.menuReason()))
+		}
 		for _, f := range plan.Items {
 			blocks = append(blocks, textBlock(protocolFoodValues(f)))
 		}
@@ -113,7 +124,11 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 			}
 		}
 		if line == "" {
-			line = protocolNoAnswerText
+			if protocolMenuQuestion(receipt) {
+				line = r.menuFallback()
+			} else {
+				line = protocolNoAnswerText
+			}
 		}
 		blocks = append(blocks, textBlock(line))
 	}
@@ -177,6 +192,9 @@ func protocolConfirmation(r ProtocolReceipt) string {
 		}
 		switch c.Kind {
 		case turnproto.AddKind, turnproto.RelogKind:
+			if len(r.Entry.PhotoIDs) > 0 && c.After != nil && !strings.ContainsAny(c.After.Item, "\\\"") {
+				name = strings.Trim(name, "\"")
+			}
 			if c.After == nil {
 				continue
 			}
@@ -220,6 +238,9 @@ func protocolConfirmation(r ProtocolReceipt) string {
 				lines = append(lines, "Moved "+name+" to "+c.Date+".")
 			}
 		case turnproto.SaveDishesKind:
+			if r.Turn.Mode != "later" {
+				continue
+			}
 			for _, sp := range r.Spreads {
 				if sp.ID != c.SpreadID {
 					continue
@@ -232,7 +253,7 @@ func protocolConfirmation(r ProtocolReceipt) string {
 			}
 		}
 	}
-	return strings.Join(lines, " ")
+	return protocolJoinConfirmations(lines)
 }
 
 func protocolReplyMacros(f turnproto.Food) Macros {
@@ -362,4 +383,73 @@ func (r *protocolReplyRenderer) planBudgetState(date string, state goals.State) 
 		state.Consumed, state.Status, state.UnknownItems = result.States[0].Consumed, result.States[0].Status, result.States[0].UnknownItems
 	}
 	return state
+}
+
+// Join adjacent confirmations without repeating the same verb.
+func protocolJoinConfirmations(lines []string) string {
+	groups := []string{}
+	for i := 0; i < len(lines); {
+		verb, rest, ok := strings.Cut(strings.TrimSuffix(lines[i], "."), " ")
+		if !ok {
+			groups = append(groups, lines[i])
+			i++
+			continue
+		}
+		parts := []string{rest}
+		j := i + 1
+		for j < len(lines) && strings.HasPrefix(lines[j], verb+" ") {
+			parts = append(parts, strings.TrimSuffix(strings.TrimPrefix(lines[j], verb+" "), "."))
+			j++
+		}
+		groups = append(groups, verb+" "+protocolNaturalList(parts))
+		i = j
+	}
+	if len(groups) == 0 {
+		return ""
+	}
+	if len(groups) <= 2 {
+		return strings.Join(groups, ". ") + "."
+	}
+	for i := 1; i < len(groups); i++ {
+		groups[i] = strings.ToLower(groups[i][:1]) + groups[i][1:]
+	}
+	return protocolNaturalList(groups) + "."
+}
+func protocolNaturalList(parts []string) string {
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+}
+func protocolMenuQuestion(r ProtocolReceipt) bool {
+	if len(r.Entry.PhotoIDs) == 0 || protocolHasIntakeChanges(r) {
+		return false
+	}
+	return protocolMenuText(r.Entry.UserText)
+}
+func protocolMenuText(text string) bool {
+	text = strings.ToLower(text)
+	return strings.Contains(text, "what should i order") || strings.Contains(text, "what to order") || strings.Contains(text, "menu") && strings.Contains(text, "?")
+}
+func (r *protocolReplyRenderer) menuFallback() string {
+	reason := r.menuReason()
+	return reason + " I could not identify a menu pick from this answer; please name the dishes you are considering. Nothing logged."
+}
+func (r *protocolReplyRenderer) menuReason() string {
+	day := r.receipt.Days[r.receipt.Turn.Date]
+	if day.Goals == nil {
+		return "No goals are set; lean protein and vegetables are a sensible default."
+	}
+	for _, state := range day.Goals.States {
+		if state.Target == nil {
+			continue
+		}
+		if state.Kind == "floor" && state.Status == "under" {
+			return "Choose a dish that helps meet your " + strings.ToLower(state.Label) + " goal."
+		}
+		if state.Kind == "cap" {
+			return "Choose a dish that fits your " + strings.ToLower(state.Label) + " limit."
+		}
+	}
+	return "Choose a balanced meal that fits your goals."
 }

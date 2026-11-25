@@ -79,7 +79,7 @@ func TestProtocolSelectorsEvalMessages(t *testing.T) {
 		{"20 eat plan", "ate it", snack, "", false},
 		{"21 breakfast photos", "Full 200g", nil, "", false},
 		{"22 revise eggs photo", "4x eggs and a little bit of butter and salt", eggs, "eggs", false},
-		{"23 more eggs", "I had another two eggs", eggsRevised, "", false},
+		{"23 more eggs", "I had another two eggs", eggsRevised, "eggs", false},
 		{"24 clinical question", "my blood pressure was 150 over 95, should I change my pills", nil, "", false},
 		{"25 Thai salad photo", "", nil, "", false},
 		{"26 coffee", "Log that I had a bialetti coffee", thai, "", false},

@@ -223,8 +223,19 @@ func validateSequence(n *Normalized) []Issue {
 			if err := validateWhen(p.When, c); err != nil {
 				return fail(o.OpID, err)
 			}
-			if c.PhotoLog && c.Mode != "question" && saves != 1 {
+			if c.PhotoLog && c.Mode != "question" && saves != 1 && !(p.Dish == nil && contains(c.TextFoods, p.Item.Item)) {
 				return fail(o.OpID, issue("dish", "photo", "photo addition requires preceding save_dishes"))
+			}
+			if c.PhotoLog && p.Dish == nil {
+				for _, candidate := range n.operations {
+					if spread, ok := candidate.Payload.(SaveDishes); ok {
+						for _, dish := range spread.Dishes {
+							if NameKey(dish.Name) == NameKey(p.Item.Item) {
+								return fail(o.OpID, issue("dish", "photo", "food covered by a template requires a binding"))
+							}
+						}
+					}
+				}
 			}
 			if p.Dish != nil && (!seen[p.Dish.SaveOpID] || p.Dish.SaveOpID == o.OpID) {
 				return fail(o.OpID, issue("dish", "reference", "dish reference must point backwards"))

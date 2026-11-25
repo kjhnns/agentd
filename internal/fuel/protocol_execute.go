@@ -297,6 +297,32 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	if err != nil {
 		return e.fail(ctx, turn, "invalid_output", nil, err)
 	}
+	// Caption-only additions need no invented photo template.
+	for _, op := range answer.Operations {
+		if add, ok := op.Payload.(turnproto.Add); ok && add.Dish == nil && protocolServingName(vc.Message, protocolNameHead(add.Item.Item)) {
+			vc.TextFoods = append(vc.TextFoods, add.Item.Item)
+		}
+	}
+	// A literal food word can name an already complete, unique selector.
+	for _, op := range answer.Operations {
+		fix, ok := op.Payload.(turnproto.Fix)
+		if !ok || !protocolPhrase(vc.Message, fix.Target.SelectorID) {
+			continue
+		}
+		if _, exists := vc.Selectors[fix.Target.SelectorID]; exists {
+			continue
+		}
+		for _, selector := range vc.Selectors {
+			if !selector.Complete || len(selector.Resolved) != 1 || selector.Resolved[0] != fix.Target.ItemID {
+				continue
+			}
+			item := vc.Items[fix.Target.ItemID]
+			if protocolSelectorName(ProtocolItem{Name: protocolNameHead(item.Food.Item)}, fix.Target.SelectorID, false) {
+				vc.Selectors[fix.Target.SelectorID] = selector
+				break
+			}
+		}
+	}
 	normalized, issues := turnproto.Validate(answer, vc)
 	if len(issues) > 0 {
 		return e.fail(ctx, turn, "invalid_operations", issues, nil)
@@ -573,6 +599,9 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		}
 	}
 	v.PhotoLog = len(v.PhotoIDs) > 0 && (v.Mode == "auto" || v.Mode == "log")
+	if len(v.PhotoIDs) > 0 && protocolMenuText(v.Message) {
+		v.Mode, v.PhotoLog = "question", false
+	}
 	if c.Duplicates.AdditionsBlocked {
 		v.DuplicateSets = append(v.DuplicateSets, turnproto.DuplicateSet{Complete: false})
 	}
@@ -1428,7 +1457,7 @@ func protocolAdditionalServing(text string) bool {
 			return false
 		}
 	}
-	return isAdditive(text) || protocolPhrase(text, "again") || protocolPhrase(text, "a second") || protocolPhrase(text, "the usual")
+	return isAdditive(text) || protocolPhrase(text, "again") || protocolPhrase(text, "a second") || protocolPhrase(text, "the usual") || protocolPhrase(text, "noch einen") || protocolPhrase(text, "ein zweiter")
 }
 
 func protocolServingName(text, name string) bool {

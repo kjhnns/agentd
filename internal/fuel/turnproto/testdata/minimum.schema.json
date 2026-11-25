@@ -1,51 +1,195 @@
 {
   "$defs": {
     "add": {
-      "additionalProperties": false,
-      "properties": {
-        "dish": {
+      "anyOf": [
+        {
           "additionalProperties": false,
           "properties": {
-            "dish_index": {
-              "maximum": 19,
-              "minimum": 0,
-              "type": "integer"
+            "dish": {
+              "additionalProperties": false,
+              "properties": {
+                "dish_index": {
+                  "maximum": 19,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "save_op_id": {
+                  "$ref": "#/$defs/id"
+                },
+                "unit_count": {
+                  "exclusiveMinimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "dish_index",
+                "save_op_id",
+                "unit_count"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
             },
-            "save_op_id": {
-              "$ref": "#/$defs/id"
+            "duplicate": {
+              "$ref": "#/$defs/duplicate"
             },
-            "unit_count": {
-              "exclusiveMinimum": 0,
-              "type": "number"
+            "item": {
+              "$ref": "#/$defs/food"
+            },
+            "when": {
+              "$ref": "#/$defs/when"
             }
           },
           "required": [
-            "dish_index",
-            "save_op_id",
-            "unit_count"
+            "dish",
+            "duplicate",
+            "item",
+            "when"
           ],
-          "type": [
-            "object",
-            "null"
-          ]
+          "type": "object"
         },
-        "duplicate": {
-          "$ref": "#/$defs/duplicate"
-        },
-        "item": {
-          "$ref": "#/$defs/food"
-        },
-        "when": {
-          "$ref": "#/$defs/when"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dish": {
+              "$ref": "#/$defs/dish_ref"
+            },
+            "duplicate": {
+              "additionalProperties": false,
+              "properties": {
+                "candidate_ids": {
+                  "items": {
+                    "$ref": "#/$defs/id"
+                  },
+                  "maxItems": 44,
+                  "minItems": 0,
+                  "type": "array"
+                },
+                "choice": {
+                  "enum": [
+                    "no_candidate",
+                    "additional_serving",
+                    "confirmed_second_serving"
+                  ],
+                  "type": "string"
+                },
+                "user_span": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "candidate_ids",
+                "choice",
+                "user_span"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "item": {
+              "additionalProperties": false,
+              "properties": {
+                "custom": {
+                  "$ref": "#/$defs/custom"
+                },
+                "details": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "assumption": {
+                      "enum": [
+                        "none",
+                        "all_eaten",
+                        "portion_estimate",
+                        "edible_part",
+                        "label_scaled",
+                        "default_drink"
+                      ],
+                      "type": "string"
+                    },
+                    "food_class": {
+                      "enum": [
+                        "leafy_vegetable",
+                        "vegetable",
+                        "fruit",
+                        "meat_fish",
+                        "dairy",
+                        "grain_starch",
+                        "nuts_seeds",
+                        "oil_fat",
+                        "sweet",
+                        "mixed_dish",
+                        "drink",
+                        "supplement",
+                        "other"
+                      ],
+                      "type": "string"
+                    },
+                    "portion_basis": {
+                      "enum": [
+                        "stated",
+                        "scale",
+                        "label",
+                        "photo_estimate",
+                        "unspecified"
+                      ],
+                      "type": "string"
+                    },
+                    "scale_g": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 5000,
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "assumption",
+                    "food_class",
+                    "portion_basis",
+                    "scale_g"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "sugar_g": {
+                  "maximum": 300,
+                  "minimum": 0,
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "custom",
+                "details",
+                "sugar_g"
+              ],
+              "type": "object"
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "required": [
+            "dish",
+            "duplicate",
+            "item",
+            "when"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "dish",
-        "duplicate",
-        "item",
-        "when"
-      ],
-      "type": "object"
+      ]
     },
     "ask": {
       "additionalProperties": false,

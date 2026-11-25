@@ -200,7 +200,7 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			}
 			replyEqual(t, "item cards", old.Items, out.Log.Items)
 			lead := out.Log.Blocks[0].Text
-			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" to 50 g.", "remove": "Removed \"Rice\".", "move": "Moved \"Rice\" to 2026-09-30.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Saved 1 dish for later. Logged \"Rice\" (100 g, 100 kcal)."}[kind]
+			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" to 50 g.", "remove": "Removed \"Rice\".", "move": "Moved \"Rice\" to 2026-09-30.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
 			if lead != expected {
 				t.Fatalf("lead %q != %q", lead, expected)
 			}
@@ -393,6 +393,7 @@ func TestProtocolRenderUnchangedAndUnknown(t *testing.T) {
 				sp.Dishes[0].ID = "d1"
 				sp.Dishes[1].ID = "d2"
 				r.Spreads = []Spread{sp}
+				r.Turn.Mode = "later"
 				r.Changes = []ProtocolChange{{Kind: turnproto.SaveDishesKind, SpreadID: sp.ID}}
 			}
 			out := replyRender(t, r, s)

@@ -116,6 +116,43 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 	for oi, o := range n.operations {
 		switch p := o.Payload.(type) {
 		case Add:
+			if p.Template != nil {
+				if p.Dish == nil {
+					return fail(o.OpID, issue("dish", "dish", "compact item requires a dish"))
+				}
+				spread, ok := rawSpreads[p.Dish.SaveOpID]
+				if !normalize {
+					spread, ok = r.Spreads[p.Dish.SaveOpID]
+				}
+				if !ok || p.Dish.DishIndex < 0 || p.Dish.DishIndex >= len(spread.Dishes) {
+					return fail(o.OpID, issue("dish", "dish", "missing preceding dish"))
+				}
+				d := spread.Dishes[p.Dish.DishIndex]
+				f := Food{Item: d.Name, Kind: d.Kind, PortionG: d.Unit.G, VolumeML: d.Unit.ML, Nutrients: d.PerUnit.nutrients(), Levers: d.Levers, PortionBasis: "photo_estimate", FoodClass: "other", Assumption: "portion_estimate"}
+				// Scale raw template values before the single write-time rounding.
+				count := p.Dish.UnitCount
+				f.Kcal *= count
+				f.ProteinG *= count
+				f.CarbsG *= count
+				f.FatG *= count
+				f.SatFatG *= count
+				for _, value := range append(nutrientPointers(&f.Nutrients), &f.PortionG, &f.VolumeML) {
+					if *value != nil {
+						*value = ptr(**value * count)
+					}
+				}
+				f.Levers = clone(f.Levers)
+				for _, value := range leverPointers(f.Levers) {
+					if *value != nil {
+						*value = ptr(**value * count)
+					}
+				}
+				f.SugarG, f.Custom = p.Template.SugarG, p.Template.Custom
+				if d := p.Template.Details; d != nil {
+					f.PortionBasis, f.ScaleG, f.FoodClass, f.Assumption = d.PortionBasis, d.ScaleG, d.FoodClass, d.Assumption
+				}
+				p.Item, p.Template = f, nil
+			}
 			rawFood := p.Item
 			f := p.Item
 			var err error
@@ -125,6 +162,12 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					return fail(o.OpID, err)
 				}
 				p.Item = f
+				for _, grant := range c.ServingEvidence {
+					if NameKey(grant.Name) == NameKey(f.Item) && grant.Date == p.When.Date && grant.Span != "" && strings.Contains(c.Message, grant.Span) && sameSet(grant.CandidateIDs, p.Duplicate.CandidateIDs) {
+						p.Duplicate.Choice, p.Duplicate.UserSpan = "additional_serving", ptrString(grant.Span)
+						break
+					}
+				}
 				if noDuplicateCandidates(f, p.When, c, written) {
 					if len(p.Duplicate.CandidateIDs) != 0 {
 						return fail(o.OpID, issue("duplicate", "duplicate", "claimed duplicate candidate does not exist"))
@@ -611,3 +654,5 @@ func noDuplicateCandidates(f Food, w When, c Context, written map[string]string)
 	}
 	return true
 }
+
+func ptrString(s string) *string { return &s }

@@ -264,6 +264,26 @@ func (r *protocolReplyRenderer) numbers(s turnproto.NumberSource) string {
 			line += fmt.Sprintf("; %d items unknown", unknown)
 		}
 		line += "."
+		hasTarget := false
+		if evaluated != nil {
+			for _, state := range evaluated.States {
+				if state.Metric == key && state.Target != nil && (s.Kind != "day" || state.Period != "week") && (s.Kind != "week" || state.Period == "week") {
+					hasTarget = true
+				}
+			}
+		}
+		if !hasTarget && known && (s.Kind == "day" || s.Kind == "week") {
+			period := "today"
+			if s.Kind == "week" {
+				period = "this week"
+			} else if s.Key != r.receipt.Turn.Date {
+				period = "on " + s.Key
+			}
+			line = "You have had " + protocolReplyNumber(value) + " " + unit + " of " + strings.ToLower(label) + " " + period + "."
+			if unknown > 0 {
+				line += fmt.Sprintf(" Values for %d items are unknown.", unknown)
+			}
+		}
 		if evaluated != nil {
 			for _, state := range evaluated.States {
 				if state.Metric == key && (s.Kind != "day" || state.Period != "week") && (s.Kind != "week" || state.Period == "week") {

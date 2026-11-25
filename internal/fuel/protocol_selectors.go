@@ -130,6 +130,17 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 			}
 			candidates = append(candidates, it)
 		}
+		if q.Name != "" && !exactName {
+			heads := []ProtocolItem{}
+			for _, it := range candidates {
+				if protocolSelectorName(ProtocolItem{Name: protocolNameHead(it.Name)}, q.Name, false) {
+					heads = append(heads, it)
+				}
+			}
+			if len(heads) > 0 {
+				candidates = heads
+			}
+		}
 		if len(candidates) > 0 && q.Order != "" {
 			when := func(it ProtocolItem) time.Time {
 				if q.Order == "newest_entry" {
@@ -260,7 +271,7 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 	clauses := strings.FieldsFunc(text, func(r rune) bool { return r == ';' || r == '\n' })
 	for _, clause := range clauses {
 		span := clause
-		if protocolSelectorNewFood(clause) || len(items) == 0 {
+		if protocolSelectorNewFood(clause) && !protocolCountAdditionRE.MatchString(normName(clause)) || len(items) == 0 {
 			continue
 		}
 		clause = protocolSelectorWording(clause)
@@ -489,6 +500,9 @@ var protocolSelectorPhrases = []struct {
 
 func protocolSelectorWording(text string) string {
 	text = normName(text)
+	if protocolCountAdditionRE.MatchString(text) {
+		return protocolCountAdditionRE.ReplaceAllString(text, "correct ${1}")
+	}
 	for _, phrase := range protocolSelectorPhrases {
 		if phrase.pattern.MatchString(text) {
 			return phrase.pattern.ReplaceAllString(text, phrase.replace)
@@ -701,3 +715,17 @@ func protocolSelectorName(it ProtocolItem, name string, exact bool) bool {
 	}
 	return false
 }
+
+// Head matches outrank ingredient mentions in preparation phrases.
+func protocolNameHead(name string) string {
+	name = strings.SplitN(normName(name), ",", 2)[0]
+	words := strings.Fields(name)
+	for i, word := range words {
+		if protocolOneOf(word, "for", "with", "on", "in", "aus", "mit", "für", "auf") {
+			return strings.Join(words[:i], " ")
+		}
+	}
+	return name
+}
+
+var protocolCountAdditionRE = regexp.MustCompile(`^i had another (?:one|two|three|four|[1-9][0-9]*) ([a-z ]+)[.]?$`)

@@ -69,3 +69,38 @@ func TestProtocolMinimumAccountSchemaGolden(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolRequestEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, effort string
+		photo        bool
+	}{{"text", "low", false}, {"photo", "medium", true}, {"default", "", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			calls := 0
+			req := executorRequest(h, "effort", "what should I order?")
+			req.Context.Turn.Mode = "question"
+			if tc.photo {
+				raw := testJPEG(8, 8)
+				id, err := h.svc.photos.save(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Context.CurrentPhotos = []ProtocolCurrentPhoto{{ID: id, Bytes: raw}}
+			}
+			answer := executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{{OpID: "answer", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "answer", Choices: []turnproto.Choice{}, Missing: []string{}}}}
+			}, &calls)
+			transport := protocolTransportFunc(func(ctx context.Context, r TransportRequest) (json.RawMessage, TransportUsage, error) {
+				if r.Effort != tc.effort {
+					t.Fatalf("effort %q != %q", r.Effort, tc.effort)
+				}
+				return answer.Call(ctx, r)
+			})
+			result, err := RunProtocolTurn(context.Background(), h.svc, ProtocolTurnRequest{Request: req, Transport: transport, Effort: tc.effort})
+			if err != nil || calls != 1 || result.Log.Status != StatusDone {
+				t.Fatalf("result %+v %v", result, err)
+			}
+		})
+	}
+}

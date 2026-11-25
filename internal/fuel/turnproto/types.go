@@ -63,7 +63,21 @@ type DuplicateEvidence struct {
 	CandidateIDs []string `json:"candidate_ids"`
 	UserSpan     *string  `json:"user_span"`
 }
+
+// DishItem carries only values that do not belong to the immutable template.
+type DishItem struct {
+	SugarG  *float64            `json:"sugar_g"`
+	Custom  map[string]*float64 `json:"custom"`
+	Details *DishItemDetails    `json:"details"`
+}
+type DishItemDetails struct {
+	PortionBasis string   `json:"portion_basis"`
+	ScaleG       *float64 `json:"scale_g"`
+	FoodClass    string   `json:"food_class"`
+	Assumption   string   `json:"assumption"`
+}
 type Add struct {
+	Template  *DishItem         `json:"-"`
 	When      When              `json:"when"`
 	Item      Food              `json:"item"`
 	Dish      *DishRef          `json:"dish"`
@@ -267,6 +281,7 @@ type Context struct {
 	PhotoIDs          []string
 	EvidencePhotoIDs  []string
 	PhotoLog          bool
+	TextFoods         []string // Caller-checked food names explicitly named by the caption.
 	RequiredDishNames []string // Countable or spoonable visible foods, selected by code.
 	DuplicateSets     []DuplicateSet
 	ServingEvidence   []ServingEvidence
@@ -362,4 +377,50 @@ func (n *Normalized) Operations() []Operation {
 		return nil
 	}
 	return cloneOperations(n.operations)
+}
+
+// MarshalJSON keeps the original add shape readable alongside compact dish items.
+func (a Add) MarshalJSON() ([]byte, error) {
+	type plain Add
+	if a.Template == nil {
+		return json.Marshal(plain(a))
+	}
+	var duplicate *DuplicateEvidence
+	if a.Duplicate.Choice != "no_candidate" || len(a.Duplicate.CandidateIDs) != 0 || a.Duplicate.UserSpan != nil {
+		duplicate = &a.Duplicate
+	}
+	return json.Marshal(struct {
+		When      When               `json:"when"`
+		Item      *DishItem          `json:"item"`
+		Dish      *DishRef           `json:"dish"`
+		Duplicate *DuplicateEvidence `json:"duplicate"`
+	}{a.When, a.Template, a.Dish, duplicate})
+}
+func (a *Add) UnmarshalJSON(raw []byte) error {
+	type plain Add
+	var wire struct {
+		Item json.RawMessage `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire.Item, &fields); err != nil {
+		return err
+	}
+	var out plain
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	if _, ok := fields["details"]; ok {
+		out.Template = &DishItem{}
+		if out.Duplicate.Choice == "" {
+			out.Duplicate = DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}
+		}
+		if err := json.Unmarshal(wire.Item, out.Template); err != nil {
+			return err
+		}
+	}
+	*a = Add(out)
+	return nil
 }

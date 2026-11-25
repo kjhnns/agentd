@@ -97,6 +97,11 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 		"plan":        obj(fields{"label": str(60), "date": dateSchema(), "purpose": enum("meal", "comparison"), "items": array(ref("food"), 1, 12)}),
 		"ask":         obj(fields{"purpose": enum("answer", "clarify", "scope", "identity", "no_food"), "choices": array(ref("choice"), 0, 6), "missing": set(enum("item", "date", "amount", "photo", "source", "plan", "duplicate"), 0, 7)}),
 	}
+	if profile == Minimum {
+		details := obj(fields{"portion_basis": f["portion_basis"], "scale_g": f["scale_g"], "food_class": f["food_class"], "assumption": f["assumption"]})
+		compact := obj(fields{"sugar_g": f["sugar_g"], "custom": ref("custom"), "details": nullable(details)})
+		payloads["add"] = fields{"anyOf": []any{payloads["add"], obj(fields{"when": ref("when"), "item": compact, "dish": ref("dish_ref"), "duplicate": nullable(d["duplicate"].(fields))})}}
+	}
 	if profile == Full {
 		payloads["propose_goals"] = obj(fields{"base_revision": ref("id"), "document": goalsSchema()})
 	}
