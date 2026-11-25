@@ -376,7 +376,11 @@ func (c *CodexTransport) call(ctx context.Context, in TransportRequest, prompt s
 		"-c", "model_providers.fuel_transport.requires_openai_auth=true",
 		"-c", "model_providers.fuel_transport.request_max_retries=0",
 		"-c", "model_providers.fuel_transport.stream_max_retries=0",
-		"-c", "model_providers.fuel_transport.stream_idle_timeout_ms=5000",
+		// A reasoning model can stay silent for many seconds before its first
+		// event. Only the call deadline bounds a silent stream: a 5 s idle limit
+		// failed about one live goals turn in four ("idle timeout waiting for
+		// SSE"). A rate limit still fails fast: it arrives as an HTTP status.
+		"-c", fmt.Sprintf("model_providers.fuel_transport.stream_idle_timeout_ms=%d", c.codex.callTimeout(len(in.Images) > 0).Milliseconds()),
 		"-c", "model_providers.fuel_transport.supports_websockets=false"}
 	if eventsEnabled {
 		args = append(args, "--json")

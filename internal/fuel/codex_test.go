@@ -158,7 +158,7 @@ func TestCodexInvocation(t *testing.T) {
 				"-c", "model_providers.fuel_transport.requires_openai_auth=true",
 				"-c", "model_providers.fuel_transport.request_max_retries=0",
 				"-c", "model_providers.fuel_transport.stream_max_retries=0",
-				"-c", "model_providers.fuel_transport.stream_idle_timeout_ms=5000",
+				"-c", fmt.Sprintf("model_providers.fuel_transport.stream_idle_timeout_ms=%d", c.callTimeout(len(tc.images)+len(tc.refs) > 0).Milliseconds()),
 				"-c", "model_providers.fuel_transport.supports_websockets=false")
 			if tc.effort != "" {
 				want = append(want, "-c", "model_reasoning_effort="+strconv.Quote(tc.effort))
@@ -954,7 +954,7 @@ func TestCodexDiagnosticTail(t *testing.T) {
 func TestCodexFastFailureSettings(t *testing.T) {
 	for _, adapter := range []string{"legacy", "transport"} {
 		t.Run(adapter, func(t *testing.T) {
-			bin, home := fakeCodex(t, `for setting in request_max_retries=0 stream_max_retries=0 stream_idle_timeout_ms=5000; do
+			bin, home := fakeCodex(t, `for setting in request_max_retries=0 stream_max_retries=0 stream_idle_timeout_ms=45000; do
     grep -aq "model_providers.fuel_transport.$setting" "$HOME/args" || sleep 30
 done
 echo 'HTTP 429' >&2
