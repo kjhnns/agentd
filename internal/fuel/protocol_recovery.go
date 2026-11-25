@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 // Recover reads a durable outcome without dispatching or repeating domain writes.
@@ -39,7 +40,7 @@ func (e *ProtocolExecutor) Recover(ctx context.Context, id string) (ProtocolResu
 		result, err = protocolStoredResult(t, true)
 		return err
 	})
-	if err == nil && result.Receipt != nil {
+	if err == nil && result.Receipt != nil && result.Receipt.Goals == nil {
 		err = e.repairLegacyProtocolReply(ctx, result)
 	}
 	return result, err
@@ -312,7 +313,7 @@ func PollProtocolTurn(ctx context.Context, s *Service, id string) (ProtocolTurnR
 		return ProtocolTurnResponse{}, err
 	}
 	out, err := e.protocolTurnResponse(ctx, result)
-	if err != nil || out.State != sqlstore.TurnCommitted {
+	if err != nil || out.State != sqlstore.TurnCommitted || result.Receipt != nil && result.Receipt.Goals != nil {
 		return out, err
 	}
 	// Poll cards and snapshots track later corrections. POST replay stays frozen.
@@ -334,6 +335,9 @@ func PollProtocolTurn(ctx context.Context, s *Service, id string) (ProtocolTurnR
 }
 
 func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result ProtocolResult) (ProtocolTurnResponse, error) {
+	if result.Profile == turnproto.GoalsProfile || result.Receipt != nil && result.Receipt.Goals != nil {
+		return e.goalsTurnResponse(ctx, result)
+	}
 	out := ProtocolTurnResponse{HTTPStatus: 200, TurnID: result.TurnID, State: result.State, Replay: result.Replay}
 	s := e.Service
 	var events []sqlstore.LocalEvent
