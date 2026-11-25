@@ -306,14 +306,24 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 
 // Handler serves only /fuel/* (everything else 404) and recovers a panic
 // per request (logged without the request body; 500 to the client).
-func Handler(fuelH http.Handler) http.Handler {
+func Handler(fuelH http.Handler) http.Handler { return handlerFor(fuelH, nil) }
+
+// AccountModeHandler also passes the public website paths of account mode.
+func AccountModeHandler(fuelH http.Handler) http.Handler { return handlerFor(fuelH, fuel.SitePath) }
+
+func handlerFor(fuelH http.Handler, also func(string) bool) http.Handler {
+	extra := func(path string) bool { return also != nil && also(path) }
 	mux := http.NewServeMux()
 	mux.Handle("/fuel/", fuelH)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if extra(r.URL.Path) {
+			fuelH.ServeHTTP(w, r)
+			return
+		}
 		writeError(w, http.StatusNotFound, "not_found", "no such route")
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/fuel/") {
+		if !strings.HasPrefix(r.URL.Path, "/fuel/") && !extra(r.URL.Path) {
 			writeError(w, http.StatusNotFound, "not_found", "no such route")
 			return
 		}

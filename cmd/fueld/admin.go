@@ -390,7 +390,7 @@ func runAccountDaemon(cfg fuel.DaemonConfig) error {
 	}
 	defer func() { botCancel(); <-botDone }()
 	log.Printf("fueld: accounts enabled")
-	srv := &http.Server{Addr: cfg.Listen, Handler: Handler(handler.Handler()), ReadHeaderTimeout: 15 * time.Second, WriteTimeout: 5 * time.Minute, IdleTimeout: 120 * time.Second}
+	srv := &http.Server{Addr: cfg.Listen, Handler: AccountModeHandler(handler.Handler()), ReadHeaderTimeout: 15 * time.Second, WriteTimeout: 5 * time.Minute, IdleTimeout: 120 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

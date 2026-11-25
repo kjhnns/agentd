@@ -104,7 +104,7 @@ func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Regist
 	register("POST /fuel/link", a.link)
 	register("GET /fuel/export", a.export)
 	register("/fuel/", a.dispatch)
-	a.handler = a.authenticate(mux)
+	a.handler = a.siteHandler(a.authenticate(mux))
 	ctx, cancel := context.WithCancel(context.Background())
 	a.stop = cancel
 	go func() {

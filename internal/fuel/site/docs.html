@@ -1,0 +1,106 @@
+{{template "head" .}}
+<h1>Connect your own agent</h1>
+<p>Base URL: <code>{{.BaseURL}}</code>. Use HTTPS and send <code>Authorization: Bearer YOUR_TOKEN</code> on each API request. These examples use shell variables:</p>
+<pre><code>BASE='{{.BaseURL}}'
+TOKEN='YOUR_TOKEN'</code></pre>
+<p>Create an API token in app Settings if your build supports token management. Choose <code>read</code> for reading data and POST /fuel/preview, or <code>full</code> for writes. Token management and export require full scope. Save the token when it is shown; the server stores only its hash. Never put it in a URL.</p>
+<p>With an existing full credential, token creation is also available through the API:</p>
+<pre><code>curl "$BASE/fuel/tokens" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"name":"My agent","scope":"read"}'</code></pre>
+<pre><code data-example="token-request">{"name":"My agent","scope":"read"}</code></pre>
+<p>JSON blocks below are request bodies for writes and labelled response excerpts for reads. A GET has no request body. Responses can contain additional fields. IDs in examples are placeholders: use the IDs returned by your requests.</p>
+<section><h2>Log text or a photo</h2>
+<h3>POST /fuel/log: text</h3>
+<p>Estimate and log food. Generate a new UUID for each new turn; reuse the same client_id and identical input when retrying. Reusing an ID with different input returns 409. The response contains entry_id, items and a snapshot. A 202 response means work is pending; poll the entry.</p>
+<pre><code>curl "$BASE/fuel/log" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"client_id":"9493a9e2-48db-40c9-9d2a-c620efcf12e1","text":"I ate 250 g skyr and 30 g walnuts"}'</code></pre>
+<pre><code data-example="log-request">{"client_id":"9493a9e2-48db-40c9-9d2a-c620efcf12e1","text":"I ate 250 g skyr and 30 g walnuts"}</code></pre>
+<h3>POST /fuel/log: photo</h3>
+<p>Use multipart/form-data with repeated image parts for up to four JPEG or PNG photos. The optional text describes the meal. This JSON example shows the text fields only; upload the image as a file, not JSON or base64.</p>
+<pre><code>curl "$BASE/fuel/log" -H "Authorization: Bearer $TOKEN" \
+  -F 'client_id=63a3ac3c-7981-41da-b0b5-250123b4cf29' \
+  -F 'text=I ate this meal' -F 'image=@meal.jpg;type=image/jpeg'</code></pre>
+<pre><code data-example="photo-fields">{"client_id":"63a3ac3c-7981-41da-b0b5-250123b4cf29","text":"I ate this meal"}</code></pre>
+<h3>GET /fuel/entry/{id}</h3><p>Read a logged entry or poll pending work using its entry_id. Response excerpt:</p>
+<pre><code>curl "$BASE/fuel/entry/ENTRY_ID" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="entry-response">{"status":"done","entry_id":"ENTRY_ID","photo_ids":[]}</code></pre>
+</section>
+<section><h2>Read a day</h2>
+<h3>GET /fuel/day</h3><p>Read active items and the snapshot for today. An optional date=YYYY-MM-DD selects today or one of the previous 34 days. Empty-day response excerpt:</p>
+<pre><code>curl "$BASE/fuel/day" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="day-response">{"date":"2026-11-25","items":[]}</code></pre>
+<h3>GET /fuel/snapshot</h3><p>Read the day summary, including totals, targets and context. An optional date selects a day. Response excerpt:</p>
+<pre><code>curl "$BASE/fuel/snapshot" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="snapshot-response">{"date":"2026-11-25","revision":0}</code></pre>
+</section>
+<section><h2>Your goals</h2>
+<h3>GET /fuel/goals</h3><p>Read the fuel.goals/1 document, revision and validation warnings. Before you set goals, the response is:</p>
+<pre><code>curl "$BASE/fuel/goals" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="goals-response">{"goals":null,"revision":null,"warnings":[]}</code></pre>
+<h3>PUT /fuel/goals</h3><p>Save the following complete request as goals.json. This small document sets a daily protein floor and a weekly target for a custom metric. Use null only for the first write; otherwise replace base_revision with the revision returned by GET. A stale revision returns 409; invalid goals return 422 with issues.</p>
+<pre><code>curl -X PUT "$BASE/fuel/goals" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' --data-binary @goals.json</code></pre>
+<pre><code data-example="goals-request">{
+  "base_revision": null,
+  "goals": {
+    "schema": "fuel.goals/1",
+    "tz": "Europe/Zurich",
+    "metrics": [{"id":"x_nuts_g","label":"Nuts","unit":"g","describe":"Grams of tree nuts and peanuts in the item."}],
+    "targets": [
+      {"metric":"protein_g","kind":"floor","value":{"abs":100},"period":"day"},
+      {"metric":"x_nuts_g","kind":"floor","value":{"abs":210},"period":"week"}
+    ]
+  }
+}</code></pre>
+<p>Custom metric IDs keep their original unit and meaning. Change the ID for a different meaning. Goals bodies are limited to 64 KiB.</p>
+</section>
+<section><h2>Repeat buttons</h2>
+<h3>GET /fuel/buttons</h3><p>Read pinned and suggested foods, plus workout buttons. limit defaults to 12 and may be at most 40. Empty response:</p>
+<pre><code>curl "$BASE/fuel/buttons?limit=12" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="buttons-response">{"pinned":[],"suggested":[],"workouts":[]}</code></pre>
+<h3>PUT /fuel/buttons/{key}</h3><p>Use a URL-encoded key from the list to pin, hide, relabel or scale a button. Null clears a preference. This request pins it first:</p>
+<pre><code>curl -X PUT "$BASE/fuel/buttons/BUTTON_KEY" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"pin_rank":0}'</code></pre>
+<pre><code data-example="button-request">{"pin_rank":0}</code></pre>
+</section>
+<section><h2>Workouts</h2>
+<h3>POST /fuel/workouts</h3><p>Record a workout. Date defaults to today in the account zone. Keep client_id stable on retry; optional source and source_id support import updates without duplicates.</p>
+<pre><code>curl "$BASE/fuel/workouts" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"client_id":"9d70ecfb-57ef-4cf2-a024-937f44b4c728","label":"Walk","kcal":150,"minutes":30}'</code></pre>
+<pre><code data-example="workout-request">{"client_id":"9d70ecfb-57ef-4cf2-a024-937f44b4c728","label":"Walk","kcal":150,"minutes":30}</code></pre>
+<h3>GET /fuel/workouts</h3><p>Read today's workouts, or pass date=YYYY-MM-DD. Empty response:</p>
+<pre><code>curl "$BASE/fuel/workouts" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="workouts-response">{"workouts":[]}</code></pre>
+<h3>DELETE /fuel/workouts/{id}</h3><p>Soft-delete a workout so it no longer contributes to sums. Response:</p>
+<pre><code>curl -X DELETE "$BASE/fuel/workouts/WORKOUT_ID" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="delete-workout-response">{"deleted":true}</code></pre>
+</section>
+<section><h2>Weights</h2>
+<h3>POST /fuel/weights</h3><p>Record weight in kilograms. Date defaults to today. Keep client_id stable on retry; source and source_id can identify an imported measurement.</p>
+<pre><code>curl "$BASE/fuel/weights" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"client_id":"8d889743-6f79-4fa1-a654-5f9e97b467d3","kg":78}'</code></pre>
+<pre><code data-example="weight-request">{"client_id":"8d889743-6f79-4fa1-a654-5f9e97b467d3","kg":78}</code></pre>
+<h3>GET /fuel/weights</h3><p>Read measurements from the last N days. days defaults to 30 and may be at most 400. Empty response:</p>
+<pre><code>curl "$BASE/fuel/weights?days=30" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="weights-response">{"weights":[]}</code></pre>
+<h3>DELETE /fuel/weights/{id}</h3><p>Soft-delete a measurement so it no longer counts as the newest weight. Response:</p>
+<pre><code>curl -X DELETE "$BASE/fuel/weights/WEIGHT_ID" -H "Authorization: Bearer $TOKEN"</code></pre>
+<pre><code data-example="delete-weight-response">{"deleted":true}</code></pre>
+</section>
+<section><h2>Export your data</h2>
+<h3>GET /fuel/export</h3><p>Requires full scope. The successful response is application/zip, containing fuel.sqlite and photos/. It is not JSON. With a read token the JSON error is:</p>
+<pre><code>curl "$BASE/fuel/export" -H "Authorization: Bearer $TOKEN" -o fuel-export.zip</code></pre>
+<pre><code data-example="export-error">{"error":{"code":"forbidden","message":"insufficient scope","retryable":false}}</code></pre>
+</section>
+<section><h2>Errors and limits</h2>
+<p>Errors use an error object with code, message and retryable. For example, a request without a token:</p>
+<pre><code>curl "$BASE/fuel/day"</code></pre>
+<pre><code data-example="error-response">{"error":{"code":"unauthorized","message":"missing or wrong token","retryable":false}}</code></pre>
+<p>Expect 400 for bad input, 401 for authentication, 403 for scope, 404 for missing objects, 409 for conflicts, 413 for size limits, 415 for unsupported media, 422 for consumer validation, 429 for limits and 502 or 503 for upstream or temporary failures. Respect Retry-After when present. Retry a write with the same client_id and unchanged input.</p>
+<p>Configured daily account quotas: {{if .Turns}}{{.Turns}} admitted turns{{else}}no daily turn quota{{end}} and {{if .PhotoTurns}}{{.PhotoTurns}} photo turns{{else}}no daily photo quota{{end}} (UTC day). Built-in defaults are 60 and 30. Replaying an admitted client_id costs no additional quota. Each account also has the existing log caps of 30 per rolling hour and 200 per rolling day, and two concurrent log slots. The configured global model/transcription slot count is {{.ModelSlots}} (default 4).</p>
+<p>Public sign-in, linking and these site pages share 30 requests per minute per client address. Existing /fuel/web/ static files are exempt. A rate limit returns 429.</p>
+<p>Log uploads allow 24 MiB total, text of 2,000 characters, at most four images of 8 MiB each, and one audio file of 10 MiB. Consumer JSON bodies allow 64 KiB. JPEG and PNG are accepted; convert HEIC before upload.</p>
+</section>
+{{template "foot" .}}

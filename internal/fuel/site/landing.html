@@ -1,0 +1,8 @@
+{{template "head" .}}
+<h1>Food logging that fits your day.</h1>
+<div class="intro"><p>Log food by text, photo or voice.</p><p>Set your own goals per day and per week.</p><p>Use repeat buttons for food you eat often.</p><p>Connect your own agents through the API.</p><p>Fuel is free, by invitation.</p></div>
+<section><h2>Get Fuel for iPhone</h2>
+{{if .TestFlightURL}}<p>Fuel is in TestFlight by invitation.</p><p><a class="button" href="{{.TestFlightURL}}" rel="noreferrer">Join Fuel on TestFlight</a></p>{{else}}<p>The app is in TestFlight by personal invitation.</p>{{end}}
+<p><a href="/fuel/web/">Open Fuel in the browser</a></p></section>
+<section><h2>Your data, your tools</h2><p>Read <a href="/privacy">how Fuel handles your data</a> or <a href="/docs">connect an agent with the API</a>.</p></section>
+{{template "foot" .}}

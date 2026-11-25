@@ -19,6 +19,11 @@ import (
 // section 15). Flat TOML: `key = "string"` or `test_mode = true|false`,
 // comments with #. Unknown keys are refused.
 type DaemonConfig struct {
+	SiteTestflightURL string
+	SiteBackupDays    int
+	SiteOperator      string
+	SiteContact       string
+
 	TrustedProxies     []string
 	AccountsEnabled    bool
 	AccountsRoot       string
@@ -125,6 +130,8 @@ func DefaultConfigPath() string { return expandHome("~/.config/fueld/config.toml
 // DefaultDaemonConfig returns the built-in values.
 func DefaultDaemonConfig() DaemonConfig {
 	return DaemonConfig{
+		SiteBackupDays: 30,
+
 		Signup: "closed", QuotaTurnsDay: 60, QuotaPhotoTurnsDay: 30,
 		ModelSlots: 4, ServicesMaxOpen: 50, ServiceIdle: "30m",
 
@@ -220,7 +227,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			*b = v
 			continue
 		}
-		if dst := map[string]*int{"quota_turns_day": &c.QuotaTurnsDay, "quota_photo_turns_day": &c.QuotaPhotoTurnsDay, "model_slots": &c.ModelSlots, "services_max_open": &c.ServicesMaxOpen}[key]; dst != nil {
+		if dst := map[string]*int{"site_backup_days": &c.SiteBackupDays, "quota_turns_day": &c.QuotaTurnsDay, "quota_photo_turns_day": &c.QuotaPhotoTurnsDay, "model_slots": &c.ModelSlots, "services_max_open": &c.ServicesMaxOpen}[key]; dst != nil {
 			v, err := strconv.Atoi(raw)
 			if err != nil {
 				return c, fmt.Errorf("line %d: %s expects an integer", n, key)
@@ -246,6 +253,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		}
 		v := raw[1 : len(raw)-1]
 		dst := map[string]*string{
+			"site_testflight_url": &c.SiteTestflightURL, "site_operator": &c.SiteOperator, "site_contact": &c.SiteContact,
 			"accounts_root": &c.AccountsRoot, "apple_audience": &c.AppleAudience,
 			"apple_team_id": &c.AppleTeamID, "apple_key_id": &c.AppleKeyID,
 			"apple_private_key": &c.ApplePrivateKey, "signup": &c.Signup,
@@ -434,6 +442,9 @@ func ResolveSecret(v string) string {
 func (c DaemonConfig) ValidateAccounts() error {
 	if !c.AccountsEnabled {
 		return nil
+	}
+	if c.SiteBackupDays < 0 {
+		return errors.New("site_backup_days must be nonnegative")
 	}
 	for _, value := range c.TrustedProxies {
 		if net.ParseIP(value) == nil {

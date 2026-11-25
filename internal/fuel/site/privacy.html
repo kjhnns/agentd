@@ -1,0 +1,28 @@
+{{template "head" .}}
+<h1>Privacy</h1>
+<p class="muted">Last changed: {{.LastChanged}}</p>
+<section><h2>Operator and contact</h2>
+{{if .Operator}}<p>Operator: {{.Operator}}</p>{{end}}
+<p>Contact: {{.Contact}}</p></section>
+<section><h2>What Fuel stores</h2>
+<p>Your account stores your Sign in with Apple subject identifier, an email address if Apple supplies one, an account ID, creation time and account status. Fuel does not store an account password.</p>
+<p>Your account data includes food entries, chat text and transcripts, photos, weights, workouts, repeat button preferences and goals. Goals can include profile details and custom metrics that you choose to enter.</p>
+<p>Fuel stores API and app tokens as SHA-256 hashes, with their names, scopes and creation, use and revocation times. It also stores daily usage counters and request records used to prevent duplicate writes. Browser sessions and optional Telegram links have their own account records.</p></section>
+<section><h2>What leaves the server</h2>
+<p>Chat text and photos go to the configured model provider to estimate food and answer food questions. The model can also receive your goals, recent conversation and food context.</p>
+<p>{{.Provider}}</p><p>{{.Voice}}</p>
+<p>Sign in with Apple uses Apple's identity service. Account deletion sends a fresh Apple authorization code to Apple to revoke access. If you link Telegram, messages and replies pass through Telegram.</p></section>
+<section><h2>Advertising and tracking</h2>
+<p>The Fuel application has no advertising, data sales, analytics or third-party trackers. These public pages make no third-party requests and set no cookies. Following the TestFlight link takes you to Apple. The separate browser app uses a session cookie when you sign in.</p></section>
+<section><h2>Tokens and access</h2>
+<p>Anyone holding your API token can access your account within that token's scope. A read token can read account data and request previews, but cannot manage tokens or download the account export. A full token can also change data, manage API tokens and download the export. Account deletion additionally requires an app token and a fresh Apple authorization code.</p>
+<p>Give tokens only to agents you trust. A token's secret is returned once when it is created. You can revoke tokens through the API. The server operator can access stored data; Fuel does not provide end-to-end encryption.</p></section>
+<section><h2>Export</h2>
+<p>Use the Export button in app Settings if your app build provides it, or call GET /fuel/export with a full token. The download is a ZIP containing a backup of your account's food database and its stored photos. It does not include the separate account authentication database.</p></section>
+<section><h2>Deletion</h2>
+<p>DELETE /fuel/account marks the account deleted and revokes its tokens. It removes Telegram links and unused link codes, closes the account service, removes browser sessions and links, and removes the account data directory, including the food database and photos. A successful response follows that cleanup. If cleanup is interrupted, the server retries it in the background and at startup.</p>
+<p>The separate accounts database retains the deleted account record, including its Apple subject and email, revoked token records, usage counters and other operational records. Deletion does not erase those records.</p>
+<p>Apple revocation runs after local cleanup. A failure does not undo deletion. An outstanding revocation record remains and a retry needs a fresh Apple authorization code. Fuel does not store Apple's refresh token.</p></section>
+<section><h2>Backups</h2>
+<p>Operator backups can hold deleted data for a limited time. The operator-configured retention period is {{.BackupDays}} days. The application does not enforce deletion from operator backups.</p></section>
+{{template "foot" .}}

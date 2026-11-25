@@ -140,3 +140,32 @@ func TestBuildConsumerSwitches(t *testing.T) {
 		})
 	}
 }
+
+// The public website paths reach the handler only in account mode.
+func TestSitePathsReachTheHandlerOnlyInAccountMode(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	for _, tc := range []struct {
+		path            string
+		legacy, account int
+	}{
+		{"/", http.StatusNotFound, http.StatusTeapot},
+		{"/privacy", http.StatusNotFound, http.StatusTeapot},
+		{"/docs", http.StatusNotFound, http.StatusTeapot},
+		{"/site/style.css", http.StatusNotFound, http.StatusTeapot},
+		{"/fuel/day", http.StatusTeapot, http.StatusTeapot},
+		{"/other", http.StatusNotFound, http.StatusNotFound},
+		{"/privacy/x", http.StatusNotFound, http.StatusNotFound},
+	} {
+		for name, h := range map[string]http.Handler{"legacy": Handler(inner), "account": AccountModeHandler(inner)} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			want := tc.legacy
+			if name == "account" {
+				want = tc.account
+			}
+			if rec.Code != want {
+				t.Errorf("%s %s: status %d, want %d", name, tc.path, rec.Code, want)
+			}
+		}
+	}
+}
