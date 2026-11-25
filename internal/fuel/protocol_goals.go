@@ -192,7 +192,11 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 		c.SuspensionReason = goals.EnergySuspendedSentence
 	}
 	c.Draft.Facts.TZ = protocolGoalTZ(req.Context.Turn.TZ)
-	c.Basis = goals.Basis(c.Draft.Facts)
+	effective, err := s.protocolEffectiveGoalFacts(ctx, c.Draft.Facts, req.Context.Turn.TZ)
+	if err != nil {
+		return c, "", "", err
+	}
+	c.Basis = goals.Basis(effective)
 	if len(c.Basis.Missing) > 0 {
 		c.FirstMissing = c.Basis.Missing[0]
 		c.MissingGroup = c.Basis.Missing
@@ -450,7 +454,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if len(issues) > 0 {
 				return nil, fmt.Errorf("invalid fact: %s", issues[0].Path)
 			}
-			if err := e.rememberGoalSafety(ctx, next, *p.Facts); err != nil {
+			if err := e.rememberGoalSafety(ctx, *p.Facts, tz); err != nil {
 				return nil, err
 			}
 			r.DraftChanged = !reflect.DeepEqual(next, r.Draft.Facts)
@@ -465,7 +469,11 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			}
 		case "ask":
 			asks++
-			b := goals.Basis(r.Draft.Facts)
+			effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, tz)
+			if err != nil {
+				return nil, err
+			}
+			b := goals.Basis(effective)
 			if asks > 1 || len(b.Missing) == 0 || p.Fact != b.Missing[0] {
 				return nil, errors.New("ask must name only the first missing fact")
 			}
@@ -548,7 +556,11 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 	if asks > 0 && (proposals > 0 || accepts > 0) {
 		return nil, errors.New("ask must be the only terminal operation")
 	}
-	b := goals.Basis(r.Draft.Facts)
+	effective, err := e.Service.protocolEffectiveGoalFacts(ctx, r.Draft.Facts, tz)
+	if err != nil {
+		return nil, err
+	}
+	b := goals.Basis(effective)
 	if asks == 0 && proposals == 0 && accepts == 0 {
 		if len(b.Missing) > 0 {
 			return nil, errors.New("ask for the first missing fact")
@@ -601,6 +613,7 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 	if goalHasEnergy(d) && (f.AgeYears != nil && *f.AgeYears < 18 || d.Profile != nil && d.Profile.BirthYear != nil && now.Year()-*d.Profile.BirthYear < 18) {
 		return goalMinorReply
 	}
+	f = goals.ResolveSafetyFacts(f, input.Date)
 	b := goals.Basis(f)
 	if !b.Complete {
 		supplied := func(n float64) bool { return pasted || goalHasNumber(message, n) }

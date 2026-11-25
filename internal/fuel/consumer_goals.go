@@ -39,6 +39,10 @@ func consumerGoals(ctx context.Context, db consumerMetaReader) (string, *goals.D
 		return raw, nil, err
 	}
 	doc.Ineligible = safety.Ineligible
+	safety.Facts.Weights, err = protocolGoalWeights(ctx, db)
+	if err != nil {
+		return "", nil, err
+	}
 	doc.SafetyFacts = &safety.Facts
 	return raw, doc, err
 }

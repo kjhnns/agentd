@@ -35,6 +35,9 @@ func ResolveTarget(doc Doc, t Target, in Input) (*float64, string, string) {
 	mass := massFor(doc, in)
 	if t.Metric == "kcal" {
 		mass = in.WeightKg
+		if doc.SafetyFacts != nil {
+			mass = evaluationSafetyFacts(doc, in).WeightKG
+		}
 		if mass == nil && doc.Profile != nil {
 			mass = doc.Profile.ReferenceWeightKg
 		}
@@ -80,7 +83,7 @@ func Evaluate(doc Doc, in Input) Result {
 		v, basis, reason := ResolveTarget(doc, t, in)
 		s.Basis, s.Unresolved = basis, reason
 		if v != nil {
-			if floor := safetyFloor(doc); floor > 0 && t.Metric == "kcal" {
+			if floor := safetyFloor(doc, in); floor > 0 && t.Metric == "kcal" {
 				if period(t) == "week" {
 					floor *= 7
 				}
@@ -175,10 +178,18 @@ func roundMetric(v float64, unit string) float64 {
 	}
 }
 
-// The retained basis owns its weight independently of evaluation inputs.
-func safetyFloor(doc Doc) float64 {
+// Resolve the safety basis from statements and live observations.
+func safetyFloor(doc Doc, in Input) float64 {
 	if doc.SafetyFacts == nil {
 		return 0
 	}
-	return EnergyFloor(Basis(*doc.SafetyFacts))
+	return EnergyFloor(Basis(evaluationSafetyFacts(doc, in)))
+}
+
+func evaluationSafetyFacts(doc Doc, in Input) Facts {
+	facts := *doc.SafetyFacts
+	if in.Weights != nil {
+		facts.Weights = in.Weights
+	}
+	return ResolveSafetyFacts(facts, in.Date)
 }

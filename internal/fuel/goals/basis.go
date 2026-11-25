@@ -21,6 +21,10 @@ type Facts struct {
 	Constraints         *string  `json:"constraints,omitempty"`
 	Notes               *string  `json:"notes,omitempty"`
 	TZ                  string   `json:"-"`
+
+	// WeightDate and Weights are read-time provenance, never interview statements.
+	WeightDate string              `json:"-"`
+	Weights    []WeightObservation `json:"-"`
 }
 
 type GoalBasis struct {

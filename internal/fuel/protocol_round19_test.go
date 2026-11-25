@@ -171,6 +171,9 @@ func TestProtocolRound19GoalZones(t *testing.T) {
 				c := ProtocolGoalsContext{ContextID: "ctx"}
 				a := turnproto.GoalsAnswer{ContextID: c.ContextID, Operations: []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &facts})}}
 				if path != "template" {
+					if err := e.rememberGoalSafety(context.Background(), facts, tz); err != nil {
+						t.Fatal(err)
+					}
 					doc := goals.Template(facts, goals.Basis(facts))
 					doc.TZ = tz
 					raw, _ := json.Marshal(doc)

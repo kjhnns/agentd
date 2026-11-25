@@ -278,18 +278,6 @@ func (s *Service) consumerPostWeight(r *http.Request, db *sqlstore.Store, raw []
 		if err != nil {
 			return err
 		}
-		if *in.Kg >= 30 && *in.Kg <= 300 {
-			safety, err := protocolEnsureGoalSafety(r.Context(), tx)
-			if err != nil {
-				return err
-			}
-			if completeSafetyFacts(safety.Facts) {
-				safety.Facts.WeightKG = in.Kg
-				if err := protocolWriteGoalSafety(r.Context(), tx, safety); err != nil {
-					return err
-				}
-			}
-		}
 		result, err = consumerRemember(r.Context(), tx, id, hash, consumerWeight(out))
 		return err
 	})

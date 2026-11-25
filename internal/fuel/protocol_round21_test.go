@@ -53,42 +53,41 @@ func round21FactTurn(t *testing.T, h *harness, id string, facts goals.Facts) Pro
 
 func TestProtocolRound21BasisTransitions(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		patch     goals.Facts
-		wantBasis bool
-		minor     bool
+		name                       string
+		patch                      goals.Facts
+		activity                   string
+		age                        int
+		height                     float64
+		weightDate, ageDate, minor bool
 	}{
-		{"complete", round21Facts("high"), true, false},
-		{"partial", goals.Facts{HeightCM: gp(190.0)}, false, false},
-		{"minor complete", func() goals.Facts { f := round21Facts("high"); f.AgeYears = gp(17); return f }(), false, true},
-		{"minor partial", goals.Facts{AgeYears: gp(0)}, false, true},
-		{"adult partial", goals.Facts{AgeYears: gp(18)}, false, false},
-		{"invalid height", func() goals.Facts { f := round21Facts("high"); f.HeightCM = gp(231.0); return f }(), false, false},
-		{"invalid weight", func() goals.Facts { f := round21Facts("high"); f.WeightKG = gp(301.0); return f }(), false, false},
-		{"invalid sex", func() goals.Facts { f := round21Facts("high"); f.Sex = gp("other"); return f }(), false, false},
-		{"invalid activity", round21Facts("unknown"), false, false},
+		{"complete", round21Facts("high"), "high", 40, 180, true, true, false},
+		{"partial", goals.Facts{HeightCM: gp(190.0)}, "sedentary", 40, 190, false, false, false},
+		{"minor complete", func() goals.Facts { f := round21Facts("high"); f.AgeYears = gp(17); return f }(), "high", 17, 180, true, true, true},
+		{"minor partial", goals.Facts{AgeYears: gp(0)}, "sedentary", 0, 180, false, true, true},
+		{"adult partial", goals.Facts{AgeYears: gp(18)}, "sedentary", 18, 180, false, true, false},
+		{"invalid height", func() goals.Facts { f := round21Facts("high"); f.HeightCM = gp(231.0); return f }(), "sedentary", 40, 180, false, false, false},
+		{"invalid weight", func() goals.Facts { f := round21Facts("high"); f.WeightKG = gp(301.0); return f }(), "sedentary", 40, 180, false, false, false},
+		{"invalid sex", func() goals.Facts { f := round21Facts("high"); f.Sex = gp("other"); return f }(), "sedentary", 40, 180, false, false, false},
+		{"invalid activity", round21Facts("unknown"), "sedentary", 40, 180, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHarness(t)
-			old := protocolGoalSafety{Facts: round21Facts("sedentary")}
-			round21Meta(t, h, goalSafetyKey, old)
+			round21Meta(t, h, goalSafetyKey, protocolGoalSafety{Facts: round21Facts("sedentary")})
 			e := ProtocolExecutor{Service: h.svc}
-			if err := e.rememberGoalSafety(context.Background(), tc.patch, tc.patch); err != nil {
+			if err := e.rememberGoalSafety(context.Background(), tc.patch, ""); err != nil {
 				t.Fatal(err)
 			}
 			got := round21Safety(t, h)
-			if got.Ineligible != tc.minor {
-				t.Fatal(got)
+			want := round21Facts(tc.activity)
+			want.AgeYears, want.HeightCM = &tc.age, &tc.height
+			if tc.weightDate {
+				want.WeightDate = "2026-10-01"
 			}
-			if tc.wantBasis {
-				if *got.Facts.Activity != "high" {
-					t.Fatal(got)
-				}
-			} else if !reflect.DeepEqual(got.Facts, old.Facts) {
-				t.Fatalf("basis changed: %+v", got)
+			if got.Ineligible != tc.minor || !reflect.DeepEqual(got.Facts, want) {
+				t.Fatalf("got %+v want %+v", got, want)
 			}
-			if tc.patch.AgeYears != nil && !got.AgeStatedAt.Equal(h.clk.Now()) {
-				t.Fatal("missing age time")
+			if tc.ageDate != got.AgeStatedAt.Equal(h.clk.Now()) {
+				t.Fatal("incorrect age statement time")
 			}
 		})
 	}
@@ -207,9 +206,10 @@ func TestProtocolRound21FindingsReplay(t *testing.T) {
 						check(false)
 					}
 					basis := round21Safety(t, h).Facts
+					basis.AgeYears = gp(17)
 					round21FactTurn(t, h, "minor", goals.Facts{AgeYears: gp(17)})
 					if !reflect.DeepEqual(round21Safety(t, h).Facts, basis) {
-						t.Fatal("minor replaced basis")
+						t.Fatal("minor changed unstated facts")
 					}
 					h.restart()
 					check(true)
@@ -238,9 +238,6 @@ func TestProtocolRound21WeightBounds(t *testing.T) {
 			c7Request(t, h, "POST", "/fuel/weights", fmt.Sprintf(`{"client_id":"weight","kg":%g}`, kg), status)
 			got := round21Safety(t, h)
 			want := 80.0
-			if kg >= 30 && kg <= 300 {
-				want = kg
-			}
 			if *got.Facts.WeightKG != want || !got.Ineligible || !got.AgeStatedAt.Equal(safety.AgeStatedAt) {
 				t.Fatal(got)
 			}
@@ -314,7 +311,7 @@ func TestProtocolRound21MigrationReplay(t *testing.T) {
 				}
 				before, _ := h.svc.local.db.LocalMeta(ctx, goalSafetyKey)
 				// A GET is a pure read: it derives the record and writes nothing. The first
-				// guarded write (PUT, DELETE, a goals turn, a weight) persists it.
+				// guarded write (PUT, DELETE, a goals turn) persists it.
 				if route == "GET" {
 					if before != "" {
 						t.Fatal("a GET route wrote the safety record")

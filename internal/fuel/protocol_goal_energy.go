@@ -16,9 +16,10 @@ import (
 const goalSafetyKey = "consumer.goal_safety/1"
 
 type protocolGoalSafety struct {
-	Ineligible  bool        `json:"ineligible"`
-	AgeStatedAt time.Time   `json:"age_stated_at,omitempty"`
-	Facts       goals.Facts `json:"basis"`
+	Ineligible  bool              `json:"ineligible"`
+	AgeStatedAt time.Time         `json:"age_stated_at,omitempty"`
+	Facts       goals.Facts       `json:"basis"`
+	StatedDates map[string]string `json:"stated_dates,omitempty"`
 }
 
 // Every goals guard reads this independent account record.
@@ -47,6 +48,8 @@ func protocolLoadGoalSafety(ctx context.Context, db consumerMetaReader) (protoco
 		if !completeSafetyFacts(safety.Facts) && completeSafetyFacts(stored.Facts) {
 			safety.Facts = stored.Facts
 		}
+		// Undated older facts precede every dated observation.
+		safety.Facts.WeightDate = safety.StatedDates["weight_kg"]
 		return safety, true, err
 	}
 
@@ -79,6 +82,11 @@ func protocolLoadGoalSafety(ctx context.Context, db consumerMetaReader) (protoco
 		// A retained basis predates the active draft, which survives only until save.
 		if completeSafetyFacts(draft.Facts) {
 			safety.Facts = draft.Facts
+			safety.StatedDates = map[string]string{}
+			for _, key := range []string{"sex", "age_years", "height_cm", "weight_kg", "activity"} {
+				safety.StatedDates[key] = draft.UpdatedAt.Format("2006-01-02")
+			}
+			safety.Facts.WeightDate = safety.StatedDates["weight_kg"]
 		}
 		if draft.Facts.AgeYears != nil {
 			safety.Ineligible = *draft.Facts.AgeYears < 18
@@ -124,8 +132,8 @@ func completeSafetyFacts(f goals.Facts) bool {
 	return goals.Basis(f).Complete
 }
 
-// Only stated ages change eligibility. Only complete valid facts replace the basis.
-func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, facts, patch goals.Facts) error {
+// Merge only this turn's statements into the latest stored facts.
+func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.Facts, tz string) error {
 	return e.guarded(ctx, func() error {
 		return e.Service.local.db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
 			safety, err := protocolReadGoalSafety(ctx, tx)
@@ -136,9 +144,34 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, facts, patch 
 				safety.Ineligible = *patch.AgeYears < 18
 				safety.AgeStatedAt = e.Service.o.Now()
 			}
-			if completeSafetyFacts(facts) {
-				safety.Facts = goals.Facts{Sex: facts.Sex, AgeYears: facts.AgeYears, HeightCM: facts.HeightCM, WeightKG: facts.WeightKG, Activity: facts.Activity}
+			valid := patch
+			if valid.AgeYears != nil && *valid.AgeYears >= 0 && *valid.AgeYears < 18 {
+				valid.AgeYears = nil
 			}
+			if len(goals.CheckFacts(valid)) != 0 {
+				return nil
+			}
+			if safety.StatedDates == nil {
+				safety.StatedDates = map[string]string{}
+			}
+			input, err := e.Service.protocolGoalInput(ctx, goals.Doc{}, tz)
+			if err != nil {
+				return err
+			}
+			date := input.Date
+			for _, field := range []struct {
+				key      string
+				supplied bool
+			}{
+				{"sex", patch.Sex != nil}, {"age_years", patch.AgeYears != nil},
+				{"height_cm", patch.HeightCM != nil}, {"weight_kg", patch.WeightKG != nil}, {"activity", patch.Activity != nil},
+			} {
+				if field.supplied {
+					safety.StatedDates[field.key] = date
+				}
+			}
+			basis := goals.Facts{Sex: patch.Sex, AgeYears: patch.AgeYears, HeightCM: patch.HeightCM, WeightKG: patch.WeightKG, Activity: patch.Activity}
+			safety.Facts = protocolMergeGoalFacts(safety.Facts, basis)
 			return protocolWriteGoalSafety(ctx, tx, safety)
 		})
 	})
@@ -165,6 +198,11 @@ func (s *Service) protocolGoalsGuard(ctx context.Context, db consumerMetaReader,
 		return goalMinorReply, nil
 	}
 	facts = protocolMergeGoalFacts(facts, safety.Facts)
+	facts.WeightKG = safety.Facts.WeightKG
+	facts.WeightDate = safety.Facts.WeightDate
+	facts.Weights = input.Weights
+	facts = goals.ResolveSafetyFacts(facts, input.Date)
+	doc.SafetyFacts = &facts
 	return protocolGoalsRefusal(doc, facts, message, pasted, s.o.Now(), input), nil
 }
 
@@ -194,13 +232,31 @@ func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, tz strin
 		seconds, _ := strconv.Atoi(offset)
 		in.Date = s.o.Now().In(protocolOffsetZone(seconds)).Format("2006-01-02")
 	}
-	var weight float64
-	err = db.QueryRowContext(ctx, `SELECT kg FROM weights WHERE deleted_at IS NULL AND record_date<=? ORDER BY record_date DESC,created_at DESC,id DESC LIMIT 1`, in.Date).Scan(&weight)
-	if err == nil {
-		in.WeightKg = &weight
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	rows, err := db.QueryContext(ctx, `SELECT id,record_date,kg,created_at FROM weights WHERE deleted_at IS NULL`)
+	if err != nil {
 		return in, err
 	}
+	for rows.Next() {
+		var w goals.WeightObservation
+		var created string
+		if err := rows.Scan(&w.ID, &w.RecordDate, &w.KG, &created); err != nil {
+			rows.Close()
+			return in, err
+		}
+		w.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			rows.Close()
+			return in, err
+		}
+		in.Weights = append(in.Weights, w)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return in, err
+	}
+	in.WeightKg = goals.ResolveSafetyFacts(goals.Facts{Weights: in.Weights}, in.Date).WeightKG
+
 	err = db.QueryRowContext(ctx, `SELECT coalesce(sum(kcal),0),coalesce(sum(minutes),0) FROM workouts WHERE deleted_at IS NULL AND record_date=?`, in.Date).Scan(&in.WorkoutKcal, &in.WorkoutMinutes)
 	return in, err
 }
@@ -214,12 +270,13 @@ func (s *Service) protocolCheckGoalsPut(ctx context.Context, db *sqlstore.Consum
 	if safety.Ineligible && goalHasEnergy(doc) {
 		return consumerInvalid("goals", goalMinorReply)
 	}
-	if !completeSafetyFacts(safety.Facts) {
-		return nil
-	}
 	input, err := s.protocolGoalInput(ctx, doc, "")
 	if err != nil {
 		return err
+	}
+	safety.Facts.Weights = input.Weights
+	if !completeSafetyFacts(goals.ResolveSafetyFacts(safety.Facts, input.Date)) {
+		return nil
 	}
 	line, err := s.protocolGoalsGuard(ctx, db, doc, goals.Facts{}, "", true, input)
 	if err != nil {
@@ -261,4 +318,36 @@ func protocolGoalContextDoc(doc *goals.Doc) *goals.Doc {
 		}
 	}
 	return &copy
+}
+
+// Load observations without retaining them in account metadata.
+func protocolGoalWeights(ctx context.Context, db consumerMetaReader) ([]goals.WeightObservation, error) {
+	reader, ok := db.(interface {
+		ListWeights(context.Context, string, string) ([]sqlstore.Weight, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	weights, err := reader.ListWeights(ctx, "0001-01-01", "9999-12-31")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]goals.WeightObservation, 0, len(weights))
+	for _, w := range weights {
+		out = append(out, goals.WeightObservation{ID: w.ID, RecordDate: w.RecordDate, KG: w.Kg, CreatedAt: w.CreatedAt, Deleted: w.DeletedAt != nil})
+	}
+	return out, nil
+}
+
+func (s *Service) protocolEffectiveGoalFacts(ctx context.Context, facts goals.Facts, tz string) (goals.Facts, error) {
+	safety, err := protocolReadGoalSafety(ctx, s.local.db)
+	if err != nil {
+		return facts, err
+	}
+	facts = protocolMergeGoalFacts(facts, safety.Facts)
+	facts.WeightKG = safety.Facts.WeightKG
+	facts.WeightDate = safety.Facts.WeightDate
+	input, err := s.protocolGoalInput(ctx, goals.Doc{}, tz)
+	facts.Weights = input.Weights
+	return goals.ResolveSafetyFacts(facts, input.Date), err
 }

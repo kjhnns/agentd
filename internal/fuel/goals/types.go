@@ -71,6 +71,7 @@ type Issue struct {
 }
 
 type Input struct {
+	Weights        []WeightObservation
 	Date           string
 	WeightKg       *float64
 	WorkoutKcal    float64
