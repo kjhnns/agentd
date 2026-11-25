@@ -11,6 +11,9 @@ import (
 // Split absolute targets use rest. Training has no equivalent threshold.
 // Null carbohydrate classes cannot suppress lower thresholds in this schema.
 func FromTargetsV2(raw []byte) (Doc, []string, error) {
+	if len(raw) > MaxDocumentBytes {
+		return Doc{}, nil, ErrDocumentTooLarge
+	}
 	c := &conversion{}
 	root := c.object(raw, "")
 	var schema int
@@ -90,11 +93,11 @@ func FromTargetsV2(raw []byte) (Doc, []string, error) {
 	levers := c.child(root, "levers", "levers")
 	refs := c.child(levers, "reference", "levers.reference")
 	for _, lever := range []struct{ key, label, describe string }{
-		{"psyllium_g", "Psyllium", "Grams of psyllium in the item."},
-		{"beta_glucan_g", "Beta-glucan", "Grams of beta-glucan in the item."},
-		{"nuts_g", "Nuts", "Grams of tree nuts and peanuts in the item."},
-		{"pulses_g", "Pulses", "Grams of cooked pulses in the item."},
-		{"plant_protein_g", "Plant protein", "Grams of protein from plants in the item."},
+		{"psyllium_g", "Psyllium", "Grams of psyllium husk product in the logged item."},
+		{"beta_glucan_g", "Beta-glucan", "Grams of oat or barley beta-glucan in the logged item. Prefer label or stated amounts; otherwise use supplied estimator factors, or leave unknown without them."},
+		{"nuts_g", "Nuts", "Grams of tree nuts (almond, walnut, hazelnut, cashew, pistachio, pecan, macadamia, Brazil nut), whole, chopped or as 100% nut butter, in the item. Exclude peanuts and seeds (0)."},
+		{"pulses_g", "Pulses", "Cooked-equivalent grams of beans, lentils, chickpeas and dried peas in the logged item. Exclude soy foods (0); count their protein as plant protein. Convert dry weights only with a supplied factor."},
+		{"plant_protein_g", "Plant protein", "Grams of the item's protein from plants (pulses, soy, nuts, seeds, grains, plant protein powder). Equals protein_g when no protein comes from animals."},
 	} {
 		var v *float64
 		c.take(refs, lever.key, "levers.reference."+lever.key, &v)

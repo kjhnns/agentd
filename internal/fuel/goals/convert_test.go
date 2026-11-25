@@ -190,3 +190,32 @@ func TestConversionErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertedLeverDefinitions(t *testing.T) {
+	for _, tc := range []struct {
+		key   string
+		rules []string
+	}{
+		{"psyllium_g", []string{"grams of psyllium husk product", "logged item"}},
+		{"beta_glucan_g", []string{"grams of oat or barley beta-glucan", "label or stated amounts", "supplied estimator factors", "unknown without them"}},
+		{"nuts_g", []string{"grams of tree nuts", "whole, chopped or as 100% nut butter", "exclude peanuts and seeds (0)"}},
+		{"pulses_g", []string{"cooked-equivalent grams", "beans, lentils, chickpeas and dried peas", "exclude soy foods (0)", "their protein as plant protein", "dry weights only with a supplied factor"}},
+		{"plant_protein_g", []string{"item's protein from plants", "pulses, soy, nuts, seeds, grains, plant protein powder", "equals protein_g when no protein comes from animals"}},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			d, notes, err := FromTargetsV2([]byte(`{"schema":2,"levers":{"reference":{"` + tc.key + `":10}}}`))
+			if err != nil || len(notes) != 0 || len(d.Metrics) != 1 {
+				t.Fatalf("doc=%+v notes=%v error=%v", d, notes, err)
+			}
+			m := d.Metrics[0]
+			if m.ID != "x_"+tc.key || m.Unit != "g" {
+				t.Fatalf("metric=%+v", m)
+			}
+			for _, rule := range tc.rules {
+				if !strings.Contains(strings.ToLower(m.Describe), rule) {
+					t.Errorf("description %q lacks rule %q", m.Describe, rule)
+				}
+			}
+		})
+	}
+}

@@ -9,6 +9,8 @@
 // Count and servings retain their precision. Range limits round independently
 // from the unrounded centre. Status compares the displayed, rounded limits.
 // Unknown counts describe today's missing items, including in weekly states.
+// Weekly relative targets use this date's unrounded daily value times seven.
+// Weekly status compares week intake with the full target without prorating.
 // Updated and basis are opaque text. Character limits count Unicode code points.
 // JSON fields use exact names and cannot be null or repeated. Optional fields
 // may be omitted. Profile fields are optional; an energy block needs a mode.

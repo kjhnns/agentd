@@ -3,14 +3,24 @@ package goals
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
 	"strings"
 )
 
+// MaxDocumentBytes bounds goals JSON and legacy conversion input, including whitespace.
+const MaxDocumentBytes = 64 * 1024
+
+var ErrDocumentTooLarge = errors.New("goals: JSON exceeds 64 KiB")
+
 // Decode checks JSON structure. Validate checks the document's rules.
+// Use Decode at ingestion boundaries to check size before encoding/json scans.
 func Decode(raw []byte) (Doc, error) {
+	if len(raw) > MaxDocumentBytes {
+		return Doc{}, ErrDocumentTooLarge
+	}
 	var doc Doc
 	err := json.Unmarshal(raw, &doc)
 	return doc, err
@@ -18,6 +28,9 @@ func Decode(raw []byte) (Doc, error) {
 
 // UnmarshalJSON refuses unknown, duplicate, case-mismatched and null fields.
 func (d *Doc) UnmarshalJSON(raw []byte) error {
+	if len(raw) > MaxDocumentBytes {
+		return ErrDocumentTooLarge
+	}
 	type plain Doc
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if err := checkJSON(dec, reflect.TypeOf(plain{}), "$", true); err != nil {

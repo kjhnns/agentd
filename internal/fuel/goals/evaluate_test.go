@@ -44,6 +44,78 @@ func TestValueForms(t *testing.T) {
 	}
 }
 
+func TestWeeklyRelativeTargetsUseDateInputs(t *testing.T) {
+	for _, day := range []struct {
+		date         string
+		weight, kcal float64
+	}{
+		{"2026-11-23", 60, 0},
+		{"2026-11-25", 70, 500},
+		{"2026-11-29", 80, 1000},
+	} {
+		for _, tc := range []struct {
+			name, metric string
+			value        Value
+			want         float64
+		}{
+			{"absolute", "protein_g", Value{Abs: number(100)}, 100},
+			{"per_kg", "protein_g", Value{PerKg: number(2)}, 2 * day.weight * 7},
+			{"energy_frac", "fat_g", Value{EnergyFrac: number(0.09)}, (2000 + day.kcal) / 100 * 7},
+			{"per_1000kcal", "fiber_g", Value{Per1000Kcal: number(14)}, 14 * (2000 + day.kcal) / 1000 * 7},
+			{"of_energy", "kcal", Value{OfEnergy: number(1)}, (2000 + day.kcal) * 7},
+		} {
+			t.Run(tc.name+"/"+day.date, func(t *testing.T) {
+				d := targetDoc(tc.metric, tc.value)
+				d.Targets[0].Period = "week"
+				d.Profile = &Profile{WeightKg: number(50)}
+				d.Energy = &Energy{Mode: "baseline_plus_workouts", BaselineKcal: number(2000)}
+				s := Evaluate(d, Input{Date: day.date, WeightKg: number(day.weight), WorkoutKcal: day.kcal}).States[0]
+				if s.Target == nil || *s.Target != tc.want || s.Period != "week" {
+					t.Fatalf("state=%+v want=%g", s, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestWeeklyRelativeStatusesAndUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		consumed float64
+		status   string
+	}{
+		{"floor", 100, "under"}, {"floor", 699.9, "under"}, {"floor", 700, "ok"}, {"floor", 700.1, "ok"},
+		{"cap", 100, "ok"}, {"cap", 699.9, "ok"}, {"cap", 700, "ok"}, {"cap", 700.1, "over"},
+		{"range", 100, "under"}, {"range", 629.9, "under"}, {"range", 630, "ok"}, {"range", 770, "ok"}, {"range", 770.1, "over"},
+	} {
+		for _, date := range []string{"2026-11-23", "2026-11-25", "2026-11-29"} {
+			for _, unknown := range []int{0, 1, 3} {
+				t.Run(tc.kind+"/"+date, func(t *testing.T) {
+					d := targetDoc("protein_g", Value{PerKg: number(2)})
+					d.Profile = &Profile{WeightKg: number(50)}
+					d.Targets[0].Kind, d.Targets[0].Period = tc.kind, "week"
+					s := Evaluate(d, Input{
+						Date:       date,
+						Intake:     map[string]float64{"protein_g": 9999},
+						WeekIntake: map[string]float64{"protein_g": tc.consumed},
+						Unknown:    map[string]int{"protein_g": unknown, "fat_g": 99},
+					}).States[0]
+					want := tc.status
+					if unknown > 0 && tc.kind != "floor" && want == "ok" {
+						want = "ok_incomplete"
+					}
+					if s.Target == nil || *s.Target != 700 || s.Consumed != tc.consumed || s.UnknownItems != unknown || s.Status != want {
+						t.Fatalf("state=%+v unknown=%d want=%s", s, unknown, want)
+					}
+					if tc.kind == "range" && (s.Low == nil || *s.Low != 630 || s.High == nil || *s.High != 770) {
+						t.Fatalf("range limits: %+v", s)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestEnergyAndMass(t *testing.T) {
 	for _, tc := range []struct {
 		mode string
