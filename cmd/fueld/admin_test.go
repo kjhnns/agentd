@@ -794,3 +794,123 @@ func TestC6ImportPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestC6AccountsOffLeavesDatabaseUntouched(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprint(existing), func(t *testing.T) {
+			cfg := adminConfig(t)
+			cfg.AccountsEnabled = false
+			cfg.StoreMode, cfg.StateDir, cfg.Token = "local", t.TempDir(), "legacy-token"
+			path := filepath.Join(cfg.AccountsRoot, "accounts.sqlite")
+			var before []byte
+			if existing {
+				db, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec("CREATE TABLE sentinel(value TEXT); PRAGMA user_version = 2"); err != nil {
+					t.Fatal(err)
+				}
+				db.Close()
+				before, err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := buildAccounts(cfg); err == nil {
+				t.Fatal("constructed account service while disabled")
+			}
+			if err := runAdmin(context.Background(), cfg, []string{"list"}, &bytes.Buffer{}); err == nil {
+				t.Fatal("account admin enabled implicitly")
+			}
+			svc, err := build(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Resolve(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			svc.Close()
+			after, err := os.ReadFile(path)
+			if existing {
+				if err != nil || !bytes.Equal(before, after) {
+					t.Fatal("legacy mode changed accounts database", err)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("legacy mode created accounts database", err)
+			}
+			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+				if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("legacy mode opened accounts sidecar", suffix, err)
+				}
+			}
+		})
+	}
+}
+
+func TestC6ImportedAccountDeletion(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		t.Run(fmt.Sprint(reopen), func(t *testing.T) {
+			cfg := adminConfig(t)
+			ctx := context.Background()
+			source := t.TempDir()
+			if err := os.WriteFile(filepath.Join(source, "food"), []byte("private food"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if err := importAccount(ctx, cfg, source, &out); err != nil {
+				t.Fatal(err)
+			}
+			var result struct {
+				ID    string `json:"account_id"`
+				Token string `json:"token"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			owner, err := accounts.AcquireOwner(cfg.AccountsRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer owner.Close()
+			path := filepath.Join(cfg.AccountsRoot, "accounts.sqlite")
+			store, err := accounts.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			l, err := accounts.NewLifecycle(ctx, store, owner, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := l.Delete(ctx, result.ID); err != nil {
+				t.Fatal(err)
+			}
+			dir, _ := accounts.AccountDir(cfg.AccountsRoot, result.ID)
+			if err := l.Cleanup(ctx, result.ID, func(context.Context) error { return os.RemoveAll(dir) }); err != nil {
+				t.Fatal(err)
+			}
+			if reopen {
+				store.Close()
+				store, err = accounts.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+			}
+			hash := sha256.Sum256([]byte(result.Token))
+			for _, suffix := range []string{"", "-wal"} {
+				raw, err := os.ReadFile(path + suffix)
+				if suffix == "-wal" && errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil || bytes.Contains(raw, []byte(source)) || bytes.Contains(raw, hash[:]) {
+					t.Fatal("private import data remains in accounts file", suffix, err)
+				}
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("imported account files remain", err)
+			}
+		})
+	}
+}

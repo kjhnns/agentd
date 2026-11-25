@@ -40,6 +40,14 @@ func scanPrivateValues(t *testing.T, s *Store, forbidden ...string) {
 	}
 	rows.Close()
 	for _, table := range tables {
+		switch table {
+		case "accounts", "tokens", "link_codes", "telegram_links", "apple_revocations",
+			"usage", "sqlite_sequence", "invites", "admin_requests", "telegram_commands",
+			"telegram_link_versions", "admissions", "telegram_account_users",
+			"account_lifecycle", "lifecycle_owner", "fuel_admin_imports", "fuel_admissions":
+		default:
+			t.Fatalf("unreviewed table in deletion scan: %s", table)
+		}
 		rows, err := s.read.Query(`SELECT * FROM "` + strings.ReplaceAll(table, `"`, `""`) + `"`)
 		if err != nil {
 			t.Fatal(err)
@@ -147,7 +155,7 @@ func TestMinimisationCleanup(t *testing.T) {
 				}
 			}
 			if point == "commit failure" {
-				execSQL(t, s, `CREATE TRIGGER fail_cleanup BEFORE UPDATE OF cleanup_pending ON account_lifecycle BEGIN SELECT RAISE(ABORT, 'crash'); END`)
+				execSQL(t, s, `CREATE TRIGGER fail_cleanup BEFORE UPDATE OF apple_sub ON accounts BEGIN SELECT RAISE(ABORT, 'crash'); END`)
 				if err := cleanup.Done(ctx); err == nil {
 					t.Fatal("purge committed despite injected failure")
 				}

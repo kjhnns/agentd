@@ -272,6 +272,9 @@ func adminUsage(ctx context.Context, root, id, day string) (accounts.Usage, erro
 }
 
 func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store, error) {
+	if !cfg.AccountsEnabled {
+		return nil, nil, errors.New("account service needs accounts_enabled")
+	}
 	if err := cfg.ValidateAccounts(); err != nil {
 		return nil, nil, err
 	}
@@ -778,36 +781,7 @@ func importAccountSteps(ctx context.Context, cfg fuel.DaemonConfig, source strin
 	if err != nil {
 		return err
 	}
-	databaseURL := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(cfg.AccountsRoot, "accounts.sqlite"))}
-	databaseURL.RawQuery = url.Values{"_pragma": {"foreign_keys(ON)", "busy_timeout(5000)", "synchronous(FULL)"}}.Encode()
-	db, err := sql.Open("sqlite", databaseURL.String())
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS fuel_admin_imports(source TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE)`); err != nil {
-		return err
-	}
-	var recordedID string
-	err = tx.QueryRowContext(ctx, "SELECT account_id FROM fuel_admin_imports WHERE source = ?", source).Scan(&recordedID)
-	if errors.Is(err, sql.ErrNoRows) {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO accounts(id, created_at, status, email) VALUES (?, ?, ?, '')", fence.AccountID, time.Now().UTC().Format(time.RFC3339Nano), accounts.StatusActive); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO fuel_admin_imports(source, account_id) VALUES (?, ?)", source, fence.AccountID); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	} else if recordedID != fence.AccountID {
-		return errors.New("migration identity mismatch")
-	}
-	if err := tx.Commit(); err != nil {
+	if err := store.ImportLegacyAccount(ctx, fence.AccountID, source); err != nil {
 		return err
 	}
 	if err := checkpoint("account"); err != nil {
