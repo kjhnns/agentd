@@ -15,6 +15,9 @@ type ButtonUse struct {
 	Kind     string
 	PortionG *float64
 	VolumeML *float64
+	Kcal     *float64
+	ProteinG *float64
+	source   *RecentItem
 	At       time.Time
 }
 
@@ -36,6 +39,11 @@ type RankedButton struct {
 	Label      string
 	PortionG   *float64
 	VolumeML   *float64
+	Scale      float64
+	Kcal       *float64
+	ProteinG   *float64
+	Pinned     bool
+	source     *RecentItem
 	LastUsedAt time.Time
 	PinRank    *int
 	Score      float64
@@ -161,7 +169,7 @@ func RankButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time, limi
 		if hidden || (s.score == 0 && (selected == nil || selected.PinRank == nil)) {
 			continue
 		}
-		b := RankedButton{Key: s.newest.Key, Item: s.newest.Item, Kind: s.newest.Kind, Label: s.newest.Item, LastUsedAt: s.newest.At, Score: s.score}
+		b := RankedButton{Key: s.newest.Key, Item: s.newest.Item, Kind: s.newest.Kind, Label: s.newest.Item, LastUsedAt: s.newest.At, Score: s.score, source: s.newest.source}
 		scale := 1.0
 		if selected != nil {
 			b.Key = selected.Key
@@ -173,6 +181,10 @@ func RankButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time, limi
 				scale = *selected.Scale
 			}
 		}
+		b.Scale = scale
+		b.Pinned = b.PinRank != nil
+		b.Kcal = tenthFromPtr(s.newest.Kcal).scale(scale).ptr()
+		b.ProteinG = tenthFromPtr(s.newest.ProteinG).scale(scale).ptr()
 		b.PortionG = scaleButtonAmount(s.newest.PortionG, scale)
 		b.VolumeML = scaleButtonAmount(s.newest.VolumeML, scale)
 		out = append(out, b)
@@ -185,7 +197,11 @@ func RankButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time, limi
 		if p.Label != nil {
 			label = *p.Label
 		}
-		out = append(out, RankedButton{Key: p.Key, Label: label, PinRank: copyButtonPin(p.PinRank)})
+		scale := 1.0
+		if p.Scale != nil {
+			scale = *p.Scale
+		}
+		out = append(out, RankedButton{Key: p.Key, Label: label, PinRank: copyButtonPin(p.PinRank), Pinned: true, Scale: scale})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]

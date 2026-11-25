@@ -470,6 +470,7 @@ PUT /fuel/goals
 DELETE /fuel/goals
 GET /fuel/buttons
 PUT /fuel/buttons/{key}
+POST /fuel/buttons/{key}/log
 POST /fuel/workout-buttons
 DELETE /fuel/workout-buttons/{id}
 POST /fuel/workouts
@@ -731,10 +732,10 @@ func TestC6FileWriterCallSites(t *testing.T) {
 	// Every caller either runs in an account phase or belongs to the disabled owner profile.
 	allowed := map[string]string{
 		"feed.Append":          "projectProtocolFailure appendEntryFeed appendMutationFeed appendUserFeed failureNotice recalCoachLine",
-		"idem.Put":             "projectProtocolFailure applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog",
+		"idem.Put":             "projectProtocolFailure applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog handleButtonLog",
 		"idem.PutIfNoResponse": "storeFinalOnce",
 		"journal.Append":       "Start chatFinish chatSweep compensate failOp markDone postOp questionFinish questionSweep reconcileOp repairMoves",
-		"journal.AppendCtx":    "projectProtocolFailure applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog handleSpreadCreate recalApplyItem turnItems turnMove turnRelog",
+		"journal.AppendCtx":    "projectProtocolFailure applySpread chatAccept finishCorrect finishMoveEntry finishUndoEntry handleItems handleLog handleMutation handleRelog handleButtonLog handleSpreadCreate recalApplyItem turnItems turnMove turnRelog",
 		"photos.save":          "chatAccept handleLog runHTTPProtocol", "photos.remove": "chatAccept handleLog runHTTPProtocol", "photos.prune": "Start loop withAccountWrites",
 		"photos.appendIdx": "",
 	}

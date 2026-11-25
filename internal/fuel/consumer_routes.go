@@ -44,6 +44,7 @@ func (s *Service) registerConsumerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /fuel/goals", s.consumerRoute(s.consumerPutGoals))
 	mux.HandleFunc("DELETE /fuel/goals", s.consumerRoute(s.consumerDeleteGoals))
 	mux.HandleFunc("GET /fuel/buttons", s.consumerRoute(s.consumerGetButtons))
+	mux.HandleFunc("POST /fuel/buttons/{key}/log", s.handleButtonLog)
 	mux.HandleFunc("PUT /fuel/buttons/{key}", s.consumerRoute(s.consumerPutButton))
 	mux.HandleFunc("POST /fuel/workout-buttons", s.consumerRoute(s.consumerPostWorkoutButton))
 	mux.HandleFunc("DELETE /fuel/workout-buttons/{id}", s.consumerRoute(s.consumerDeleteWorkoutButton))

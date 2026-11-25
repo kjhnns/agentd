@@ -611,6 +611,8 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				if method == "PUT" {
 					body["goals"] = map[string]string{"schema": "fuel.goals/1"}
 				}
+			case "POST /fuel/buttons/{key}/log":
+				class, foreign, missing = "object", a.recent, "missing-key"
 			case "PUT /fuel/buttons/{key}":
 				class = "object"
 				foreign, missing = a.recent, "missing-key"
@@ -795,7 +797,7 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 						restoreModel()
 					}
 					switch pattern {
-					case "PUT /fuel/buttons/{key}":
+					case "PUT /fuel/buttons/{key}", "POST /fuel/buttons/{key}/log":
 						requireCode(t, request(control.recent), 200)
 					case "DELETE /fuel/workout-buttons/{id}":
 						requireCode(t, request(control.workoutButton), 200)

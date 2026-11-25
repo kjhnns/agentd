@@ -116,3 +116,39 @@ func TestRankButtonsDisplayAndPurity(t *testing.T) {
 		}
 	}
 }
+
+func TestRankButtonsNutrition(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name               string
+		value, scale, want *float64
+	}{
+		{"unknown", nil, nil, nil},
+		{"known zero", buttonTestPtr(0.0), nil, buttonTestPtr(0.0)},
+		{"default", buttonTestPtr(157.5), nil, buttonTestPtr(157.5)},
+		{"scaled and rounded", buttonTestPtr(157.5), buttonTestPtr(0.5), buttonTestPtr(78.8)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			use := ButtonUse{Key: "food", Item: "Oats", At: now, Kcal: tc.value, ProteinG: tc.value}
+			prefs := []ButtonPreference{{Key: "food", Scale: tc.scale}}
+			b := RankButtons([]ButtonUse{use}, prefs, now, 1)[0]
+			if !reflect.DeepEqual(b.Kcal, tc.want) || !reflect.DeepEqual(b.ProteinG, tc.want) {
+				t.Fatalf("nutrition: %+v", b)
+			}
+			scale := 1.0
+			if tc.scale != nil {
+				scale = *tc.scale
+			}
+			if b.Scale != scale || b.Pinned {
+				t.Fatalf("preference: %+v", b)
+			}
+			if b.Kcal != nil {
+				*b.Kcal = -1
+				*b.ProteinG = -2
+				if *tc.value < 0 {
+					t.Fatal("mutated use")
+				}
+			}
+		})
+	}
+}
