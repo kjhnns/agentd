@@ -1,0 +1,83 @@
+package accounts
+
+import (
+	"context"
+	"fmt"
+)
+
+var migrations = []string{`
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY NOT NULL CHECK(length(id) = 23 AND substr(id, 1, 3) = 'ac_' AND substr(id, 4) NOT GLOB '*[^0-9a-f]*'),
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('active', 'disabled', 'deleted')),
+    apple_sub TEXT UNIQUE CHECK(apple_sub <> ''),
+    email TEXT
+);
+CREATE TABLE tokens (
+    id TEXT PRIMARY KEY NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('app', 'api', 'web')),
+    scope TEXT NOT NULL CHECK(scope IN ('full', 'read')),
+    hash BLOB NOT NULL UNIQUE CHECK(length(hash) = 32),
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+CREATE INDEX tokens_account ON tokens(account_id);
+CREATE TABLE link_codes (
+    code_hash BLOB PRIMARY KEY NOT NULL CHECK(length(code_hash) = 32),
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    purpose TEXT NOT NULL CHECK(purpose IN ('web', 'telegram')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+CREATE INDEX link_codes_account ON link_codes(account_id);
+CREATE TABLE telegram_links (
+    telegram_user_id INTEGER PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    linked_at TEXT NOT NULL
+);
+CREATE INDEX telegram_links_account ON telegram_links(account_id);
+CREATE TABLE apple_revocations (
+    id INTEGER PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    created_at TEXT NOT NULL,
+    done_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX apple_revocations_pending ON apple_revocations(done_at);
+CREATE TABLE usage (
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    day TEXT NOT NULL,
+    turns INTEGER NOT NULL CHECK(turns >= 0),
+    photo_turns INTEGER NOT NULL CHECK(photo_turns >= 0 AND photo_turns <= turns),
+    PRIMARY KEY(account_id, day)
+);
+`}
+
+func (s *Store) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version int
+	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version < 0 || version > len(migrations) {
+		return fmt.Errorf("accounts: unsupported schema version %d", version)
+	}
+	for i := version; i < len(migrations); i++ {
+		if _, err = tx.ExecContext(ctx, migrations[i]); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
