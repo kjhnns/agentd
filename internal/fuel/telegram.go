@@ -121,6 +121,7 @@ type TelegramBot struct {
 	replies     sync.WaitGroup
 	accountMode bool
 	unfinished  bool
+	outbox      *[]telegramReply
 }
 
 func NewTelegramBot(o TelegramOptions) *TelegramBot {
@@ -746,6 +747,10 @@ func telegramGaugeCaption(blocks []Block, snap Snapshot) string {
 // sendPhoto makes one multipart attempt. The caller logs its error once; it
 // never retries a successful food write or exposes a token-bearing URL.
 func (b *TelegramBot) sendPhoto(ctx context.Context, chat, replyTo int64, raw []byte, caption string) error {
+	if b.outbox != nil {
+		*b.outbox = append(*b.outbox, telegramReply{Chat: chat, ReplyTo: replyTo, Photo: raw, Text: caption})
+		return nil
+	}
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("chat_id", strconv.FormatInt(chat, 10))
@@ -778,6 +783,13 @@ func (b *TelegramBot) sendPhoto(ctx context.Context, chat, replyTo int64, raw []
 		return fmt.Errorf("sendPhoto: HTTP %d, bad body", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK || !result.OK {
+		if b.accountMode && !result.OK {
+			e := &tgError{method: "sendPhoto", code: result.ErrorCode}
+			if result.Parameters != nil {
+				e.retryAfter = result.Parameters.RetryAfter
+			}
+			return e
+		}
 		// Telegram's description is not needed here and could echo input.
 		return fmt.Errorf("sendPhoto: HTTP %d, API code %d", resp.StatusCode, result.ErrorCode)
 	}
@@ -893,6 +905,10 @@ func shortErr(err error) string {
 }
 
 func (b *TelegramBot) send(ctx context.Context, chat, replyTo int64, text string) {
+	if b.outbox != nil {
+		*b.outbox = append(*b.outbox, telegramReply{Chat: chat, ReplyTo: replyTo, Text: text})
+		return
+	}
 	if r := []rune(text); len(r) > tgMaxText {
 		text = string(r[:tgMaxText]) + " ..."
 	}

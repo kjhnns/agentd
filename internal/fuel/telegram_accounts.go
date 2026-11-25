@@ -27,6 +27,63 @@ type TelegramAccounts interface {
 	GetAccount(context.Context, string) (accounts.Account, error)
 }
 
+// TelegramLink identifies one binding. Version must change on every replacement.
+// Use linked_at when the accounts store has no separate link identifier.
+type TelegramLink struct {
+	AccountID string `json:"account_id"`
+	Version   string `json:"version"`
+}
+
+// TelegramCommand is keyed by the bot's update ID, scoped to this bot.
+type TelegramCommand struct {
+	UpdateID int64
+	UserID   int64
+	Name     string
+	Code     string
+	Link     TelegramLink
+}
+
+// TelegramLinkStore supplies operations missing from the original accounts API.
+// ResolveTelegramLink returns ErrUnauthorized when there is no active binding.
+// ExecuteTelegramCommand must lock the user and affected lifecycle barriers.
+// It must commit the link change and its result in ONE accounts-store transaction.
+// Replays return the stored result, including after unlink or code expiration.
+// Results are "linked", "unlinked", "invalid", or "stale".
+// Keep receipts until at least 48 hours after the queue job becomes terminal.
+// An unlink changes only the exact Link supplied with the command.
+// Never call the command operation from inside a lifecycle Commit callback.
+type TelegramLinkStore interface {
+	ResolveTelegramLink(context.Context, int64) (TelegramLink, error)
+	ExecuteTelegramCommand(context.Context, TelegramCommand) (string, error)
+}
+
+type telegramLinkCheckKey struct{}
+
+// CheckTelegramCommit verifies a binding inside an already held lifecycle lock.
+// Call it from withinAccountCommit before invoking the account-data callback.
+// Non-Telegram contexts need no additional check.
+func CheckTelegramCommit(ctx context.Context) error {
+	if _, ok := TelegramPrincipalFromContext(ctx); !ok {
+		return nil
+	}
+	check, ok := ctx.Value(telegramLinkCheckKey{}).(func(context.Context) error)
+	if !ok {
+		return accounts.ErrUnauthorized
+	}
+	return check(ctx)
+}
+
+// TelegramAccountCommit wraps AccountCommit for callers that can select a hook.
+// Central wiring through withinAccountCommit also covers direct AccountCommit calls.
+func TelegramAccountCommit(ctx context.Context, fn func(context.Context) error) error {
+	return AccountCommit(ctx, func(commitCtx context.Context) error {
+		if err := CheckTelegramCommit(commitCtx); err != nil {
+			return err
+		}
+		return fn(commitCtx)
+	})
+}
+
 // TelegramAccountRegistry pins the account Service through replies and charts.
 // *Registry implements it.
 type TelegramAccountRegistry interface {
@@ -35,12 +92,13 @@ type TelegramAccountRegistry interface {
 
 // TelegramPrincipal identifies durable channel work without an app token.
 type TelegramPrincipal struct {
-	AccountID  string `json:"account_id"`
-	Kind       string `json:"kind"`
-	TokenID    string `json:"token_id,omitempty"`
-	Scope      string `json:"scope"`
-	UserID     int64  `json:"user_id"`
-	Generation int64  `json:"generation"`
+	AccountID   string `json:"account_id"`
+	Kind        string `json:"kind"`
+	TokenID     string `json:"token_id,omitempty"`
+	Scope       string `json:"scope"`
+	UserID      int64  `json:"user_id"`
+	Generation  int64  `json:"generation"`
+	LinkVersion string `json:"link_version,omitempty"`
 }
 
 type telegramPrincipalKey struct{}
@@ -58,6 +116,9 @@ type TelegramAccountsOptions struct {
 	Lifecycle       *accounts.Lifecycle
 	Registry        TelegramAccountRegistry
 	Workers         int // Default 4.
+	Links           TelegramLinkStore
+	// LinkCommits confirms that withinAccountCommit calls CheckTelegramCommit.
+	LinkCommits bool
 }
 
 // TelegramAccountsBot owns one poller and a durable queue for the entire bot.
@@ -79,6 +140,9 @@ const tgUnlinkedDone = "Telegram is now unlinked from Fuel."
 func NewTelegramAccountsBot(o TelegramOptions, cfg TelegramAccountsOptions) (*TelegramAccountsBot, error) {
 	if !cfg.AccountsEnabled || cfg.Accounts == nil || cfg.Lifecycle == nil || cfg.Registry == nil || o.StateDir == "" || cfg.Workers < 0 {
 		return nil, errors.New("telegram accounts: invalid or disabled configuration")
+	}
+	if cfg.Links == nil || !cfg.LinkCommits {
+		return nil, errors.New("telegram accounts: link store and TelegramAccountCommit wiring required")
 	}
 	if cfg.Workers == 0 {
 		cfg.Workers = 4
@@ -106,10 +170,62 @@ func NewTelegramAccountsBot(o TelegramOptions, cfg TelegramAccountsOptions) (*Te
 		`CREATE TABLE IF NOT EXISTS telegram_jobs (id INTEGER PRIMARY KEY, job_key TEXT NOT NULL UNIQUE, principal BLOB NOT NULL, messages BLOB, accepted_at TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, retry_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS telegram_cursor (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS telegram_notices (chat INTEGER PRIMARY KEY, sent_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS telegram_link_attempts (chat INTEGER NOT NULL, at INTEGER NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS telegram_link_attempts_chat ON telegram_link_attempts(chat,at)`,
 	} {
 		if _, err = db.Exec(q); err != nil {
 			return fail(err)
 		}
+	}
+	// Add queue fields without rewriting old payloads.
+	columns := map[string]bool{}
+	rows, err := db.Query("PRAGMA table_info(telegram_jobs)")
+	if err != nil {
+		return fail(err)
+	}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, kind string
+		var def any
+		if err = rows.Scan(&cid, &name, &kind, &notnull, &def, &pk); err != nil {
+			rows.Close()
+			return fail(err)
+		}
+		columns[name] = true
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fail(err)
+	}
+	for _, column := range []struct{ name, decl string }{
+		{"update_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"kind", "TEXT NOT NULL DEFAULT 'food'"},
+		{"work_done", "INTEGER NOT NULL DEFAULT 0"},
+		{"replies", "BLOB"},
+		{"delivery", "TEXT NOT NULL DEFAULT 'pending'"},
+		{"reply_index", "INTEGER NOT NULL DEFAULT 0"},
+		{"attempts", "INTEGER NOT NULL DEFAULT 0"},
+		{"terminal_at", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if !columns[column.name] {
+			if _, err = db.Exec("ALTER TABLE telegram_jobs ADD COLUMN " + column.name + " " + column.decl); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	if _, err = db.Exec("CREATE INDEX IF NOT EXISTS telegram_jobs_ready ON telegram_jobs(id) WHERE done=0 AND terminal_at=0"); err != nil {
+		return fail(err)
+	}
+	if _, err = db.Exec("CREATE INDEX IF NOT EXISTS telegram_jobs_updates ON telegram_jobs(update_id)"); err != nil {
+		return fail(err)
+	}
+	// A send interrupted by process exit has an unknown remote outcome.
+	if _, err = db.Exec("UPDATE telegram_jobs SET delivery='uncertain',terminal_at=?,messages=NULL,replies=NULL WHERE delivery='sending'", b.o.Now().UnixNano()); err != nil {
+		return fail(err)
+	}
+	if _, err = db.Exec("UPDATE telegram_jobs SET terminal_at=? WHERE done=1 AND terminal_at=0", b.o.Now().UnixNano()); err != nil {
+		return fail(err)
 	}
 	b.loadOffset()
 	if _, err = db.Exec("INSERT OR IGNORE INTO telegram_cursor VALUES (1, ?)", b.offset); err != nil {
@@ -238,94 +354,112 @@ func (b *TelegramAccountsBot) Run(ctx context.Context) (runErr error) {
 				}
 				break
 			}
+			if len(j.msgs) > 0 && j.msgs[0].MediaGroupID != "" {
+				delete(albums, telegramAlbumKey(j.msgs[0]))
+			}
 			b.signal()
 		}
 	}
 	return ctx.Err()
 }
 
-// accept binds an account once and advances the cursor in the same transaction.
+// accept stores work and the acknowledgement cursor together before any effect.
 func (b *TelegramAccountsBot) accept(ctx context.Context, j tgJob, offset int64) error {
+	var cursor int64
+	if err := b.db.QueryRowContext(ctx, "SELECT offset FROM telegram_cursor WHERE id=1").Scan(&cursor); err != nil {
+		return err
+	}
+	if j.first <= cursor {
+		return nil
+	}
 	key := "update-" + strconv.FormatInt(j.first, 10)
 	if len(j.msgs) > 0 {
 		key = tgClientID(j.msgs[0])
 	}
 	var exists int
-	err := b.db.QueryRowContext(ctx, "SELECT 1 FROM telegram_jobs WHERE job_key=?", key).Scan(&exists)
+	err := b.db.QueryRowContext(ctx, "SELECT 1 FROM telegram_jobs WHERE job_key=? OR update_id=?", key, j.first).Scan(&exists)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	var p TelegramPrincipal
-	done := true
-	msgs := j.msgs
-	now := b.bot.o.Now()
-	if exists == 0 && len(msgs) > 0 {
-		m := msgs[0]
-		text := strings.Fields(m.Text)
-		switch {
-		case len(text) > 0 && text[0] == "/start" && len(text) > 1:
-			reply := tgBadCode
-			if len(text) == 2 {
-				_, err := b.cfg.Accounts.RedeemTelegramCode(ctx, text[1], m.From.ID)
-				if err == nil {
-					reply = tgLinked
-				} else if !errors.Is(err, accounts.ErrCode) && !errors.Is(err, accounts.ErrInactive) && !errors.Is(err, accounts.ErrUnauthorized) {
-					return err
-				}
-			}
-			b.bot.send(ctx, m.Chat.ID, m.MessageID, reply)
-		default:
-			a, err := b.cfg.Accounts.ResolveTelegram(ctx, m.From.ID)
+	kind := ""
+	now := b.bot.o.Now().UTC()
+	if exists == 0 && len(j.msgs) > 0 && telegramPrivate(j.msgs[0]) {
+		m := j.msgs[0]
+		fields := strings.Fields(m.Text)
+		if len(fields) > 1 && fields[0] == "/start" {
+			kind = "start"
+		} else {
+			link, err := b.cfg.Links.ResolveTelegramLink(ctx, m.From.ID)
 			if err != nil {
-				if !errors.Is(err, accounts.ErrUnauthorized) && !errors.Is(err, accounts.ErrNotFound) && !errors.Is(err, accounts.ErrInactive) {
+				if !telegramUnauthorized(err) {
 					return err
 				}
-				if err = b.notice(ctx, m); err != nil {
-					return err
-				}
-			} else if len(text) == 1 && text[0] == "/unlink" {
-				if err := b.cfg.Accounts.UnlinkTelegram(ctx, a.ID, m.From.ID); err != nil {
-					return err
-				}
-				b.bot.send(ctx, m.Chat.ID, m.MessageID, tgUnlinkedDone)
+				kind = "notice"
 			} else {
-				a, err = b.cfg.Accounts.GetAccount(ctx, a.ID)
-				if err != nil {
-					return err
-				}
-				if a.Status != accounts.StatusActive {
-					return accounts.ErrInactive
-				}
-				state, err := b.cfg.Lifecycle.State(ctx, a.ID)
+				state, err := b.cfg.Lifecycle.State(ctx, link.AccountID)
 				if err != nil {
 					return err
 				}
 				if state.Status != accounts.StatusActive || state.CleanupPending {
-					return accounts.ErrInactive
+					kind = "notice"
+				} else {
+					p = TelegramPrincipal{AccountID: link.AccountID, Kind: ViaTelegram, Scope: accounts.ScopeFull, UserID: m.From.ID, Generation: state.Generation, LinkVersion: link.Version}
+					if link.Version == "" {
+						return errors.New("telegram accounts: empty link version")
+					}
+					kind = "food"
+					if len(fields) == 1 && fields[0] == "/unlink" {
+						kind = "unlink"
+					}
 				}
-				p = TelegramPrincipal{AccountID: a.ID, Kind: ViaTelegram, Scope: accounts.ScopeFull, UserID: m.From.ID, Generation: state.Generation}
-				done = false
 			}
 		}
-	}
-	if done {
-		msgs = nil
-	}
-	principal, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	payload, err := json.Marshal(msgs)
-	if err != nil {
-		return err
 	}
 	tx, err := b.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO telegram_jobs(job_key,principal,messages,accepted_at,done) VALUES(?,?,?,?,?)`, key, principal, payload, now.UTC().Format(time.RFC3339Nano), done); err != nil {
-		return err
+	if kind == "start" {
+		// Keep a rolling minute of attempts, reserved in the acceptance transaction.
+		var n int
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM telegram_link_attempts WHERE chat=? AND at>?", j.msgs[0].Chat.ID, now.Add(-time.Minute).UnixNano()).Scan(&n); err != nil {
+			return err
+		}
+		if n >= 5 {
+			kind = ""
+		} else {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO telegram_link_attempts VALUES(?,?)", j.msgs[0].Chat.ID, now.UnixNano()); err != nil {
+				return err
+			}
+		}
+	}
+	if kind == "notice" {
+		result, err := tx.ExecContext(ctx, `INSERT INTO telegram_notices(chat,sent_at) VALUES(?,?) ON CONFLICT(chat) DO UPDATE SET sent_at=excluded.sent_at WHERE sent_at<=?`, j.msgs[0].Chat.ID, telegramStamp(now), telegramStamp(now.Add(-time.Minute)))
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			kind = ""
+		}
+	}
+	if kind != "" {
+		principal, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		payload, err := json.Marshal(j.msgs)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO telegram_jobs(job_key,principal,messages,accepted_at,update_id,kind) VALUES(?,?,?,?,?,?)`, key, principal, payload, now.Format(time.RFC3339Nano), j.first, kind); err != nil {
+			return err
+		}
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE telegram_cursor SET offset=max(offset,?) WHERE id=1", offset); err != nil {
 		return err
@@ -333,30 +467,47 @@ func (b *TelegramAccountsBot) accept(ctx context.Context, j tgJob, offset int64)
 	return tx.Commit()
 }
 
-// Reserve the notice before sending so crashes cannot bypass the rate limit.
-func (b *TelegramAccountsBot) notice(ctx context.Context, m *tgMessage) error {
-	now := b.bot.o.Now().UTC()
-	result, err := b.db.ExecContext(ctx, `INSERT INTO telegram_notices(chat,sent_at) VALUES(?,?) ON CONFLICT(chat) DO UPDATE SET sent_at=excluded.sent_at WHERE sent_at<=?`, m.Chat.ID, now.Format("2006-01-02T15:04:05.000000000Z"), now.Add(-time.Minute).Format("2006-01-02T15:04:05.000000000Z"))
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err == nil && n > 0 {
-		b.bot.send(ctx, m.Chat.ID, m.MessageID, tgUnlinked)
-	}
-	return err
+func telegramStamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
+
+func telegramUnauthorized(err error) bool {
+	return errors.Is(err, accounts.ErrUnauthorized) || errors.Is(err, accounts.ErrNotFound) || errors.Is(err, accounts.ErrInactive)
+}
+
+type telegramReply struct {
+	Chat    int64  `json:"chat"`
+	ReplyTo int64  `json:"reply_to"`
+	Text    string `json:"text"`
+	Photo   []byte `json:"photo,omitempty"`
 }
 
 type telegramAcceptedJob struct {
-	id        int64
-	principal TelegramPrincipal
-	msgs      []*tgMessage
-	accepted  time.Time
-	retry     time.Time
+	id         int64
+	updateID   int64
+	kind       string
+	principal  TelegramPrincipal
+	msgs       []*tgMessage
+	accepted   time.Time
+	retry      time.Time
+	workDone   bool
+	replies    []telegramReply
+	delivery   string
+	replyIndex int
+	attempts   int
 }
 
 func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJob, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT id,principal,messages,accepted_at,retry_at FROM telegram_jobs WHERE done=0 ORDER BY id`)
+	return b.readJobs(ctx, 0)
+}
+
+func (b *TelegramAccountsBot) readJobs(ctx context.Context, id int64) ([]telegramAcceptedJob, error) {
+	query := `SELECT id,principal,messages,accepted_at,retry_at,update_id,kind,work_done,replies,delivery,reply_index,attempts FROM telegram_jobs INDEXED BY telegram_jobs_ready WHERE done=0 AND terminal_at=0`
+	var args []any
+	if id != 0 {
+		query += " AND id=?"
+		args = append(args, id)
+	}
+	query += " ORDER BY id"
+	rows, err := b.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -364,9 +515,9 @@ func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJo
 	var jobs []telegramAcceptedJob
 	for rows.Next() {
 		var j telegramAcceptedJob
-		var p, m []byte
+		var p, m, replies []byte
 		var at, retry string
-		if err := rows.Scan(&j.id, &p, &m, &at, &retry); err != nil {
+		if err := rows.Scan(&j.id, &p, &m, &at, &retry, &j.updateID, &j.kind, &j.workDone, &replies, &j.delivery, &j.replyIndex, &j.attempts); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(p, &j.principal); err != nil {
@@ -374,6 +525,11 @@ func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJo
 		}
 		if err := json.Unmarshal(m, &j.msgs); err != nil {
 			return nil, err
+		}
+		if len(replies) > 0 {
+			if err := json.Unmarshal(replies, &j.replies); err != nil {
+				return nil, err
+			}
 		}
 		j.accepted, err = time.Parse(time.RFC3339Nano, at)
 		if err != nil {
@@ -385,7 +541,7 @@ func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJo
 				return nil, err
 			}
 		}
-		if _, ok := TelegramPrincipalFromContext(context.WithValue(ctx, telegramPrincipalKey{}, j.principal)); !ok || len(j.msgs) == 0 {
+		if len(j.msgs) == 0 {
 			return nil, errors.New("telegram accounts: corrupt job")
 		}
 		jobs = append(jobs, j)
@@ -393,50 +549,81 @@ func (b *TelegramAccountsBot) pending(ctx context.Context) ([]telegramAcceptedJo
 	return jobs, rows.Err()
 }
 
-// dispatch reserves at most one worker per account, including pending replies.
-// A retry releases its worker but keeps its place ahead of later account jobs.
+func (j telegramAcceptedJob) lane() string {
+	if j.kind == "start" || j.kind == "unlink" || j.kind == "notice" {
+		return fmt.Sprintf("chat:%d", j.msgs[0].Chat.ID)
+	}
+	return j.principal.AccountID
+}
+
+// prune keeps terminal update identities for 48 hours after completion.
+func (b *TelegramAccountsBot) prune(ctx context.Context) error {
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := b.bot.o.Now()
+	for _, q := range []struct {
+		sql string
+		arg any
+	}{
+		{"DELETE FROM telegram_jobs WHERE terminal_at>0 AND terminal_at<=?", now.Add(-48 * time.Hour).UnixNano()},
+		{"DELETE FROM telegram_link_attempts WHERE at<=?", now.Add(-time.Minute).UnixNano()},
+		{"DELETE FROM telegram_notices WHERE sent_at<=?", telegramStamp(now.Add(-time.Minute))},
+	} {
+		if _, err = tx.ExecContext(ctx, q.sql, q.arg); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// dispatch reserves one food worker per account and one command worker per chat.
 func (b *TelegramAccountsBot) dispatch(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	busy := map[string]bool{}
-	completed := make(chan telegramAcceptedJob, b.cfg.Workers)
+	completed := make(chan string, b.cfg.Workers)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
+	pruneAt := time.Time{}
 	for ctx.Err() == nil {
+		if time.Now().After(pruneAt) {
+			if err := b.prune(ctx); err != nil {
+				return err
+			}
+			pruneAt = time.Now().Add(time.Minute)
+		}
 		jobs, err := b.pending(ctx)
 		if err != nil {
 			return err
 		}
 		seen := map[string]bool{}
 		for _, j := range jobs {
-			id := j.principal.AccountID
-			if seen[id] {
+			lane := j.lane()
+			if seen[lane] {
 				continue
 			}
-			seen[id] = true
-			if busy[id] || len(busy) >= b.cfg.Workers || time.Now().Before(j.retry) {
+			seen[lane] = true
+			if busy[lane] || len(busy) >= b.cfg.Workers || time.Now().Before(j.retry) {
 				continue
 			}
-			busy[id] = true
+			busy[lane] = true
 			workers.Add(1)
 			go func(j telegramAcceptedJob) {
 				defer workers.Done()
-				done := b.execute(ctx, j)
-				if ctx.Err() == nil {
-					retry := time.Now().Add(b.bot.o.RetryWait).UTC().Format(time.RFC3339Nano)
-					if _, err := b.db.ExecContext(ctx, "UPDATE telegram_jobs SET done=?,retry_at=?,messages=CASE WHEN ? THEN NULL ELSE messages END WHERE id=?", done, retry, done, j.id); err != nil {
-						// A failed receipt write leaves the original job replayable.
-						telegramPause(ctx, b.bot.o.RetryWait)
-					}
+				if !b.execute(ctx, j) && ctx.Err() == nil {
+					_, _ = b.db.ExecContext(ctx, "UPDATE telegram_jobs SET retry_at=max(retry_at,?) WHERE id=?", telegramStamp(time.Now().Add(b.bot.o.RetryWait)), j.id)
 				}
-				completed <- j
+				completed <- j.lane()
 			}(j)
 		}
 		select {
 		case <-ctx.Done():
-		case j := <-completed:
-			delete(busy, j.principal.AccountID)
+		case lane := <-completed:
+			delete(busy, lane)
 		case <-b.wake:
 		case <-tick.C:
 		}
@@ -444,55 +631,235 @@ func (b *TelegramAccountsBot) dispatch(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob) bool {
-	a, err := b.cfg.Accounts.GetAccount(ctx, j.principal.AccountID)
-	if errors.Is(err, accounts.ErrNotFound) || err == nil && a.Status != accounts.StatusActive {
-		return true
+func (b *TelegramAccountsBot) checkLink(ctx context.Context, p TelegramPrincipal) error {
+	if p.LinkVersion == "" {
+		return accounts.ErrUnauthorized
 	}
+	link, err := b.cfg.Links.ResolveTelegramLink(ctx, p.UserID)
 	if err != nil {
-		return false
+		return err
 	}
-	state, err := b.cfg.Lifecycle.State(ctx, j.principal.AccountID)
+	if link.AccountID != p.AccountID || link.Version != p.LinkVersion {
+		return accounts.ErrUnauthorized
+	}
+	return nil
+}
+
+func (b *TelegramAccountsBot) withLink(ctx context.Context, p TelegramPrincipal, fn func(context.Context) error) error {
+	lease, err := b.cfg.Lifecycle.BeginPrincipal(ctx, p.AccountID, "telegram", p.Generation)
 	if err != nil {
-		return false
+		return err
 	}
-	if state.Status != accounts.StatusActive || state.CleanupPending || state.Generation != j.principal.Generation {
-		return true
-	}
-	svc, release, err := b.cfg.Registry.Acquire(ctx, j.principal.AccountID)
-	if err != nil {
-		return false
-	}
-	defer release()
-	o := b.bot.o
-	o.AppToken = ""
-	o.Now = func() time.Time { return j.accepted }
-	o.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a, err := b.cfg.Accounts.GetAccount(r.Context(), j.principal.AccountID)
-		if err != nil || a.Status != accounts.StatusActive {
-			accountError(w, accounts.ErrUnauthorized)
-			return
+	defer lease.Done()
+	return lease.Commit(func(ctx context.Context) error {
+		if err := b.checkLink(ctx, p); err != nil {
+			return err
 		}
-		p := j.principal
-		state, err := b.cfg.Lifecycle.State(r.Context(), p.AccountID)
-		if err != nil || state.Status != accounts.StatusActive || state.CleanupPending || state.Generation != p.Generation {
-			accountError(w, accounts.ErrUnauthorized)
-			return
-		}
-		lease, err := b.cfg.Lifecycle.BeginPrincipal(r.Context(), p.AccountID, "telegram", p.Generation)
-		if err != nil {
-			accountError(w, err)
-			return
-		}
-		defer lease.Done()
-		requestCtx := context.WithValue(lease.Context(), telegramPrincipalKey{}, p)
-		principal := Principal{AccountID: p.AccountID, Scope: p.Scope}
-		requestCtx = WithPrincipal(requestCtx, principal)
-		requestCtx = context.WithValue(requestCtx, accountLeaseKey{}, &requestLease{lease: lease, lifecycle: b.cfg.Lifecycle, principal: principal, kind: "telegram"})
-		r.Header.Del("Authorization")
-		svc.Handler().ServeHTTP(w, r.WithContext(requestCtx))
+		return fn(ctx)
 	})
-	child := NewTelegramBot(o)
-	child.accountMode = true
-	return child.handle(ctx, j.msgs)
+}
+
+func (b *TelegramAccountsBot) terminal(ctx context.Context, j telegramAcceptedJob, state string) bool {
+	_, err := b.db.ExecContext(ctx, `UPDATE telegram_jobs SET delivery=?,done=?,terminal_at=?,messages=NULL,replies=NULL WHERE id=?`, state, state == "sent" || state == "cancelled", b.bot.o.Now().UnixNano(), j.id)
+	return err == nil
+}
+
+func (b *TelegramAccountsBot) completeWork(ctx context.Context, j *telegramAcceptedJob, replies []telegramReply) error {
+	raw, err := json.Marshal(replies)
+	if err != nil {
+		return err
+	}
+	_, err = b.db.ExecContext(ctx, "UPDATE telegram_jobs SET work_done=1,replies=? WHERE id=?", raw, j.id)
+	if err == nil {
+		j.workDone = true
+		j.replies = replies
+	}
+	return err
+}
+
+func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob) bool {
+	// Re-read receipts so an old in-memory job cannot repeat completed work.
+	jobs, err := b.readJobs(ctx, j.id)
+	if err != nil {
+		return false
+	}
+	if len(jobs) == 0 {
+		return true
+	}
+	j = jobs[0]
+	if !j.workDone {
+		var replies []telegramReply
+		if j.kind != "food" {
+			m := j.msgs[0]
+			text := tgUnlinked
+			if j.kind != "notice" {
+				fields := strings.Fields(m.Text)
+				cmd := TelegramCommand{UpdateID: j.updateID, UserID: m.From.ID, Name: j.kind, Link: TelegramLink{j.principal.AccountID, j.principal.LinkVersion}}
+				if j.kind == "start" && len(fields) == 2 {
+					cmd.Code = fields[1]
+				}
+				result, err := b.cfg.Links.ExecuteTelegramCommand(ctx, cmd)
+				if err != nil {
+					return false
+				}
+				switch result {
+				case "linked":
+					text = tgLinked
+				case "unlinked":
+					text = tgUnlinkedDone
+				case "invalid":
+					text = tgBadCode
+				case "stale":
+					return b.terminal(ctx, j, "cancelled")
+				default:
+					return false
+				}
+			}
+			replies = append(replies, telegramReply{Chat: m.Chat.ID, ReplyTo: m.MessageID, Text: text})
+		} else {
+			err := b.withLink(ctx, j.principal, func(context.Context) error { return nil })
+			if telegramUnauthorized(err) {
+				return b.terminal(ctx, j, "cancelled")
+			}
+			if err != nil {
+				return false
+			}
+			svc, release, err := b.cfg.Registry.Acquire(ctx, j.principal.AccountID)
+			if err != nil {
+				return false
+			}
+			defer release()
+			o := b.bot.o
+			o.AppToken = ""
+			o.Now = func() time.Time { return j.accepted }
+			o.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				p := j.principal
+				lease, err := b.cfg.Lifecycle.BeginPrincipal(r.Context(), p.AccountID, "telegram", p.Generation)
+				if err != nil {
+					accountError(w, err)
+					return
+				}
+				defer lease.Done()
+				if err = b.withLink(r.Context(), p, func(context.Context) error { return nil }); err != nil {
+					accountError(w, err)
+					return
+				}
+				requestCtx := context.WithValue(lease.Context(), telegramPrincipalKey{}, p)
+				principal := Principal{AccountID: p.AccountID, Scope: p.Scope}
+				requestCtx = WithPrincipal(requestCtx, principal)
+				requestCtx = context.WithValue(requestCtx, accountLeaseKey{}, &requestLease{lease: lease, lifecycle: b.cfg.Lifecycle, principal: principal, kind: "telegram"})
+				requestCtx = context.WithValue(requestCtx, telegramLinkCheckKey{}, func(ctx context.Context) error { return b.checkLink(ctx, p) })
+				r.Header.Del("Authorization")
+				svc.Handler().ServeHTTP(w, r.WithContext(requestCtx))
+			})
+			child := NewTelegramBot(o)
+			child.accountMode = true
+			child.outbox = &replies
+			if !child.handle(ctx, j.msgs) || ctx.Err() != nil {
+				return false
+			}
+		}
+		if err := b.completeWork(ctx, &j, replies); err != nil {
+			return false
+		}
+	}
+	return b.deliver(ctx, j)
+}
+
+// deliver records sending before I/O. An interrupted send never retries itself.
+func (b *TelegramAccountsBot) deliver(ctx context.Context, j telegramAcceptedJob) bool {
+	if j.delivery == "sending" {
+		return b.terminal(ctx, j, "uncertain")
+	}
+	for j.replyIndex < len(j.replies) {
+		send := func(ctx context.Context) error {
+			if _, err := b.db.ExecContext(ctx, "UPDATE telegram_jobs SET delivery='sending',attempts=attempts+1 WHERE id=?", j.id); err != nil {
+				return err
+			}
+			j.attempts++
+			state, wait := b.bot.deliverReply(ctx, j.replies[j.replyIndex])
+			switch state {
+			case "sent":
+				j.replyIndex++
+				j.attempts = 0
+				_, err := b.db.ExecContext(ctx, "UPDATE telegram_jobs SET delivery='pending',reply_index=?,attempts=0 WHERE id=?", j.replyIndex, j.id)
+				return err
+			case "pending":
+				if j.attempts >= 3 {
+					state = "failed"
+				} else {
+					if wait < b.bot.o.RetryWait {
+						wait = b.bot.o.RetryWait
+					}
+					_, err := b.db.ExecContext(ctx, "UPDATE telegram_jobs SET delivery='pending',retry_at=? WHERE id=?", telegramStamp(time.Now().Add(wait)), j.id)
+					if err != nil {
+						return err
+					}
+					return errTelegramDeliveryRetry
+				}
+			}
+			if !b.terminal(ctx, j, state) {
+				return errors.New("telegram accounts: delivery receipt failed")
+			}
+			return errTelegramDeliveryTerminal
+		}
+		var err error
+		if j.kind == "food" {
+			err = b.withLink(ctx, j.principal, send)
+		} else {
+			err = send(ctx)
+		}
+		if telegramUnauthorized(err) {
+			return b.terminal(ctx, j, "cancelled")
+		}
+		if errors.Is(err, errTelegramDeliveryTerminal) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return b.terminal(ctx, j, "sent")
+}
+
+var errTelegramDeliveryRetry = errors.New("telegram delivery retry")
+var errTelegramDeliveryTerminal = errors.New("telegram delivery terminal")
+
+// deliverReply retries only a definite API rejection. Transport errors are uncertain.
+func (b *TelegramBot) deliverReply(ctx context.Context, r telegramReply) (string, time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	var err error
+	if len(r.Photo) > 0 {
+		child := NewTelegramBot(b.o)
+		child.accountMode = true
+		err = child.sendPhoto(ctx, r.Chat, r.ReplyTo, r.Photo, r.Text)
+	} else {
+		text := r.Text
+		if runes := []rune(text); len(runes) > tgMaxText {
+			text = string(runes[:tgMaxText]) + " ..."
+		}
+		p := map[string]any{"chat_id": r.Chat, "text": text, "link_preview_options": map[string]any{"is_disabled": true}}
+		if r.ReplyTo != 0 {
+			p["reply_parameters"] = map[string]any{"message_id": r.ReplyTo, "allow_sending_without_reply": true}
+		}
+		err = b.call(ctx, "sendMessage", p, nil)
+	}
+	if err == nil {
+		return "sent", 0
+	}
+	var te *tgError
+	if errors.As(err, &te) {
+		if te.code == 429 || te.code >= 500 {
+			wait := 3 * time.Second
+			if te.retryAfter > 0 {
+				wait = time.Duration(te.retryAfter) * time.Second
+			}
+			return "pending", wait
+		}
+		if te.code >= 400 && te.code < 500 {
+			return "failed", 0
+		}
+	}
+	return "uncertain", 0
 }
