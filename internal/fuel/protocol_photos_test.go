@@ -3,6 +3,7 @@ package fuel
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -236,5 +237,95 @@ func TestProtocolImageDimensionAndAttachmentBounds(t *testing.T) {
 	}
 	if size > 16<<20 {
 		t.Fatal("total byte cap")
+	}
+}
+
+func TestProtocolMovedPhotoProvenance(t *testing.T) {
+	for _, withPhoto := range []bool{false, true} {
+		t.Run(fmt.Sprint(withPhoto), func(t *testing.T) {
+			h := newHarnessMode(t, true, func(o *Options) { o.StoreMode = "local"; o.Chat.OpToken = opTok })
+			h.svc.Stop()
+			red := protocolJPEG(t, color.RGBA{R: 255, A: 255}, 4, 4)
+			blue := protocolJPEG(t, color.RGBA{B: 255, A: 255}, 4, 4)
+			p1, err := h.svc.photos.save(red)
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func(photos []string) (*chatTurn, Entry) {
+				e := Entry{ID: newID("en_"), Date: h.svc.today(), EatenAt: h.clk.Now(), CreatedAt: h.clk.Now(), Intent: "log", Chat: chatAgent, Agent: agentPending, PhotoIDs: photos}
+				if err := h.svc.journal.Append(journalRec{T: "txn", Entry: &e}); err != nil {
+					t.Fatal(err)
+				}
+				return h.svc.turnOpen(e, h.clk.Now()), e
+			}
+			first, original := open([]string{p1})
+			localCheck(t, h.op("POST", "/fuel/items", first.cap, map[string]any{"client_id": "photo-rice-0001", "items": []any{food("rice", 100, 130, 3, 0.1)}}))
+			h.svc.turnClose(first)
+			original, _ = h.svc.journal.Entry(original.ID)
+			h.clk.Add(time.Minute)
+			var photos []string
+			if withPhoto {
+				p2, err := h.svc.photos.save(blue)
+				if err != nil {
+					t.Fatal(err)
+				}
+				photos = []string{p2}
+			}
+			second, mutation := open(photos)
+			if withPhoto {
+				localCheck(t, h.op("POST", "/fuel/items", second.cap, map[string]any{"client_id": "photo-toast-0001", "items": []any{food("toast", 40, 100, 3, 0.2)}}))
+			}
+			localCheck(t, h.op("POST", "/fuel/move", second.cap, map[string]any{"client_id": "photo-move-0001", "day": "yesterday", "items": original.ItemIDs}))
+			h.svc.turnClose(second)
+			r := &ProtocolServiceReader{Service: h.svc}
+			day, err := r.ProtocolDay(context.Background(), dateAdd(h.svc.today(), -1))
+			if err != nil || len(day.Items) != 1 {
+				t.Fatalf("day %+v: %v", day, err)
+			}
+			item := day.Items[0]
+			if item.EntryID != mutation.ID || item.PhotoEntryID != original.ID || strings.Join(item.PhotoIDs, ",") != p1 {
+				t.Fatalf("provenance %+v", item)
+			}
+			sels := protocolCollection([]ProtocolSelector{{Complete: true, CandidateItemIDs: []string{item.ItemID}}})
+			manifest, images, err := BuildProtocolPhotos(context.Background(), r, nil, day.Items, sels, "correct rice")
+			if err != nil || len(images) != 1 || !manifest.Complete {
+				t.Fatalf("manifest %+v: %v", manifest, err)
+			}
+			if manifest.Items[0].ID != p1 || manifest.Items[0].EntryID != original.ID || strings.Join(manifest.Items[0].CandidateItemIDs, ",") != item.ItemID {
+				t.Fatal(manifest)
+			}
+			want, _ := protocolModelJPEG(red)
+			if !bytes.Equal(images[0], want) {
+				t.Fatal("attached another meal's photo")
+			}
+		})
+	}
+}
+
+func TestProtocolMissingPhotoProvenance(t *testing.T) {
+	for _, retained := range []bool{false, true} {
+		t.Run(fmt.Sprint(retained), func(t *testing.T) {
+			f, req := protocolFixture()
+			older := protocolTestItem("old", "rice", "2026-11-25", req.Turn.EffectiveAt.Add(-time.Hour))
+			newest := protocolTestItem("new", "toast", "2026-11-25", req.Turn.EffectiveAt)
+			newest.PhotoEntryID = ""
+			if retained {
+				newest.PhotoIDs = []string{"missing-owner-photo"}
+				f.fail = ""
+			}
+			f.sets[older.PhotoEntryID] = []string{"old-photo"}
+			f.images["old-photo"] = protocolJPEG(t, color.RGBA{R: 255, A: 255}, 4, 4)
+			selectors := protocolCollection([]ProtocolSelector{{Complete: true, CandidateItemIDs: []string{newest.ItemID}}})
+			manifest, images, err := BuildProtocolPhotos(context.Background(), f, nil, []ProtocolItem{older, newest}, selectors, "that")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(images) != 0 {
+				t.Fatal("used an older meal's photos")
+			}
+			if retained && (manifest.Complete || len(manifest.Sets.Items) != 1) {
+				t.Fatal("missing provenance was not reported")
+			}
+		})
 	}
 }

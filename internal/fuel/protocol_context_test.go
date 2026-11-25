@@ -1,11 +1,14 @@
 package fuel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +69,9 @@ func (f *protocolFake) ProtocolPhoto(_ context.Context, id string) ([]byte, erro
 	f.reads = append(f.reads, id)
 	return f.images[id], nil
 }
-func (f *protocolFake) readers() ProtocolReaders { return ProtocolReaders{f, f, f, f, f, f, f, f} }
+func (f *protocolFake) readers() ProtocolReaders {
+	return ProtocolReaders{Days: f, Recent: f, Staples: f, History: f, Plans: f, Goals: f, Telegram: f, Photos: f}
+}
 func protocolFixture() (*protocolFake, ProtocolContextRequest) {
 	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	f := &protocolFake{days: map[string]ProtocolDay{}, recent: protocolCollection([]ProtocolRecent{}), staples: protocolCollection([]ProtocolStaple{}), history: protocolCollection([]ProtocolHistoryLine{}), plans: protocolCollection([]ProtocolPlan{}), telegram: protocolCollection([]ProtocolTelegramTurn{}), sets: map[string][]string{}, images: map[string][]byte{}}
@@ -143,7 +148,7 @@ func TestProtocolContextGoals(t *testing.T) {
 		{"oversize before parse", func(f *protocolFake, r *ProtocolContextRequest) { f.goals.Raw = []byte(strings.Repeat(" ", 64*1024+1)) }, true},
 		{"revision changed", func(f *protocolFake, r *ProtocolContextRequest) { r.Turn.GoalsRevision = "g2" }, true},
 		{"no inputs", func(f *protocolFake, r *ProtocolContextRequest) { f.goals.Raw = []byte(`{"schema":"fuel.goals/1"}`) }, true},
-		{"no fallback", func(f *protocolFake, r *ProtocolContextRequest) { f.goals.Legacy = nil }, true},
+		{"no targets", func(f *protocolFake, r *ProtocolContextRequest) { f.goals.Legacy = nil; f.goals.Revision = "" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, req := protocolFixture()
@@ -410,6 +415,12 @@ func TestProtocolRealService(t *testing.T) {
 			r := &ProtocolServiceReader{Service: h.svc}
 			before := len(h.svc.journal.Ops())
 			out, err := BuildProtocolContext(context.Background(), r.Readers(), req)
+			if mode != "local" {
+				if err == nil {
+					t.Fatal("remote reads cannot supply one snapshot")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -457,6 +468,7 @@ func TestProtocolReaderDoesNotMutateSources(t *testing.T) {
 	req.Message.Text = "rice"
 	a := protocolTestItem("v:imported", "rice", "2026-11-25", req.Turn.EffectiveAt)
 	a.EntryID = "imported_entry"
+	a.PhotoEntryID = "imported_entry"
 	b := protocolTestItem("b", "beans", "2026-11-25", req.Turn.EffectiveAt.Add(-time.Hour))
 	f.days[a.RecordDate] = ProtocolDay{Date: a.RecordDate, ProtocolCollection: protocolCollection([]ProtocolItem{a, b})}
 	f.recent.Items = []ProtocolRecent{{Key: "b", Version: "v", SourceItemID: "b", Item: b, LastUse: a.EatenAt}, {Key: "a", Version: "v", SourceItemID: "a", Item: a, LastUse: b.EatenAt}}
@@ -553,7 +565,7 @@ func TestProtocolServiceGoalsAndReads(t *testing.T) {
 	}
 	doc := goals.Doc{Schema: goals.Schema, TZ: "Europe/Zurich", Energy: &goals.Energy{Mode: "baseline_plus_workouts", BaselineKcal: protocolNumber(2000)}, Metrics: []goals.Metric{{ID: "x_servings", Label: "Servings", Unit: "servings", Describe: "Servings"}}, Targets: []goals.Target{{Metric: "protein_g", Kind: "floor", Value: goals.Value{PerKg: protocolNumber(2)}}, {Metric: "x_servings", Kind: "cap", Value: goals.Value{Abs: protocolNumber(10)}}}}
 	raw, _ := json.Marshal(doc)
-	if err = os.WriteFile(h.svc.o.StateDir+"/goals.json", raw, 0600); err != nil {
+	if _, err = h.svc.consumerPutGoals(httptest.NewRequest("PUT", "/fuel/goals", nil), db, append(append([]byte(`{"base_revision":null,"goals":`), raw...), '}')); err != nil {
 		t.Fatal(err)
 	}
 	_, req := protocolFixture()
@@ -669,5 +681,217 @@ func TestProtocolTargetsReloadHasNoServiceSideEffects(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("did not read changed targets")
+	}
+}
+
+func TestProtocolConsumerGoalsAuthority(t *testing.T) {
+	for _, phase := range []string{"missing", "active", "omitted", "deleted", "restart", "legacy"} {
+		t.Run(phase, func(t *testing.T) {
+			h := newLocalHarness(t, func(o *Options) { o.Consumer = phase != "legacy" })
+			if err := os.WriteFile(h.svc.o.StateDir+"/goals.json", []byte(`{"schema":"fuel.goals/1","targets":[{"metric":"protein_g","kind":"floor","value":{"abs":1}}]}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var rev *string
+			if phase != "missing" && phase != "legacy" {
+				put := c7PutGoals(t, h, `{ "schema":"fuel.goals/1", "metrics":[{"id":"x_nuts","label":"Nuts","unit":"g","describe":"All nuts"}], "targets":[{"metric":"x_nuts","kind":"floor","value":{"abs":10}}] }`, nil, 200)
+				rev = put.Revision
+				if phase == "omitted" || phase == "restart" {
+					rev = c7PutGoals(t, h, `{"schema":"fuel.goals/1"}`, rev, 200).Revision
+				}
+				if phase == "deleted" {
+					b, _ := json.Marshal(rev)
+					c7Request(t, h, "DELETE", "/fuel/goals", `{"base_revision":`+string(b)+`}`, 200)
+					rev = nil
+				}
+				if phase == "restart" {
+					h.restart()
+					h.svc.Stop()
+				}
+			}
+			r := &ProtocolServiceReader{Service: h.svc}
+			_, req := protocolFixture()
+			req.Turn.EffectiveAt, req.Turn.ReceivedAt = h.clk.Now(), h.clk.Now()
+			out, err := BuildProtocolContext(context.Background(), r.Readers(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := out.Context.Goals
+			if phase == "legacy" {
+				if !g.Legacy || g.LegacyTargets == nil || g.Document != nil {
+					t.Fatal(g)
+				}
+				return
+			}
+			get := decode[c7GoalsResponse](t, c7Request(t, h, "GET", "/fuel/goals", "", 200))
+			if g.Legacy || g.LegacyTargets != nil {
+				t.Fatal("consumer inherited legacy targets")
+			}
+			if rev == nil {
+				if g.Revision != "" || out.Context.Turn.GoalsRevision != "" || g.Document != nil || g.Result != nil || !g.RequiresSetup || get.Revision != nil {
+					t.Fatalf("targets survived deletion: %+v", g)
+				}
+			} else if g.Revision != *rev || get.Revision == nil || g.Revision != *get.Revision {
+				t.Fatalf("revision mismatch %+v", g)
+			}
+			if phase == "missing" {
+				if len(g.Metrics) != 0 {
+					t.Fatal(g.Metrics)
+				}
+			} else {
+				if len(g.Metrics) != 1 || g.Metrics[0].ID != "x_nuts" || g.Metrics[0].Unit != "g" || g.Metrics[0].Describe != "All nuts" || g.Metrics[0].Active != (phase == "active") {
+					t.Fatal(g.Metrics)
+				}
+				if phase == "active" && g.Metrics[0].Label != "Nuts" {
+					t.Fatal(g.Metrics)
+				}
+			}
+		})
+	}
+}
+
+type protocolGoalsBetweenReads struct {
+	ProtocolGoalsReader
+	write func()
+}
+
+func (r protocolGoalsBetweenReads) ProtocolGoals(ctx context.Context, date string) (ProtocolGoalsData, error) {
+	data, err := r.ProtocolGoalsReader.ProtocolGoals(ctx, date)
+	if err == nil {
+		r.write()
+	}
+	return data, err
+}
+
+func TestProtocolOneSnapshot(t *testing.T) {
+	for _, mutation := range []string{"food", "goals", "weight", "workout", "staples", "photos", "plans"} {
+		t.Run(mutation, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			rev := c7PutGoals(t, h, `{"schema":"fuel.goals/1","targets":[{"metric":"protein_g","kind":"floor","value":{"abs":100}}]}`, nil, 200).Revision
+			_, req := protocolFixture()
+			req.Turn.EffectiveAt, req.Turn.ReceivedAt = h.clk.Now(), h.clk.Now()
+			var photoID string
+			if mutation == "photos" {
+				body, contentType := multipartBody(t, map[string]string{"client_id": "snapshot-photo-001"}, []filePart{{"image", "rice.jpg", "image/jpeg", testJPEG(4, 4)}})
+				response := h.do("POST", "/fuel/log", body, contentType)
+				localCheck(t, response)
+				entry := decode[LogResponse](t, response)
+				stored, ok := h.svc.journal.Entry(entry.EntryID)
+				if !ok || len(stored.PhotoIDs) != 1 {
+					t.Fatal(entry)
+				}
+				photoID = stored.PhotoIDs[0]
+				req.Message.Text = "skyr"
+			}
+			r := (&ProtocolServiceReader{Service: h.svc, Plans: ProtocolPlanStore{Store: h.svc.local.db}}).Readers()
+			base, err := BuildProtocolContext(context.Background(), r, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			capture := r.Snapshot
+			r.Snapshot = func(ctx context.Context, requested ProtocolReaders) (ProtocolReaders, func(), error) {
+				frozen, close, err := capture(ctx, requested)
+				if err == nil {
+					frozen.Goals = protocolGoalsBetweenReads{frozen.Goals, func() {
+						done := make(chan error, 1)
+						go func() {
+							var e error
+							switch mutation {
+							case "food":
+								rec := h.logText("snapshot-write-001", "skyr and walnuts")
+								if rec.Code != 200 {
+									e = fmt.Errorf("food: %s", rec.Body)
+								}
+							case "goals":
+								e = h.svc.local.db.SetLocalMeta(ctx, consumerGoalsKey, `{"schema":"fuel.goals/1"}`)
+							case "staples":
+								h.svc.mu.Lock()
+								h.svc.staples = append(h.svc.staples, Staple{Key: "snapshot-staple", DefaultG: 100})
+								h.svc.mu.Unlock()
+							case "photos":
+								h.svc.photos.remove([]string{photoID})
+							case "plans":
+								items, _ := json.Marshal([]turnproto.Food{executorFood("snapshot-food")})
+								e = h.svc.local.db.CreatePlan(ctx, sqlstore.Plan{ID: "snapshot-plan", Version: protocolHash(json.RawMessage(items)), Items: items, Metadata: json.RawMessage(`{"schema":"fuel.turn.plan/1","source_message":"a meal"}`), Consumable: true, CreatedAt: h.clk.Now()})
+							case "weight":
+								_, e = h.svc.local.db.UpsertWeight(ctx, sqlstore.Weight{ID: "snapshot-weight", RecordDate: h.svc.today(), Kg: 80, Source: "api", CreatedAt: h.clk.Now()})
+							case "workout":
+								_, e = h.svc.local.db.UpsertWorkout(ctx, sqlstore.Workout{ID: "snapshot-workout", RecordDate: h.svc.today(), Kcal: 300, Minutes: 40, Source: "api", CreatedAt: h.clk.Now()})
+							}
+							done <- e
+						}()
+						if e := <-done; e != nil {
+							t.Fatal(e)
+						}
+					}}
+				}
+				return frozen, close, err
+			}
+			out, err := BuildProtocolContext(context.Background(), r, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(base.JSON, out.JSON) || out.Context.Goals.Revision != *rev || !reflect.DeepEqual(base.Images, out.Images) {
+				t.Fatalf("mixed snapshot after %s", mutation)
+			}
+			r.Snapshot = capture
+			next, err := BuildProtocolContext(context.Background(), r, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(base.JSON, next.JSON) {
+				t.Fatalf("writer had no visible effect: %s", mutation)
+			}
+		})
+	}
+}
+
+func TestProtocolRegistryMustAgreeWithGoals(t *testing.T) {
+	for _, state := range []string{"missing", "unit conflict", "meaning conflict", "matching"} {
+		t.Run(state, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			ctx := context.Background()
+			if state != "missing" {
+				unit, meaning := "g", "Nuts"
+				if state == "unit conflict" {
+					unit = "mg"
+				}
+				if state == "meaning conflict" {
+					meaning = "Seeds"
+				}
+				_, err := h.svc.local.db.RegisterMetric(ctx, sqlstore.MetricDefinition{ID: "x_nuts", Unit: unit, Describe: meaning, FirstSeen: h.clk.Now()})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.svc.local.db.SetLocalMeta(ctx, consumerGoalsKey, `{"schema":"fuel.goals/1","metrics":[{"id":"x_nuts","label":"Nuts","unit":"g","describe":"Nuts"}]}`); err != nil {
+				t.Fatal(err)
+			}
+			_, err := (&ProtocolServiceReader{Service: h.svc}).ProtocolGoals(ctx, h.svc.today())
+			if (err == nil) != (state == "matching") {
+				t.Fatalf("%s: %v", state, err)
+			}
+		})
+	}
+}
+
+func TestProtocolRecentUsesAcceptedTimezone(t *testing.T) {
+	for _, raw := range []string{"", `{"schema":"fuel.goals/1"}`, `{"schema":"fuel.goals/1","tz":"Europe/Zurich"}`} {
+		t.Run(raw, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			h.clk.Set(time.Date(2026, 10, 1, 23, 30, 0, 0, time.UTC))
+			if raw != "" {
+				c7PutGoals(t, h, raw, nil, 200)
+			}
+			localCheck(t, h.logText("snapshot-midnight-001", "skyr and walnuts"))
+			_, req := protocolFixture()
+			req.Turn.ReceivedAt, req.Turn.EffectiveAt = h.clk.Now(), h.clk.Now()
+			out, err := BuildProtocolContext(context.Background(), (&ProtocolServiceReader{Service: h.svc}).Readers(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Context.Turn.Date != "2026-10-02" || len(out.Context.Recent.Items) != 2 {
+				t.Fatalf("date=%s recent=%+v", out.Context.Turn.Date, out.Context.Recent)
+			}
+		})
 	}
 }

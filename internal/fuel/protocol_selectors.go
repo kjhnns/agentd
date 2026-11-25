@@ -23,6 +23,7 @@ type ProtocolSelectorQuery struct {
 	Time           string
 	Order          string // first, last, or newest_entry
 	UnresolvedDate bool
+	Unresolved     bool
 }
 type ProtocolSelector struct {
 	SelectorID       string   `json:"selector_id"`
@@ -57,6 +58,9 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 			return out, errors.New("protocol: first/last requires a named set")
 		}
 		rules := []string{}
+		if q.Unresolved {
+			rules = append(rules, "unresolved")
+		}
 		if q.ItemID != "" {
 			rules = append(rules, "explicit_item")
 		}
@@ -136,7 +140,7 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 			}
 		}
 		sort.Strings(ids)
-		sel := ProtocolSelector{TextSpan: q.TextSpan, Rule: strings.Join(rules, "&"), CandidateItemIDs: ids, Complete: complete && !q.UnresolvedDate}
+		sel := ProtocolSelector{TextSpan: q.TextSpan, Rule: strings.Join(rules, "&"), CandidateItemIDs: ids, Complete: complete && !q.UnresolvedDate && !q.Unresolved}
 		sel.SelectorID = "sel_" + protocolHash(struct {
 			Q   ProtocolSelectorQuery
 			IDs []string
@@ -196,12 +200,12 @@ func protocolDates(text string, at time.Time, loc *time.Location) []string {
 	for _, d := range protocolISODateRE.FindAllString(text, -1) {
 		add(d)
 	}
-	if protocolPhrase(text, "today") {
+	if protocolPhrase(text, "today") || protocolPhrase(text, "heute") {
 		add(at.Format("2006-01-02"))
 	}
 	if protocolPhrase(text, "day before yesterday") {
 		add(at.AddDate(0, 0, -2).Format("2006-01-02"))
-	} else if protocolPhrase(text, "yesterday") {
+	} else if protocolPhrase(text, "yesterday") || protocolPhrase(text, "gestern") {
 		add(at.AddDate(0, 0, -1).Format("2006-01-02"))
 	}
 	if protocolPhrase(text, "tomorrow") {
@@ -277,6 +281,18 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 				}
 			}
 		}
+		// Several constraints need clarification before any target is authorized.
+		amounts := regexp.MustCompile(`(?i)[0-9]+(?:[.,][0-9]+)?\s*(?:g|ml|x)\b`).FindAllString(sourceText, -1)
+		alternative := protocolPhrase(clause, "or") || protocolPhrase(clause, "oder")
+		several := protocolPhrase(clause, "and") || protocolPhrase(clause, "und")
+		if alternative || several || len(amounts) > 1 || len(filtered) > 1 || len(explicit) > 1 || len(dates) > 1 || len(protocolClockRE.FindAllString(sourceText, -1)) > 1 {
+			q := ProtocolSelectorQuery{TextSpan: clause, Unresolved: true}
+			if len(filtered) == 1 {
+				q.Name = filtered[0]
+			}
+			out = append(out, q)
+			continue
+		}
 		if len(explicit) > 0 {
 			sort.Strings(explicit)
 			for _, id := range explicit {
@@ -321,6 +337,9 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 		if len(filtered) == 0 && protocolDeictic(clause) {
 			out = append(out, ProtocolSelectorQuery{TextSpan: clause, Date: date, Time: clock, Order: "newest_entry", UnresolvedDate: unresolvedDate})
 		}
+	}
+	if len(out) > 1 {
+		return []ProtocolSelectorQuery{{TextSpan: text, Unresolved: true}}
 	}
 	return out
 }

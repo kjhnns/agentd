@@ -76,16 +76,16 @@ func BuildProtocolPhotos(ctx context.Context, r ProtocolPhotoReader, current []P
 			continue
 		}
 		it, ok := byID[id]
-		if !ok || it.EntryID == "" {
+		if !ok || (it.PhotoEntryID == "" && len(it.PhotoIDs) == 0) {
 			continue
 		}
 		priority := 0
 		if s.Rule == "newest_entry" {
 			priority = 1
 		}
-		old, exists := selected[it.EntryID]
+		old, exists := selected[it.PhotoEntryID]
 		if !exists || priority < old.priority {
-			selected[it.EntryID] = candidate{it.EntryID, it.CreatedAt, priority}
+			selected[it.PhotoEntryID] = candidate{it.PhotoEntryID, it.CreatedAt, priority}
 		}
 	}
 	if protocolDeictic(text) {
@@ -96,9 +96,9 @@ func BuildProtocolPhotos(ctx context.Context, r ProtocolPhotoReader, current []P
 			}
 		}
 		for _, it := range items {
-			if it.Kind == "food" && it.EntryID != "" && it.CreatedAt.Equal(newest) {
-				if _, ok := selected[it.EntryID]; !ok {
-					selected[it.EntryID] = candidate{it.EntryID, it.CreatedAt, 1}
+			if it.Kind == "food" && it.PhotoEntryID != "" && it.CreatedAt.Equal(newest) {
+				if _, ok := selected[it.PhotoEntryID]; !ok {
+					selected[it.PhotoEntryID] = candidate{it.PhotoEntryID, it.CreatedAt, 1}
 				}
 			}
 		}
@@ -194,7 +194,7 @@ func BuildProtocolPhotos(ctx context.Context, r ProtocolPhotoReader, current []P
 		}
 		candidateIDs := []string{}
 		for _, it := range items {
-			if it.EntryID == entry {
+			if it.PhotoEntryID == entry {
 				candidateIDs = append(candidateIDs, it.ItemID)
 			}
 		}
@@ -290,4 +290,19 @@ func (r *ProtocolServiceReader) ProtocolPhoto(ctx context.Context, id string) ([
 	}
 	// Existing store metadata resolves the path. No caller path reaches the file read.
 	return os.ReadFile(path)
+}
+
+// protocolPhotoOwner follows retained photo IDs to their original complete set.
+func (r *ProtocolServiceReader) protocolPhotoOwner(ids []string) string {
+	var owner Entry
+	for _, e := range r.Service.journal.Entries() {
+		matches := len(ids) > 0
+		for _, id := range ids {
+			matches = matches && protocolContains(e.PhotoIDs, id)
+		}
+		if matches && (owner.ID == "" || e.CreatedAt.Before(owner.CreatedAt) || (e.CreatedAt.Equal(owner.CreatedAt) && e.ID < owner.ID)) {
+			owner = e
+		}
+	}
+	return owner.ID
 }
