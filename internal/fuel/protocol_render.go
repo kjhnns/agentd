@@ -50,7 +50,7 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 	}
 	optional, widgets := r.optional()
-	compact := receipt.Execution != nil && receipt.Execution.Profile == "compact/2"
+	compact := receipt.Execution != nil && (receipt.Execution.Profile == "compact/2" || receipt.Execution.Profile == "compact/3")
 	if compact && len(receipt.Plans) > 0 {
 		optional = nil
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -167,11 +168,15 @@ func protocolRequestHash(r ProtocolExecuteRequest) string {
 	}{r.Context.Message, r.Context.Turn.Mode, r.Context.Turn.Via, effective, photos, r.Context.Dates, r.Context.SelectedItemIDs, r.Context.SelectedRecentKeys, r.Context.SelectedPlanID, r.Context.PlanReference, r.Context.Selectors})
 }
 
-// Execute admits and executes at most one model attempt. Nothing calls it by default.
+// Execute admits one turn and permits one repair attempt.
 // The Service and Store must share one authoritative local database and one owner.
 // Every writer must join the lifecycle barrier before enabling account traffic.
 func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteRequest) (ProtocolResult, error) {
-	ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now()})
+	profile := "compact/2"
+	if protocolOptimized(e.Transport) {
+		profile = "compact/3"
+	}
+	ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now(), profile: profile})
 	if e.Service == nil || e.Service.local == nil || e.Store == nil || e.Transport == nil || req.ClientID == "" {
 		return ProtocolResult{}, errors.New("protocol: local service, consumer store, transport and client id required")
 	}
@@ -312,7 +317,9 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	var issues []turnproto.Issue
 	decode := turnproto.Decode
 	if protocolOptimized(e.Transport) {
-		decode = turnproto.DecodeProvider
+		decode = func(raw []byte, profile turnproto.Profile, ids []string) (turnproto.Answer, error) {
+			return turnproto.DecodeProviderAt(raw, profile, ids, turnproto.When{Date: built.Context.Turn.Date})
+		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if duplicate {
@@ -326,6 +333,15 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			raw, usage, err = e.Transport.Call(ctx, providerRequest)
 			protocolRecordUsage(ctx, usage, time.Since(start))
 			ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock).raw = append([]byte(nil), raw...)
+			if s.o.ProtocolDebugAll && len(raw) > 0 {
+				name := turn.ID
+				if attempt > 0 {
+					name += fmt.Sprintf("-repair-%d", attempt)
+				}
+				if er := protocolSaveAnswer(s.o.ProtocolDebugDir, name, raw); er != nil {
+					log.Printf("fuel: could not save protocol model answer: %v", er)
+				}
+			}
 			if err != nil {
 				return e.fail(ctx, turn, "transport", nil, err)
 			}
@@ -473,22 +489,14 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 		issues = append(issues, turnproto.Issue{Code: "storage", Message: cause.Error()})
 	}
 	f := ProtocolFailure{Code: code, Issues: issues, Execution: protocolExecution(ctx)}
-	if dir := e.Service.o.ProtocolDebugDir; dir != "" {
+	if !e.Service.o.ProtocolDebugAll {
 		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok && len(clock.raw) > 0 {
-			er := os.MkdirAll(dir, 0700)
-			if er == nil {
-				var file *os.File
-				file, er = os.OpenFile(filepath.Join(dir, t.ID+".json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-				if er == nil {
-					_, er = file.Write(clock.raw)
-					er = errors.Join(er, file.Close())
-				}
-			}
-			if er != nil {
+			if er := protocolSaveAnswer(e.Service.o.ProtocolDebugDir, t.ID, clock.raw); er != nil {
 				f.Issues = append(f.Issues, turnproto.Issue{Path: "debug", Code: "debug_write", Message: "could not save model answer"})
 			}
 		}
 	}
+
 	raw, _ := json.Marshal(f)
 	var saved sqlstore.Turn
 	// Failure persistence may outlive a cancelled model, but still needs the lease.
@@ -777,7 +785,8 @@ func protocolAssociation(a *turnproto.Association, spreads map[string]string) Sp
 }
 
 func protocolEffectiveFood(g *group, want turnproto.Food) turnproto.Food {
-	got := want
+	var got turnproto.Food
+	_ = protocolCopyJSON(want, &got)
 	got.Item = protocolGroupName(g)
 	m := g.c.effective()
 	base, _, _ := groupBase(g)
@@ -1111,11 +1120,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					if err := protocolRejectUnstoredMetrics(m.Before.Food, "revised"); err != nil {
 						return fail(err)
 					}
-					var revised ModelRevised
-					if err := protocolCopyJSON(m.After.Food, &revised); err != nil {
-						return fail(err)
-					}
-					op = s.reviseItemMetrics(it, g, itemMetricRevised{ModelRevised: revised, ItemMetrics: protocolFoodMetrics(m.After.Food)})
+					op = s.protocolRevision(it, g, m.After.Food)
 				} else {
 					tgt := protocolMutationTarget(m)
 					var ae *apiError
@@ -1429,6 +1434,16 @@ func protocolMutationTarget(m *turnproto.MutationWrite) FixTarget {
 	case "volume_ml", "volume_ml_delta":
 		return FixTarget{VolumeML: m.After.Food.VolumeML}
 	default:
+		// Express increases as absolute base amounts in the existing stored format.
+		// Keep the unrounded product so nutrient scaling uses the simulated share.
+		if m.After.Share > 1 {
+			if base := m.Before.Base.PortionG; base != nil && *base > 0 {
+				return FixTarget{PortionG: protocolFloat(*base * m.After.Share)}
+			}
+			if base := m.Before.Base.VolumeML; base != nil && *base > 0 {
+				return FixTarget{VolumeML: protocolFloat(*base * m.After.Share)}
+			}
+		}
 		return FixTarget{Share: &m.After.Share}
 	}
 }
@@ -1538,4 +1553,80 @@ func protocolTurnExecutor(s *Service) (*ProtocolExecutor, error) {
 		return s.commitStore(ctx, func(context.Context) error { return fn() })
 	}
 	return e, nil
+}
+
+// protocolSaveAnswer stores only provider output, never context or photos.
+func protocolSaveAnswer(dir, id string, raw []byte) error {
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(filepath.Join(dir, id+".json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(raw)
+	return errors.Join(err, file.Close())
+}
+
+// protocolRevision writes the simulated values using existing revision metadata.
+func (s *Service) protocolRevision(it Item, g *group, food turnproto.Food) *Op {
+	before := protocolEffectiveFood(g, food)
+	base, bp, _ := groupBase(g)
+	if protocolSameFood(before, food) && protocolGroupShare(g, base) == 1 {
+		return nil
+	}
+	var data map[string]any
+	_ = protocolCopyJSON(food, &data)
+	after, current := macrosFromData(data), g.c.effective()
+	var delta Macros
+	for i, value := range delta.fields() {
+		old, next := current.Get(AllKeys[i]), after.Get(AllKeys[i])
+		if old.OK && next.OK {
+			*value = known(next.V - old.V)
+		}
+	}
+	op := s.newCorrectionOp(it, requiredKnown(delta), "revise", nil)
+	portion, _ := amountsAfter(g, current, base)
+	if portion == nil {
+		portion = bp
+	}
+	from, to := valuesOf(current, portion), valuesOf(after, food.PortionG)
+	ls := reduceLevers(g)
+	from.Levers = ls.amount.asMap()
+	var levers Levers
+	_ = protocolCopyJSON(food.Levers, &levers)
+	to.Levers = levers.vals().asMap()
+	if levers.BrewMethod != nil {
+		to.BrewMethod = *levers.BrewMethod
+		op.Data["brew_method"] = *levers.BrewMethod
+	}
+	var leverDelta leverVals
+	for i, next := range levers.vals() {
+		if next.OK {
+			leverDelta[i] = known(next.V - ls.amount[i].V)
+		}
+	}
+	leverDelta.putInto(op.Data)
+	fromValues, toValues := map[string]any{}, map[string]any{}
+	_ = protocolCopyJSON(from, &fromValues)
+	_ = protocolCopyJSON(to, &toValues)
+	beforeMetrics, afterMetrics := protocolFoodMetrics(before), protocolFoodMetrics(food)
+	beforeMetrics.putInto(fromValues)
+	afterMetrics.putInto(toValues)
+	protocolMetricDelta(beforeMetrics, afterMetrics).putInto(op.Data)
+	meta := map[string]any{"from": fromValues, "to": toValues, "reason": "restated by the user", "by": "user", "item": food.Item}
+	if current.VolumeML.OK || current.CaffeineMG.OK || current.AlcoholG.OK || after.VolumeML.OK || after.CaffeineMG.OK || after.AlcoholG.OK {
+		meta["intake"] = recalIntake{VolumeML: food.VolumeML, CaffeineMG: food.CaffeineMG, AlcoholG: food.AlcoholG}
+	}
+	op.Data["recalibrated"], op.Data["share_after"] = meta, 1.0
+	if food.PortionG != nil {
+		op.Data["portion_g_after"] = *food.PortionG
+	}
+	if food.VolumeML != nil {
+		op.Data["volume_ml_after"] = *food.VolumeML
+	}
+	return &op
 }

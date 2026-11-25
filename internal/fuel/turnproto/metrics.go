@@ -20,7 +20,11 @@ func val(p *float64) float64 {
 	}
 	return *p
 }
-func round(v float64) float64 { return math.Round(v*10) / 10 }
+
+// round matches the stored tenth format at binary floating-point ties.
+func round(v float64) float64 {
+	return math.Copysign(math.Floor(math.Abs(v)*10+0.5+1e-9)/10, v)
+}
 func finite(v float64) bool   { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 func NameKey(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
 func activeIDs(c Context) []string {

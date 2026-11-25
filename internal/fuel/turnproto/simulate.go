@@ -270,12 +270,19 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					}
 				}
 				if normalize {
+					// Omitted legacy tags retain the stored values during a full revision.
+					if f.Levers == nil {
+						f.Levers = clone(it.Food.Levers)
+					}
 					f, err = normalizedFood(f, c)
 					if err != nil {
 						return fail(o.OpID, err)
 					}
 					p.Change.Revised = &f
 					n.operations[oi].Payload = p
+				}
+				if err := revisionRepresentable(it.Food, f); err != nil {
+					return fail(o.OpID, err)
 				}
 				if why := plausibility(f); why != "" {
 					return fail(o.OpID, issue("change", "implausible", why))
@@ -518,6 +525,29 @@ func checkDuplicates(items []Item, w When, e DuplicateEvidence, c Context, writt
 	}
 	if e.QuestionID != nil && (*e.QuestionID == "" || *e.QuestionID != c.PendingQuestionID) {
 		return issue("duplicate.question_id", "duplicate", "duplicate question is missing or expired")
+	}
+	return nil
+}
+
+// revisionRepresentable refuses values the additive row reducer cannot restore.
+func revisionRepresentable(before, after Food) error {
+	for _, pair := range [][2]*float64{{before.NetCarbsG, after.NetCarbsG}, {before.FiberG, after.FiberG}, {before.VolumeML, after.VolumeML}, {before.CaffeineMG, after.CaffeineMG}, {before.AlcoholG, after.AlcoholG}} {
+		if pair[0] == nil && pair[1] != nil {
+			return issue("change", "representation", "an unknown stored nutrient cannot become known in a revision")
+		}
+	}
+	if before.PortionG != nil && after.PortionG == nil {
+		return issue("change", "representation", "a revision cannot erase its stored weight base")
+	}
+	// Legacy lever bases fall back to the original tag when a revision omits it.
+	old, next := leverPointers(before.Levers), leverPointers(after.Levers)
+	for i, value := range old {
+		if *value != nil && (len(next) == 0 || *next[i] == nil) {
+			return issue("change", "representation", "a revision cannot erase its stored lever base")
+		}
+	}
+	if before.Levers != nil && before.Levers.BrewMethod != nil && (after.Levers == nil || after.Levers.BrewMethod == nil) {
+		return issue("change", "representation", "a revision cannot erase its stored brewing method")
 	}
 	return nil
 }

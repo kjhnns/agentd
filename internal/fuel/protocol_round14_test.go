@@ -80,6 +80,9 @@ func TestProtocolRound14StableProviderPrefix(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				req.Turn.ContextID = fmt.Sprint("ctx", i)
 				req.Message.Text = fmt.Sprint("food", i)
+				if i == 1 {
+					req.CurrentPhotos = []ProtocolCurrentPhoto{{ID: "current", Bytes: testJPEG(8, 8)}}
+				}
 				req.Turn.ReceivedAt = req.Turn.ReceivedAt.Add(time.Minute)
 				built := protocolBuildTest(t, f, req)
 				r, err := protocolProviderRequest(req, built, ids, []string{"low", "medium"}[i])
@@ -99,7 +102,10 @@ func TestProtocolRound14StableProviderPrefix(t *testing.T) {
 			if !bytes.Contains(bodies[0][:a], []byte(`"response_format"`)) || !bytes.Contains(bodies[0][:a], []byte(`"role":"system"`)) {
 				t.Fatal("stable parts follow volatile data")
 			}
-			t.Logf("identical provider prefix: %d bytes", a)
+			if bytes.Contains(bodies[0], []byte("image_url")) || !bytes.Contains(bodies[1][b:], []byte("image_url")) {
+				t.Fatal("photo must follow stable prefix")
+			}
+			t.Logf("identical text/photo provider prefix: %d bytes", a)
 		})
 	}
 }
