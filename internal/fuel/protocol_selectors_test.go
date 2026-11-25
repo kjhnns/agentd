@@ -1,9 +1,14 @@
 package fuel
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 func protocolNumber(n float64) *float64 { return &n }
@@ -229,6 +234,205 @@ func TestProtocolUnresolvedDatesCannotSelect(t *testing.T) {
 			}
 			if _, ok := s.Items[0].AuthorizedItem(); ok {
 				t.Fatal("unresolved date authorized a target")
+			}
+		})
+	}
+}
+
+func TestProtocolLocaleAmounts(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		text   string
+		value  float64
+		volume bool
+		valid  bool
+	}{
+		{"remove 12,5 g rice", 12.5, false, true},
+		{"entferne 12,5 g Reis", 12.5, false, true},
+		{"remove 12.5 g rice", 12.5, false, true},
+		{"entferne 12.5 g Reis", 12.5, false, true},
+		{"remove 0,5 l rice", 500, true, true},
+		{"entferne 0,5 l Reis", 500, true, true},
+		{"remove 0.5 l rice", 500, true, true},
+		{"entferne 0.5 l Reis", 500, true, true},
+		{"remove 1.250,5 g rice", 1250.5, false, true},
+		{"entferne 1.250,5 g Reis", 1250.5, false, true},
+		{"remove 1,250.5 g rice", 1250.5, false, true},
+		{"entferne 1,250.5 g Reis", 1250.5, false, true},
+		{"remove 1,5 g rice", 1.5, false, true},
+		{"entferne 1,5g Reis", 1.5, false, true},
+		{"remove 1,250 g rice", 1250, false, false},
+		{"entferne 1.250 g Reis", 1250, false, false},
+		{"remove 1,25.5 g rice", 5, false, false},
+		{"entferne 1.25,5 g Reis", 5, false, false},
+		{"remove 1,,5 g rice", 5, false, false},
+		{"entferne 1..5 g Reis", 5, false, false},
+		{"remove -1,5 g rice", 5, false, false},
+		{"entferne +1,5 g Reis", 5, false, false},
+		{"remove 1/5 g rice", 5, false, false},
+		{"entferne .5 g Reis", 5, false, false},
+		{"remove 5, g rice", 5, false, false},
+		{"entferne 5 mg Reis", 5, false, false},
+		{"entferne 1'250,5 g Reis", 250.5, false, false},
+		{"remove 1 250,5 g rice", 250.5, false, false},
+		{"remove 5 g toast, rice", 5, false, false},
+		{"entferne 5 g Toast, Reis", 5, false, false},
+		{"remove 0,5 l toast, rice", 500, true, false},
+		{"entferne 0,5 l Toast, Reis", 500, true, false},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			wanted := protocolTestItem("wanted", "rice", "2026-11-25", at)
+			wanted.Aliases = []string{"Reis"}
+			decoy := wanted
+			decoy.ItemID = "decoy"
+			wanted.Effective.PortionG, decoy.Effective.PortionG = protocolNumber(tc.value), protocolNumber(5)
+			if tc.volume {
+				wanted.Effective.VolumeML, decoy.Effective.VolumeML = protocolNumber(tc.value), protocolNumber(5)
+			}
+			for _, items := range [][]ProtocolItem{{wanted, decoy}, {decoy}} {
+				qs := ProtocolTextSelectors(tc.text, items, at, time.UTC)
+				sels, err := BuildProtocolSelectors(items, qs, true, time.UTC)
+				if err != nil || len(sels.Items) != 1 {
+					t.Fatalf("selectors %+v: %v", sels, err)
+				}
+				id, authorized := sels.Items[0].AuthorizedItem()
+				if tc.valid && len(items) == 2 {
+					if !authorized || id != "wanted" {
+						t.Fatalf("wrong amount: %+v", sels.Items[0])
+					}
+				} else if authorized || !tc.valid && sels.Items[0].Complete {
+					t.Fatalf("ambiguous amount authorized: %+v", sels.Items[0])
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolAmbiguousSelectorWording(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	rice := protocolTestItem("it_12345678", "rice", "2026-11-25", at)
+	rice.Aliases = []string{"Reis"}
+	pudding := protocolTestItem("pudding", "rice pudding", "2026-11-25", at)
+	for _, tc := range []struct {
+		text string
+		want string
+	}{
+		{"remove first rice", rice.ItemID}, {"remove last rice", rice.ItemID},
+		{"remove second rice", ""}, {"remove third rice", ""},
+		{"remove the 2nd rice", ""}, {"remove 2 rice", ""},
+		{"remove the first serving of rice", ""}, {"remove rice first", ""},
+		{"entferne den zweiten Reis", ""}, {"entferne den 2. Reis", ""},
+		{"remove both rice", ""}, {"remove all rice", ""},
+		{"entferne beide Reis", ""}, {"entferne allen Reis", ""},
+		{"remove not the rice", ""}, {"do not remove rice", ""},
+		{"don't remove rice", ""}, {"remove everything except rice", ""},
+		{"entferne nicht den Reis", ""}, {"entferne keinen Reis", ""},
+		{"remove rice pudding", pudding.ItemID},
+		{"remove rice, rice pudding", ""}, {"remove rice pudding, rice", ""},
+		{"remove brown rice", ""}, {"remove rice cakes", ""},
+		{"remove rice pudding rice pudding", ""},
+		{"remove 100 g toast, rice", ""},
+		{"remove 200 g rice item it_12345678", ""},
+		{"remove not item it_12345678", ""},
+		{"remove both item it_12345678", ""},
+		{"remove the 2nd item it_12345678", ""},
+		{"remove first item it_12345678", ""},
+		{"remove last item it_12345678", ""},
+		{"remove newest item it_12345678", ""},
+		{"remove 200 g item it_12345678", ""},
+		{"don’t remove rice", ""},
+		{"move rice to yesterday, not rice", ""},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			for _, items := range [][]ProtocolItem{{rice, pudding}, {rice}} {
+				qs := ProtocolTextSelectors(tc.text, items, at, time.UTC)
+				sels, err := BuildProtocolSelectors(items, qs, true, time.UTC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := tc.want
+				if want == pudding.ItemID && len(items) == 1 {
+					want = ""
+				}
+				got := ""
+				for _, sel := range sels.Items {
+					if id, ok := sel.AuthorizedItem(); ok {
+						got = id
+					}
+				}
+				if got != want {
+					t.Fatalf("authorized %q, want %q: %+v", got, want, sels)
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolNewestEntryGroupAuthorization(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, text := range []string{"move that to yesterday", "move the last one to yesterday", "move the newest to yesterday"} {
+		for _, sameEntry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/same_entry=%v", text, sameEntry), func(t *testing.T) {
+				a := protocolTestItem("a", "rice", "2026-11-25", at)
+				b := protocolTestItem("b", "beans", "2026-11-25", at)
+				if sameEntry {
+					b.EntryID = a.EntryID
+				}
+				items := []ProtocolItem{a, b}
+				sels, err := BuildProtocolSelectors(items, ProtocolTextSelectors(text, items, at, time.UTC), true, time.UTC)
+				if err != nil || len(sels.Items) != 1 || sels.Items[0].Complete != sameEntry {
+					t.Fatalf("selectors %+v: %v", sels, err)
+				}
+				_, req := protocolFixture()
+				c := ProtocolContext{Turn: req.Turn, Message: ProtocolMessage{Text: text}, Selectors: sels}
+				v, err := (&ProtocolExecutor{}).validationContext(context.Background(), ProtocolContextResult{Context: c})
+				if err != nil {
+					t.Fatal(err)
+				}
+				v.Dates["2026-11-24"] = turnproto.DateContext{}
+				refs := []turnproto.ItemRef{}
+				for _, it := range items {
+					food := executorFood(it.Name)
+					v.Items[it.ItemID] = turnproto.Item{ID: it.ItemID, Version: it.Version, Food: food, Base: food, Share: 1, When: turnproto.When{Date: it.RecordDate}, FuelOwned: true, CanMove: true}
+					refs = append(refs, turnproto.ItemRef{ItemID: it.ItemID, Version: it.Version, SelectorID: sels.Items[0].SelectorID})
+				}
+				answer := turnproto.Answer{Schema: turnproto.AnswerSchema, ContextID: v.ID, Operations: []turnproto.Operation{{OpID: "move", Kind: turnproto.MoveKind, Payload: turnproto.Move{Targets: refs, When: turnproto.When{Date: "2026-11-24"}}}}, Reply: json.RawMessage(`{"parts":[],"widgets":[]}`)}
+				n, issues := turnproto.Validate(answer, v)
+				if (n != nil) != sameEntry {
+					t.Fatalf("group validation: %+v", issues)
+				}
+				if !sameEntry && (len(issues) == 0 || issues[0].Code != "selector") {
+					t.Fatalf("wrong refusal: %+v", issues)
+				}
+			})
+		}
+	}
+}
+
+func TestProtocolAmountScanner(t *testing.T) {
+	for _, tc := range []struct {
+		text  string
+		value float64
+		valid bool
+	}{
+		{"0 g", 0, true}, {"100 g", 100, true},
+		{"12,5 ml", 12.5, true}, {"1,5 x", 1.5, true},
+		{"1.5 kg", 1500, true}, {"0.5 l", 500, true},
+		{"1.250.000,5 g", 1250000.5, true},
+		{"1,250,000.5 g", 1250000.5, true},
+		{"1.250 g", 0, false}, {"1,250 g", 0, false},
+		{"1.250.000 g", 0, false}, {"1,250,000 g", 0, false},
+		{"1.2.3,4 g", 0, false}, {"1,2,3.4 g", 0, false},
+		{"1250,000.5 g", 0, false}, {"1.250, g", 0, false},
+		{"1.250,5,6 g", 0, false}, {"x12,5 g", 0, false},
+		{". g", 0, false}, {"1 mg", 0, false},
+		{strings.Repeat("9", 310) + " g", 0, false},
+		{strings.Repeat("9", 308) + " kg", 0, false},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			got := protocolTextAmounts(tc.text)
+			if len(got) != 1 || got[0].valid != tc.valid || tc.valid && got[0].value != tc.value {
+				t.Fatalf("amount: %+v", got)
 			}
 		})
 	}

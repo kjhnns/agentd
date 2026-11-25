@@ -25,6 +25,7 @@ type ProtocolTelegramTurn struct {
 	Text        string                  `json:"text"`
 	Items       []ProtocolDuplicateItem `json:"items"`
 	Outcome     string                  `json:"outcome"`
+	State       string                  `json:"state,omitempty"`
 }
 type ProtocolDuplicates struct {
 	Local            ProtocolCollection[ProtocolDuplicateItem] `json:"local"`
@@ -76,6 +77,9 @@ func BuildProtocolDuplicates(items []ProtocolItem, telegram ProtocolCollection[P
 	} else {
 		out.Telegram.Items = []ProtocolTelegramTurn{}
 		for _, t := range telegram.Items {
+			if t.Outcome == StatusPending {
+				t.State, t.Outcome = t.Outcome, "pending"
+			}
 			delta := t.EffectiveAt.Sub(turn.EffectiveAt)
 			if delta >= -3*time.Hour && delta <= 3*time.Hour {
 				out.Telegram.Items = append(out.Telegram.Items, t)
@@ -114,7 +118,31 @@ func BuildProtocolDuplicates(items []ProtocolItem, telegram ProtocolCollection[P
 	}
 	return out, protocolSize(out, 24*1024, "duplicates")
 }
-func protocolEntryOutcome(s *Service, e Entry) string { return s.entryStatus(e) }
+func protocolEntryOutcome(s *Service, e Entry) string {
+	if state := s.entryStatus(e); state != StatusPending {
+		return state
+	}
+	return "pending"
+}
+
+func (r *ProtocolServiceReader) protocolPendingTelegram(ctx context.Context) (ProtocolCollection[ProtocolTelegramTurn], error) {
+	if r.pendingTelegram != nil {
+		return protocolCopy(*r.pendingTelegram)
+	}
+	if r.PendingTelegram == nil {
+		out := protocolCollection([]ProtocolTelegramTurn{})
+		// Account contexts cannot claim a complete guard without the job reader.
+		if r.Service.o.AccountID != "" {
+			out.Complete, out.Unavailable = false, true
+		}
+		return out, nil
+	}
+	pending, err := r.PendingTelegram.ProtocolPendingTelegram(ctx, r.Service.o.AccountID)
+	if err != nil {
+		return ProtocolCollection[ProtocolTelegramTurn]{}, err
+	}
+	return protocolCopy(pending)
+}
 
 func protocolWriteSummary(s *Service, e Entry) string {
 	parts := []string{}
@@ -145,6 +173,10 @@ func (r *ProtocolServiceReader) ProtocolTelegram(ctx context.Context, at time.Ti
 	if err := ctx.Err(); err != nil {
 		return ProtocolCollection[ProtocolTelegramTurn]{}, err
 	}
+	pending, err := r.protocolPendingTelegram(ctx)
+	if err != nil {
+		return ProtocolCollection[ProtocolTelegramTurn]{}, err
+	}
 	s := r.Service
 	s.feed.mu.Lock()
 	feed := append([]FeedItem{}, s.feed.items...)
@@ -169,7 +201,7 @@ func (r *ProtocolServiceReader) ProtocolTelegram(ctx context.Context, at time.Ti
 		if delta < -3*time.Hour || delta > 3*time.Hour {
 			continue
 		}
-		t := ProtocolTelegramTurn{EntryID: e.ID, Date: e.Date, MessageTime: e.CreatedAt, EffectiveAt: when, Text: e.UserText, Outcome: protocolEntryOutcome(s, e), Items: []ProtocolDuplicateItem{}}
+		t := ProtocolTelegramTurn{EntryID: e.ID, Date: e.Date, MessageTime: e.CreatedAt, EffectiveAt: when, Text: e.UserText, Outcome: protocolEntryOutcome(s, e), State: s.entryStatus(e), Items: []ProtocolDuplicateItem{}}
 		if found && f.Text != nil {
 			t.Text = *f.Text
 		}
@@ -190,5 +222,28 @@ func (r *ProtocolServiceReader) ProtocolTelegram(ctx context.Context, at time.Ti
 		}
 		out = append(out, t)
 	}
-	return protocolCollection(out), nil
+	for _, t := range pending.Items {
+		if t.EffectiveAt.IsZero() {
+			t.EffectiveAt = t.MessageTime
+		}
+		delta := t.EffectiveAt.Sub(at)
+		if delta < -3*time.Hour || delta > 3*time.Hour {
+			continue
+		}
+		if t.State == "" {
+			t.State = t.Outcome
+		}
+		if t.State == "" {
+			t.State = "accepted"
+		}
+		t.Outcome = "pending"
+		// Pending jobs have no authoritative food set yet.
+		t.Items = []ProtocolDuplicateItem{}
+		if clinicalWords(t.Text) {
+			t.Text = ""
+		}
+		out = append(out, t)
+	}
+	pending.Items = out
+	return pending, nil
 }
