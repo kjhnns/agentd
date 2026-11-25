@@ -128,7 +128,10 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 		if err := db.SetLocalMeta(r.Context(), consumerGoalsKey, string(in.Goals)); err != nil {
 			return err
 		}
-		return nil
+		if err := db.SetLocalMeta(r.Context(), goalDraftKey, ""); err != nil {
+			return err
+		}
+		return db.SetLocalMeta(r.Context(), goalProposalKey, "")
 	})
 	if err != nil {
 		return nil, err
@@ -150,7 +153,13 @@ func (s *Service) consumerDeleteGoals(r *http.Request, db *sqlstore.Store, raw [
 		if err := consumerCheckRevision(r.Context(), db, in.Base); err != nil {
 			return err
 		}
-		return db.SetLocalMeta(r.Context(), consumerGoalsKey, "")
+		if err := db.SetLocalMeta(r.Context(), consumerGoalsKey, ""); err != nil {
+			return err
+		}
+		if err := db.SetLocalMeta(r.Context(), goalDraftKey, ""); err != nil {
+			return err
+		}
+		return db.SetLocalMeta(r.Context(), goalProposalKey, "")
 	})
 	if err != nil {
 		return nil, err

@@ -46,7 +46,9 @@ func TestModeMatrix(t *testing.T) {
 			t.Run(mode+"/"+string(o.Kind)+"/"+o.OpID+fmt.Sprint(o.Payload), func(t *testing.T) {
 				c := testContext()
 				c.Mode = mode
-				c.PhotoIDs = []string{"photo"}
+				if o.Kind == SaveDishesKind {
+					c.PhotoIDs = []string{"photo"}
+				}
 				allowed := mode == "auto" || mode == "log" || mode == "question" && (o.Kind == PlanKind || o.Kind == AskKind) || mode == "later" && (o.Kind == SaveDishesKind || o.Kind == AskKind && o.Payload.(Ask).Purpose == "no_food")
 				if allowed {
 					mustValidate(t, c, o)

@@ -187,7 +187,14 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			legacyEntry := decode[entryResponse](t, legacy.get("/fuel/entry/"+entry.ID))
 			old, _ := legacy.svc.buildLogResponse(entry)
 			replyGuard(t, ProtocolRenderedReply{Log: old, Entry: legacyEntry})
-			if len(old.Blocks) != len(out.Log.Blocks) {
+			blocks := out.Log.Blocks
+			if kind != "save_dishes" {
+				if last := blocks[len(blocks)-1]; last.Type != "undo" || last.TurnID != result.TurnID {
+					t.Fatalf("missing undo block: %+v", last)
+				}
+				blocks = blocks[:len(blocks)-1]
+			}
+			if len(old.Blocks) != len(blocks) {
 				t.Fatalf("block lengths %v != %v", old.Blocks, out.Log.Blocks)
 			}
 			for i, b := range old.Blocks {
@@ -200,7 +207,7 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			}
 			replyEqual(t, "item cards", old.Items, out.Log.Items)
 			lead := out.Log.Blocks[0].Text
-			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" to 50 g.", "remove": "Removed \"Rice\".", "move": "Moved \"Rice\" to 2026-09-30.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
+			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" from 100 g (100 kcal) to 50 g (50 kcal). \"Rice\" carbs_g: 10 to 5, fat_g: 2 to 1, fiber_g: 2 to 1, net_carbs_g: 8 to 4, protein_g: 10 to 5 and sat_fat_g: 1 to 0.5.", "remove": "Removed \"Rice\" (100 g, 100 kcal) from 2026-10-01.", "move": "Moved \"Rice\" from 2026-10-01 to 2026-09-30.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
 			if lead != expected {
 				t.Fatalf("lead %q != %q", lead, expected)
 			}
@@ -253,7 +260,8 @@ func TestProtocolRenderPlanAndRouting(t *testing.T) {
 						t.Errorf("%q missing %q", text, wanted)
 					}
 				}
-				if got := out.Log.Blocks[len(out.Log.Blocks)-1].Text; got != want {
+				texts := textBlocks(out.Log.Blocks)
+				if got := texts[len(texts)-1]; got != want {
 					t.Fatalf("plan ending %q", got)
 				}
 			}

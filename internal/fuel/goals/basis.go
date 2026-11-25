@@ -121,12 +121,22 @@ func MergeFacts(old, patch Facts) (Facts, []Issue) {
 // Basis computes energy independently of the remaining interview questions.
 func Basis(f Facts) GoalBasis {
 	b := GoalBasis{Missing: []string{}, Method: "mifflin_st_jeor"}
-	for _, x := range []struct {
+	groups := [][]struct {
 		key    string
 		absent bool
-	}{{"aim", f.Aim == nil}, {"sex", f.Sex == nil}, {"age_years", f.AgeYears == nil}, {"height_cm", f.HeightCM == nil}, {"weight_kg", f.WeightKG == nil}, {"activity", f.Activity == nil}, {"pace", f.Pace == nil}, {"diet", f.Diet == nil}} {
-		if x.absent {
-			b.Missing = append(b.Missing, x.key)
+	}{
+		{{"aim", f.Aim == nil}},
+		{{"sex", f.Sex == nil}, {"age_years", f.AgeYears == nil}, {"height_cm", f.HeightCM == nil}, {"weight_kg", f.WeightKG == nil}},
+		{{"activity", f.Activity == nil}, {"pace", f.Pace == nil && f.Aim != nil && (*f.Aim == "lose" || *f.Aim == "gain")}},
+	}
+	for _, group := range groups {
+		for _, x := range group {
+			if x.absent {
+				b.Missing = append(b.Missing, x.key)
+			}
+		}
+		if len(b.Missing) > 0 {
+			break
 		}
 	}
 	if len(CheckFacts(f)) != 0 || f.AgeYears == nil || f.HeightCM == nil || f.WeightKG == nil || f.Activity == nil {

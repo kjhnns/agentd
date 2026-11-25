@@ -525,7 +525,7 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
 The model picks the item a message refers to. Code cannot prove that reading. So every
 change is visible and reversible, and risky changes need a confirmation that code owns.
 
-- Every entry response of a chat turn that changed stored items carries `revert_turn_id`.
+- Every entry response of a chat turn that changed stored items carries an undo block of type `"undo"` with `turn_id`.
   `POST /fuel/turn/{turn_id}/revert` `{client_id}` (scope `full`) restores every item the
   turn added, changed, moved or removed to its state before the turn, in one transaction.
   It answers 409 and changes nothing when an affected item changed afterwards. A turn is

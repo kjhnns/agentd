@@ -50,7 +50,7 @@ func GoalsSchema() map[string]any {
 		"context_id": str(128), "clinical_topic": fields{"type": "boolean"}, "reply": text(500),
 		"operations": array(fields{"anyOf": []any{
 			op("goal_facts", obj(fields{"facts": facts})),
-			op("ask", obj(fields{"fact": enum("aim", "sex", "age_years", "height_cm", "weight_kg", "activity", "pace", "diet"), "question": str(500)})),
+			op("ask", obj(fields{"fact": enum("aim", "sex", "age_years", "height_cm", "weight_kg", "activity", "pace"), "question": str(500)})),
 			op("propose_goals", obj(fields{"base_revision": nullable(str(128)), "document": goalsSchema()})),
 			op("accept_proposal", obj(fields{"proposal_id": str(128)})),
 		}}, 0, 3),

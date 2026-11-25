@@ -109,7 +109,7 @@ func goalRun(t *testing.T, h *harness, id, text string, tr Transport) ProtocolTu
 func goalProposal(out ProtocolTurnResponse) *ProtocolGoalsProposal {
 	for _, b := range out.Log.Blocks {
 		if b.Type == "goals_proposal" {
-			return b.Data.(*ProtocolGoalsProposal)
+			return &ProtocolGoalsProposal{Type: b.Type, ID: b.ProposalID, BaseRevision: b.BaseRevision, Document: b.Document, Summary: b.Summary}
 		}
 	}
 	return nil
@@ -128,55 +128,44 @@ func TestGoalsConversation(t *testing.T) {
 	h := newConsumerHarness(t)
 	steps := []struct {
 		user    string
-		facts   *goals.Facts
-		missing string
+		facts   goals.Facts
+		missing []string
 	}{
-		{"Set my goals", nil, "aim"}, {"Lose", &goals.Facts{Aim: gp("lose")}, "sex"}, {"Male", &goals.Facts{Sex: gp("male")}, "age_years"}, {"40", &goals.Facts{AgeYears: gp(40)}, "height_cm"}, {"180 cm", &goals.Facts{HeightCM: gp(180.0)}, "weight_kg"}, {"80 kg", &goals.Facts{WeightKG: gp(80.0)}, "activity"}, {"Moderate", &goals.Facts{Activity: gp("moderate")}, "pace"}, {"Normal", &goals.Facts{Pace: gp("normal")}, "diet"}, {"No preference", &goals.Facts{Diet: gp("")}, ""},
+		{"I want to lose weight", goals.Facts{Aim: gp("lose")}, []string{"sex", "age_years", "height_cm", "weight_kg"}},
+		{"Male, 40, 180 cm, 80 kg", goals.Facts{Sex: gp("male"), AgeYears: gp(40), HeightCM: gp(180.0), WeightKG: gp(80.0)}, []string{"activity", "pace"}},
+		{"Moderate activity, normal pace", goals.Facts{Activity: gp("moderate"), Pace: gp("normal")}, nil},
 	}
+	var out ProtocolTurnResponse
 	for i, step := range steps {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			tr := goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
-				if i > 0 && c.FirstMissing != steps[i-1].missing {
-					t.Fatalf("missing %s", c.FirstMissing)
-				}
-				ops := []turnproto.GoalsOperation{}
-				if step.facts != nil {
-					ops = append(ops, goalOp("goal_facts", turnproto.GoalsPayload{Facts: step.facts}))
-				}
-				if step.missing != "" {
-					ops = append(ops, goalAsk(step.missing))
-				}
-				return turnproto.GoalsAnswer{Operations: ops}
-			})
-			out := goalRun(t, h, fmt.Sprintf("interview-%d", i), step.user, tr)
-			t.Logf("User: %s | reply: %s", step.user, goalReply(out))
+		calls := 0
+		tr := goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
+			calls++
+			if i > 0 && !reflect.DeepEqual(c.MissingGroup, steps[i-1].missing) {
+				t.Fatalf("group: %v", c.MissingGroup)
+			}
+			ops := []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &step.facts})}
+			if len(step.missing) > 0 {
+				ops = append(ops, goalOp("ask", turnproto.GoalsPayload{Fact: step.missing[0], Question: "Please supply " + strings.Join(step.missing, ", ") + "?"}))
+			}
+			return turnproto.GoalsAnswer{Operations: ops}
 		})
+		id := fmt.Sprintf("interview-%d", i)
+		out = goalRun(t, h, id, step.user, tr)
+		replay := goalRun(t, h, id, step.user, tr)
+		if calls != 1 || !bytes.Equal(out.LogJSON, replay.LogJSON) {
+			t.Fatal("replay changed")
+		}
 	}
-	calls := 0
-	propose := goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
-		calls++
-		if !c.Basis.Complete || c.Basis.BMRKcal != 1730 || c.Basis.TDEEKcal != 2681.5 || c.FirstMissing != "" || c.Template == nil {
-			t.Fatalf("%+v", c)
-		}
-		if len(c.History) != 9 {
-			t.Fatal(c.History)
-		}
-		d := c.Template
-		if *d.Targets[0].Value.Abs != 2280 || *d.Targets[1].Value.PerKg != 1.6 || *d.Targets[2].Value.Per1000Kcal != 14 {
-			t.Fatal(d)
-		}
-		raw, _ := json.Marshal(d)
-		return turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: raw, BaseRevision: c.BaseRevision})}, Reply: "I used the starting template unchanged."}
-	})
-	out := goalRun(t, h, "proposal", "Please propose", propose)
 	p := goalProposal(out)
-	if p == nil {
+	if p == nil || goalReply(out) != "Here is a starting point. Save it, or tell me what to change." {
 		t.Fatal(out.Log)
 	}
-	t.Logf("User: Please propose | reply: %s | block: %s", goalReply(out), out.LogJSON)
-	replay := goalRun(t, h, "proposal", "Please propose", propose)
-	if calls != 1 || !bytes.Equal(out.LogJSON, replay.LogJSON) {
-		t.Fatal("replay changed")
+	var doc goals.Doc
+	if err := json.Unmarshal(p.Document, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if *doc.Targets[0].Value.Abs != 2280 || len(p.Summary) != 3 {
+		t.Fatal(doc, p.Summary)
 	}
 	accepted := goalRun(t, h, "accept", "Yes", goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
 		return turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("accept_proposal", turnproto.GoalsPayload{ProposalID: p.ID})}}
@@ -424,11 +413,11 @@ func TestGoalsRevisionConflict(t *testing.T) {
 	c7PutGoals(t, h, `{"schema":"fuel.goals/1","notes":"changed"}`, nil, 200)
 	req := executorRequest(h, "accept", "yes")
 	req.Context.Turn.Mode = "goals"
-	_, err := RunProtocolTurn(context.Background(), h.svc, ProtocolTurnRequest{Request: req, Transport: goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
+	result, err := RunProtocolTurn(context.Background(), h.svc, ProtocolTurnRequest{Request: req, Transport: goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer {
 		return turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("accept_proposal", turnproto.GoalsPayload{ProposalID: p.ID})}}
 	})})
-	if err == nil || !strings.Contains(err.Error(), "revision") {
-		t.Fatal(err)
+	if err != nil || !strings.Contains(goalReply(result), "expired") {
+		t.Fatal(result, err)
 	}
 }
 
@@ -478,7 +467,7 @@ func TestGoalsOperationRules(t *testing.T) {
 		{"two questions", []turnproto.GoalsOperation{goalAsk("aim"), goalAsk("sex")}, false, false, ""},
 		{"facts after ask", []turnproto.GoalsOperation{goalAsk("aim"), goalOp("goal_facts", turnproto.GoalsPayload{Facts: &partial})}, false, false, ""},
 		{"missing ask", []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &partial})}, false, false, ""},
-		{"complete facts", []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &f})}, false, true, "basis is ready"},
+		{"complete facts", []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &f})}, false, true, "Here is a starting point"},
 		{"minor", []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &goals.Facts{AgeYears: gp(17)}})}, false, true, "age 18"},
 		{"clinical", []turnproto.GoalsOperation{}, true, true, "contact a clinician"},
 		{"bad bounds", []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &goals.Facts{WeightKG: gp(400.0)}}), goalAsk("aim")}, false, false, ""},

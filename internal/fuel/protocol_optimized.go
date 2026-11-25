@@ -17,9 +17,11 @@ import (
 // The daemon config and transport wiring live outside this package's task scope.
 type ProtocolOptimizedTransport struct{ Transport }
 
+func (*ProtocolOptimizedTransport) ProtocolOptimized() bool { return true }
+
 func protocolOptimized(t Transport) bool {
-	_, ok := t.(*ProtocolOptimizedTransport)
-	return ok
+	capability, ok := t.(interface{ ProtocolOptimized() bool })
+	return ok && capability.ProtocolOptimized()
 }
 
 func protocolOmitted[T any](c ProtocolCollection[T]) ProtocolCollection[T] {

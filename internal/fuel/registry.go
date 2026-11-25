@@ -437,3 +437,6 @@ func (s slotTransport) Call(ctx context.Context, in TransportRequest) (json.RawM
 	defer release()
 	return s.Transport.Call(ctx, in)
 }
+
+// ProtocolOptimized preserves the provider capability through the slot wrapper.
+func (t slotTransport) ProtocolOptimized() bool { return protocolOptimized(t.Transport) }

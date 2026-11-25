@@ -42,6 +42,12 @@ func (s *Service) accountLocation(ctx context.Context) (*time.Location, error) {
 			return nil, err
 		}
 	}
+	if s.o.Consumer && s.o.AccountID != "" && s.local != nil {
+		fallback, err = protocolCalendarFallback(ctx, s.local.db)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return accountLocation(doc, fallback)
 }
 
@@ -79,20 +85,12 @@ func protocolOffsetZone(offset int) *time.Location {
 	return time.FixedZone(name, seconds)
 }
 func (s *Service) protocolRequestLocation(ctx context.Context, localTime string) (*time.Location, error) {
-	fallback := time.UTC
 	if s.o.AccountID == "" {
 		return s.accountLocation(ctx)
 	}
-	saved, err := s.local.db.LocalMeta(ctx, "protocol.utc_offset")
+	fallback, err := protocolCalendarFallback(ctx, s.local.db)
 	if err != nil {
 		return nil, err
-	}
-	if saved != "" {
-		offset, err := strconv.Atoi(saved)
-		if err != nil {
-			return nil, err
-		}
-		fallback = protocolOffsetZone(offset)
 	}
 	if localTime != "" {
 		at, err := time.Parse(time.RFC3339, localTime)
@@ -101,10 +99,8 @@ func (s *Service) protocolRequestLocation(ctx context.Context, localTime string)
 		}
 		_, offset := at.Zone()
 		fallback = protocolOffsetZone(offset)
-		if err := s.withAccountWrites(ctx, func(context.Context) error {
-			return s.local.db.SetLocalMeta(ctx, "protocol.utc_offset", strconv.Itoa(offset))
-		}); err != nil {
-			return nil, err
+		if offset < -12*3600 || offset > 14*3600 {
+			return nil, errf(400, "bad_input", false, "offset must be between -12:00 and +14:00")
 		}
 	}
 	doc, _, err := s.consumerGoals(ctx)
@@ -112,4 +108,20 @@ func (s *Service) protocolRequestLocation(ctx context.Context, localTime string)
 		return nil, err
 	}
 	return accountLocation(doc, fallback)
+}
+
+// protocolCalendarFallback supplies one account calendar fallback for every reader.
+func protocolCalendarFallback(ctx context.Context, db consumerMetaReader) (*time.Location, error) {
+	saved, err := db.LocalMeta(ctx, "protocol.utc_offset")
+	if err != nil {
+		return nil, err
+	}
+	if saved == "" {
+		return time.UTC, nil
+	}
+	offset, err := strconv.Atoi(saved)
+	if err != nil || offset < -12*3600 || offset > 14*3600 {
+		return nil, fmt.Errorf("invalid stored account offset")
+	}
+	return protocolOffsetZone(offset), nil
 }

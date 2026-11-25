@@ -185,20 +185,12 @@ func TestProtocolRound15DuplicateInputs(t *testing.T) {
 				t.Fatal(calls, want)
 			}
 			if tc.guard {
-				if len(got.Receipt.Ask) != 1 || !protocolContains(got.Receipt.Ask[0].Missing, "duplicate") {
+				if got.Receipt.Confirm == nil {
 					t.Fatal("missing question")
 				}
-				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-					if c.PendingQuestion == nil || c.PendingQuestion.ID != got.TurnID {
-						t.Fatal("pending question absent")
-					}
-					op := executorAdd(c, executorFood("Meal"), "confirmed")
-					a := op.Payload.(turnproto.Add)
-					a.Duplicate.QuestionID = &c.PendingQuestion.ID
-					op.Payload = a
-					return []turnproto.Operation{op}
-				}, &calls)
-				confirmed := executorRun(t, e, executorRequest(h, "three", "confirmation"))
+				request := executorRequest(h, "three", "")
+				request.Confirm = &ProtocolConfirm{PendingID: got.Receipt.Confirm.PendingID, Accept: true}
+				confirmed := executorRun(t, e, request)
 				if len(confirmed.Receipt.Entry.ItemIDs) != 1 {
 					t.Fatal("confirmation failed")
 				}
@@ -307,21 +299,13 @@ func TestProtocolRound15PendingExpiry(t *testing.T) {
 			executorRun(t, e, executorRequest(h, "seed", "meal"))
 			question := executorRun(t, e, executorRequest(h, "duplicate", "meal"))
 			h.clk.Add(age)
-			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-				if (c.PendingQuestion != nil) != (age < 30*time.Minute) {
-					t.Fatal("wrong pending question age")
-				}
-				op := executorAdd(c, executorFood("Food"), "confirm")
-				p := op.Payload.(turnproto.Add)
-				p.Duplicate.QuestionID = &question.TurnID
-				op.Payload = p
-				return []turnproto.Operation{op}
-			}, &calls)
-			got, err := e.Execute(context.Background(), executorRequest(h, "confirmation", "acknowledgement"))
+			request := executorRequest(h, "confirmation", "")
+			request.Confirm = &ProtocolConfirm{PendingID: question.Receipt.Confirm.PendingID, Accept: true}
+			got, err := e.Execute(context.Background(), request)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if age < 30*time.Minute && got.State != sqlstore.TurnCommitted || age >= 30*time.Minute && got.State != sqlstore.TurnFailed {
+			if got.State != sqlstore.TurnCommitted || (len(got.Receipt.Changes) > 0) != (age < 30*time.Minute) {
 				t.Fatal(got.State)
 			}
 		})

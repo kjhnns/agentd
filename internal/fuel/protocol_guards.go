@@ -14,9 +14,11 @@ import (
 )
 
 type ProtocolPendingQuestion struct {
-	ID        string    `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	Purpose   string    `json:"purpose"`
+	Question  string          `json:"question,omitempty"`
+	Answer    json.RawMessage `json:"-"`
+	ID        string          `json:"id"`
+	CreatedAt time.Time       `json:"created_at"`
+	Purpose   string          `json:"purpose"`
 }
 
 func protocolInputHash(r ProtocolExecuteRequest) string {
@@ -31,9 +33,9 @@ func protocolInputHash(r ProtocolExecuteRequest) string {
 		text += "\n" + r.Context.Message.Transcript
 	}
 	return protocolHash(struct {
-		Text, Mode string
-		Photos     []string
-	}{strings.TrimSpace(text), r.Context.Turn.Mode, photos})
+		Text, Mode, Date, Bucket string
+		Photos                   []string
+	}{strings.TrimSpace(text), r.Context.Turn.Mode, r.Context.Turn.Date, protocolInputBucket(r), photos})
 }
 
 // Read committed outcomes through durable admission events, including after restart.
@@ -78,19 +80,65 @@ func (e *ProtocolExecutor) duplicateQuestion(ctx context.Context, req ProtocolEx
 		if err := json.Unmarshal(t.Metadata, &metadata); err != nil {
 			return false, nil, err
 		}
-		wrote := protocolHasIntakeChanges(r) || len(r.Spreads) > 0
+		reverted, err := e.wasReverted(ctx, t.ID)
+		if err != nil {
+			return false, nil, err
+		}
+		if reverted {
+			continue
+		}
+		wrote := !protocolHasIntakeChanges(r) && len(r.Spreads) > 0
+		for _, change := range r.Changes {
+			if change.After == nil || change.ItemID == "" {
+				continue
+			}
+			rows, er := e.protocolRows(ctx, change.Date)
+			if er != nil {
+				return false, nil, er
+			}
+			g := itemGroup(rows, change.ItemID)
+			wrote = wrote || g != nil && !g.c.undone
+		}
 		for _, p := range r.Plans {
 			wrote = wrote || p.Consumable
 		}
 		if age <= 10*time.Minute && wrote && metadata.InputHash == protocolInputHash(req) {
 			same = true
+			pending = &ProtocolPendingQuestion{ID: t.ID, CreatedAt: t.AcceptedAt, Purpose: "confirm_duplicate", Answer: r.StoredAnswer}
 		}
 		if pending == nil {
 			for _, a := range r.Ask {
 				if protocolContains(a.Missing, "duplicate") {
-					pending = &ProtocolPendingQuestion{t.ID, t.AcceptedAt, "confirm_duplicate"}
+					pending = &ProtocolPendingQuestion{ID: t.ID, CreatedAt: t.AcceptedAt, Purpose: "confirm_duplicate"}
 				}
 			}
+		}
+	}
+	if !same {
+		pending = nil
+		events, err := e.Service.local.db.LocalEvents(ctx, protocolPendingStream)
+		if err != nil {
+			return false, nil, err
+		}
+		seen := map[string]bool{}
+		for i := len(events) - 1; i >= 0; i-- {
+			var event struct {
+				T       string                `json:"t"`
+				Pending protocolPendingAction `json:"pending"`
+			}
+			if err := json.Unmarshal(events[i], &event); err != nil {
+				return false, nil, err
+			}
+			p := event.Pending
+			if event.T != "protocol_pending" || seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			if p.Consumed || !req.Context.Turn.ReceivedAt.Before(p.ExpiresAt) {
+				continue
+			}
+			pending = &ProtocolPendingQuestion{ID: p.ID, CreatedAt: p.CreatedAt, Purpose: "confirm", Question: p.Question.Question}
+			break
 		}
 	}
 	return same, pending, nil
@@ -99,7 +147,7 @@ func protocolGuardAnswer(c turnproto.Context, a turnproto.Answer, issues []turnp
 	guard := false
 	duplicate := false
 	for _, i := range issues {
-		guard = guard || i.Code == "target_guard" || i.Code == "stale" || i.Code == "ownership" || i.Code == "representation"
+		guard = guard || i.Code == "target_guard" || i.Code == "stale" || i.Code == "ownership" || i.Code == "representation" || i.Code == "confirmation" || i.Code == "photo_mutation"
 		duplicate = duplicate || i.Path == "operations.duplicate" || strings.Contains(i.Message, "Telegram")
 	}
 	if !guard {
@@ -159,4 +207,11 @@ func protocolGuardAnswer(c turnproto.Context, a turnproto.Answer, issues []turnp
 	a.Operations = []turnproto.Operation{{OpID: "guard", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "clarify", Choices: choices, Missing: missing}}}
 	a.Reply = json.RawMessage(`{"parts":[],"widgets":[]}`)
 	return a, true
+}
+
+func protocolInputBucket(r ProtocolExecuteRequest) string {
+	if !r.EffectiveAtExplicit {
+		return ""
+	}
+	return r.Context.Turn.EffectiveAt.UTC().Format("2006-01-02T15:04")
 }
