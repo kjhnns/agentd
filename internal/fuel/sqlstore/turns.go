@@ -217,7 +217,7 @@ func (s *Store) AdmitTurn(ctx context.Context, in TurnAdmission) (Turn, bool, er
 		return Turn{}, false, err
 	}
 	if len(in.Events) > 0 {
-		if err = commitLocal(ctx, tx.Tx, in.Events, nil, false); err != nil {
+		if err = commitLocalChecked(ctx, tx.Tx, in.Events, nil, false, true); err != nil {
 			return Turn{}, false, err
 		}
 	}
@@ -360,9 +360,12 @@ func (s *Store) CommitTurn(ctx context.Context, id string, in TurnCommit) (TurnR
 		}
 		switch {
 		case op.Rows != nil:
-			err = commitLocal(ctx, tx.Tx, op.Rows.Events, op.Rows.Values, op.Rows.Export)
+			err = commitLocalChecked(ctx, tx.Tx, op.Rows.Events, op.Rows.Values, op.Rows.Export, true)
 		case op.Plan != nil:
 			err = insertPlan(ctx, tx.Tx, *op.Plan)
+			if errors.Is(err, ErrConflict) {
+				err = &ProjectionConflictError{"plans", op.Plan.ID}
+			}
 		case op.Consume != nil:
 			_, err = consumePlan(ctx, tx.Tx, *op.Consume, in.At, id)
 		}
@@ -474,7 +477,7 @@ func (s *Store) CompleteTurnProjection(ctx context.Context, id string, events []
 	if at.IsZero() || at.Before(r.CommittedAt) {
 		return errors.New("sqlstore: invalid projection time")
 	}
-	if err = commitLocal(ctx, tx.Tx, events, nil, false); err != nil {
+	if err = commitLocalChecked(ctx, tx.Tx, events, nil, false, true); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE turn_receipts SET projected_at=? WHERE turn_id=?`, stamp(at), id); err != nil {
