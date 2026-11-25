@@ -489,9 +489,17 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   without a change.
 - Operations of a goals turn: `goal_facts {facts}` merges facts into the draft (code checks
   ranges: age 18 to 100, height 120 to 230 cm, weight 30 to 300 kg; an age under 18 gets a
-  fixed answer and no proposal); `ask` (one question per turn, for the first missing fact
-  in the fixed order aim, sex, age, height, weight, activity, pace, diet);
-  `propose_goals {base_revision, document}`; `accept_proposal {proposal_id}`.
+  fixed answer and no proposal); `ask` (one question per turn, for the first incomplete
+  GROUP of facts, in this fixed order: group 1 `aim`; group 2 `sex`, `age_years`,
+  `height_cm`, `weight_kg`; group 3 `activity`, and `pace` only when the aim is `lose` or
+  `gain`. `diet`, `constraints` and `notes` are never asked for; the user may state them at
+  any time); `propose_goals {base_revision, document}`; `accept_proposal {proposal_id}`.
+  (Revised 2026-11-25: the first version asked one fact per turn, nine turns.)
+- When a turn completes the last group and carries no other request, CODE makes the
+  proposal in that same turn from the starting document (`goals.Template`): no extra turn
+  and no model arithmetic. Later turns let the model change the proposal on request.
+- A successful `PUT /fuel/goals` or `DELETE /fuel/goals` clears the draft and any stored
+  proposal in the same transaction.
 - Code computes, the model never does: with age, height, weight, sex and activity present
   the context carries `goal_basis {complete, missing, bmr_kcal, tdee_kcal, method:
   "mifflin_st_jeor", activity_factor}` (factors 1.2, 1.375, 1.55, 1.725). A proposal must
