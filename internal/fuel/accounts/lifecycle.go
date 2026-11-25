@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -15,6 +16,8 @@ var ErrDrainTimeout = errors.New("accounts: lifecycle drain incomplete")
 // One server owns the database. All domain writers must use a Lease.
 // Initialize it before sharing the Store with handlers or workers.
 type Lifecycle struct {
+	owner        *Owner
+	pending      accountBarrier
 	store        *Store
 	epoch        int64
 	drainTimeout time.Duration
@@ -32,6 +35,19 @@ type commitContextKey struct{}
 
 // A synchronous callback can reuse its lock for account-control writes.
 func (l *Lifecycle) lockAccount(ctx context.Context, accountID string) (func(), error) {
+	release, err := l.owner.retain()
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := l.lockAccountInner(ctx, accountID)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return func() { unlock(); release() }, nil
+}
+
+func (l *Lifecycle) lockAccountInner(ctx context.Context, accountID string) (func(), error) {
 	if lease, ok := ctx.Value(commitContextKey{}).(*Lease); ok {
 		if lease.lifecycle != l || lease.accountID != accountID {
 			return nil, ErrInvalid
@@ -72,15 +88,35 @@ type LifecycleState struct {
 }
 
 // NewLifecycle enables coordination on s. A repeat call returns its coordinator.
-// A new Store claims a durable owner epoch and fences the previous coordinator.
+// The owner must hold the lock for the directory containing accounts.sqlite.
 // The positive timeout bounds draining after the status transaction commits.
-func NewLifecycle(ctx context.Context, s *Store, drainTimeout time.Duration) (*Lifecycle, error) {
-	if s == nil || drainTimeout <= 0 {
+func NewLifecycle(ctx context.Context, s *Store, owner *Owner, drainTimeout time.Duration) (*Lifecycle, error) {
+	if s == nil || owner == nil || drainTimeout <= 0 {
 		return nil, ErrInvalid
+	}
+	release, err := owner.retain()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	root, err := filepath.EvalSymlinks(filepath.Dir(s.path))
+	if err != nil {
+		return nil, err
+	}
+	if root != owner.root || filepath.Base(s.path) != "accounts.sqlite" {
+		return nil, ErrInvalid
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.lifecycle != nil && owner.lifecycle.store != s {
+		return nil, ErrCoordinator
 	}
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if l := s.lifecycle.Load(); l != nil {
+		if l.owner != owner {
+			return nil, ErrCoordinator
+		}
 		return l, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -91,13 +127,14 @@ func NewLifecycle(ctx context.Context, s *Store, drainTimeout time.Duration) (*L
 	if _, err = tx.ExecContext(ctx, lifecycleSchema); err != nil {
 		return nil, err
 	}
-	l := &Lifecycle{store: s, drainTimeout: drainTimeout}
+	l := &Lifecycle{store: s, owner: owner, drainTimeout: drainTimeout, pending: accountBarrier{gate: make(chan struct{}, 1)}}
 	if err = tx.QueryRowContext(ctx, "SELECT epoch FROM lifecycle_owner WHERE id = 1").Scan(&l.epoch); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	owner.lifecycle = l
 	s.lifecycle.Store(l)
 	return l, nil
 }
@@ -194,6 +231,11 @@ func (l *Lifecycle) BeginGeneration(ctx context.Context, accountID, tokenID stri
 }
 
 func (l *Lifecycle) begin(ctx context.Context, accountID, tokenID string, expected int64) (*Lease, error) {
+	release, err := l.owner.retain()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if !accountIDPattern.MatchString(accountID) || tokenID == "" {
 		return nil, ErrUnauthorized
 	}
@@ -219,8 +261,14 @@ func (lease *Lease) Generation() int64        { return lease.generation }
 
 // Commit holds the account lock through fn and finishes the lease on return.
 // Pass its context to the domain transaction and keep the callback synchronous.
-// Do not call status or link transitions from fn.
+// Do not call Disable, Enable, Delete or Telegram transitions from fn.
 func (lease *Lease) Commit(fn func(context.Context) error) error {
+	release, err := lease.lifecycle.owner.retain()
+	if err != nil {
+		lease.Done()
+		return err
+	}
+	defer release()
 	if fn == nil {
 		return ErrInvalid
 	}
@@ -307,6 +355,11 @@ func (l *Lifecycle) drain(ctx context.Context, leases []*Lease) error {
 // Disable marks and advances the generation before cancelling and draining work.
 // A drain error does not roll back the status change.
 func (l *Lifecycle) Disable(ctx context.Context, accountID string) error {
+	release, err := l.owner.retain()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if ctx.Value(commitContextKey{}) != nil {
 		return ErrInvalid
 	}
@@ -314,7 +367,7 @@ func (l *Lifecycle) Disable(ctx context.Context, accountID string) error {
 	if err := b.lock(ctx); err != nil {
 		return err
 	}
-	err := l.owns(ctx)
+	err = l.owns(ctx)
 	if err == nil {
 		err = l.disable(ctx, accountID)
 	}
@@ -332,18 +385,19 @@ func (l *Lifecycle) disable(ctx context.Context, accountID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE accounts SET status = 'disabled' WHERE id = ? AND status <> 'deleted'", accountID)
-	if err = affected(res, err, ErrInactive); err != nil {
-		return err
-	}
-	if err = advanceGeneration(ctx, tx, accountID, false); err != nil {
+	if err = setStatusTx(ctx, tx, accountID, StatusDisabled); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// Enable preserves the advanced generation. Old work cannot resume.
+// Enable advances the generation. Old work cannot resume.
 func (l *Lifecycle) Enable(ctx context.Context, accountID string) error {
+	release, err := l.owner.retain()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if ctx.Value(commitContextKey{}) != nil {
 		return ErrInvalid
 	}
@@ -355,7 +409,15 @@ func (l *Lifecycle) Enable(ctx context.Context, accountID string) error {
 	if err := l.owns(ctx); err != nil {
 		return err
 	}
-	return l.store.setStatus(ctx, accountID, StatusActive)
+	tx, err := l.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = setStatusTx(ctx, tx, accountID, StatusActive); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RevokeToken shares the commit lock and cancels work using that token.
@@ -383,13 +445,22 @@ func (l *Lifecycle) RevokeToken(ctx context.Context, accountID, tokenID string) 
 }
 
 // Delete marks credentials and cleanup atomically, then drains account work.
-// Only a successful Cleanup callback permits clearing the durable obligation.
-func (l *Lifecycle) Delete(ctx context.Context, accountID string) error {
-	_, err := l.deleteAccount(ctx, accountID)
-	return err
+// A drain timeout returns both the handle and ErrDrainTimeout.
+// A failure before marking returns no handle. Finish teardown through the handle.
+func (l *Lifecycle) Delete(ctx context.Context, accountID string) (*Cleanup, error) {
+	id, err := l.deleteAccount(ctx, accountID)
+	if err != nil && !errors.Is(err, ErrDrainTimeout) {
+		return nil, err
+	}
+	return &Cleanup{lifecycle: l, AccountID: accountID, AppleRevocationID: id}, err
 }
 
 func (l *Lifecycle) deleteAccount(ctx context.Context, accountID string) (int64, error) {
+	release, err := l.owner.retain()
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	if ctx.Value(commitContextKey{}) != nil {
 		return 0, ErrInvalid
 	}
@@ -398,7 +469,7 @@ func (l *Lifecycle) deleteAccount(ctx context.Context, accountID string) (int64,
 		return 0, err
 	}
 	var id int64
-	err := l.owns(ctx)
+	err = l.owns(ctx)
 	if err == nil {
 		id, err = l.store.deleteAccountTransaction(ctx, accountID, true)
 	}
@@ -414,6 +485,11 @@ func (l *Lifecycle) deleteAccount(ctx context.Context, accountID string) (int64,
 // fn closes services and removes files. It must tolerate retries after a crash.
 // A timeout or callback error leaves cleanup pending and never permits teardown.
 func (l *Lifecycle) Cleanup(ctx context.Context, accountID string, fn func(context.Context) error) error {
+	release, err := l.owner.retain()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if fn == nil || ctx.Value(commitContextKey{}) != nil {
 		return ErrInvalid
 	}
@@ -521,4 +597,17 @@ func (l *Lifecycle) redeemTelegramCode(ctx context.Context, code string, userID 
 		return Account{}, err
 	}
 	return l.store.redeemTelegramCode(ctx, code, userID)
+}
+
+func setStatusTx(ctx context.Context, tx *sql.Tx, accountID, status string) error {
+	res, err := tx.ExecContext(ctx, "UPDATE accounts SET status = ? WHERE id = ? AND status <> 'deleted'", status, accountID)
+	if err = affected(res, err, ErrInactive); err != nil {
+		return err
+	}
+	return advanceGeneration(ctx, tx, accountID, false)
+}
+
+// BindAppleSub binds an unbound identity and advances its generation atomically.
+func (l *Lifecycle) BindAppleSub(ctx context.Context, accountID, sub string) error {
+	return l.withAccount(ctx, accountID, func() error { return l.store.bindAppleSub(ctx, accountID, sub) })
 }

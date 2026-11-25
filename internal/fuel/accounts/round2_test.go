@@ -213,9 +213,9 @@ func TestResolveSnapshotTimestampRace(t *testing.T) {
 				case "revoke":
 					err = other.RevokeToken(context.Background(), a.ID, token.ID)
 				case "disable":
-					err = other.Disable(context.Background(), a.ID)
+					err = testControls(t, other).Disable(context.Background(), a.ID)
 				case "delete":
-					err = other.Delete(context.Background(), a.ID)
+					err = testControls(t, other).Delete(context.Background(), a.ID)
 				}
 				if err != nil {
 					t.Fatal(err)

@@ -27,19 +27,16 @@ type SubjectAppleRevoker interface {
 	RevokeForSubject(context.Context, string, string) error
 }
 
-// Delete revokes credentials and removes links and unused codes atomically.
-// Apple identities also get a revocation obligation. The caller removes files.
-// Deleted identities remain bound so sign-in cannot resurrect an account.
+// Delete refuses direct status writes. Use Lifecycle.Delete or Lease.Delete.
 func (s *Store) Delete(ctx context.Context, accountID string) error {
-	_, err := s.deleteAccount(ctx, accountID)
-	return err
+	return ErrCoordinator
 }
 
 func (s *Store) deleteAccount(ctx context.Context, accountID string) (int64, error) {
 	if l := s.lifecycle.Load(); l != nil {
 		return l.deleteAccount(ctx, accountID)
 	}
-	return s.deleteAccountTransaction(ctx, accountID, false)
+	return 0, ErrCoordinator
 }
 
 func (s *Store) deleteAccountTransaction(ctx context.Context, accountID string, lifecycle bool) (int64, error) {
@@ -48,6 +45,17 @@ func (s *Store) deleteAccountTransaction(ctx context.Context, accountID string, 
 		return 0, err
 	}
 	defer tx.Rollback()
+	id, err := s.deleteAccountTx(ctx, tx, accountID, lifecycle)
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func (s *Store) deleteAccountTx(ctx context.Context, tx *sql.Tx, accountID string, lifecycle bool) (int64, error) {
 	a, err := scanAccount(tx.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ?", accountID))
 	if err != nil {
 		return 0, err
@@ -84,13 +92,11 @@ func (s *Store) deleteAccountTransaction(ctx context.Context, accountID string, 
 			return 0, err
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
 	return revocationID, nil
 }
 
-// DeleteWithApple commits deletion before contacting Apple.
+// DeleteWithApple requires an initialized owner coordinator.
+// It commits deletion before contacting Apple. Resume files through PendingCleanups.
 // Remote failures stay queued and do not become deletion errors.
 // A retry needs a fresh code because the queue stores no Apple credentials.
 func (s *Store) DeleteWithApple(ctx context.Context, accountID, code string, client AppleRevoker) error {

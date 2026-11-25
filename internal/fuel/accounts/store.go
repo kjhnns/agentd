@@ -56,6 +56,7 @@ type Account struct {
 
 // Store serializes local writes. SQLite also serializes independent processes.
 type Store struct {
+	path        string
 	db          *sql.DB
 	read        *sql.DB
 	now         func() time.Time
@@ -94,7 +95,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, now: time.Now}
+	s := &Store{path: path, db: db, now: time.Now}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var mode string
@@ -258,12 +259,9 @@ func (s *Store) SignInApple(ctx context.Context, sub, email string) (Account, er
 	return a, nil
 }
 
-// BindAppleSub is an explicit admin operation. Even the same binding conflicts.
+// BindAppleSub refuses direct status writes. Use Lifecycle.BindAppleSub.
 func (s *Store) BindAppleSub(ctx context.Context, accountID, sub string) error {
-	if l := s.lifecycle.Load(); l != nil {
-		return l.withAccount(ctx, accountID, func() error { return s.bindAppleSub(ctx, accountID, sub) })
-	}
-	return s.bindAppleSub(ctx, accountID, sub)
+	return ErrCoordinator
 }
 
 func (s *Store) bindAppleSub(ctx context.Context, accountID, sub string) error {
@@ -275,6 +273,16 @@ func (s *Store) bindAppleSub(ctx context.Context, accountID, sub string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = bindAppleSubTx(ctx, tx, accountID, sub); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func bindAppleSubTx(ctx context.Context, tx *sql.Tx, accountID, sub string) error {
+	if sub == "" {
+		return ErrInvalid
+	}
 	a, err := scanAccount(tx.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ?", accountID))
 	if err != nil {
 		return err
@@ -295,21 +303,17 @@ func (s *Store) bindAppleSub(ctx context.Context, accountID, sub string) error {
 	if _, err = tx.ExecContext(ctx, "UPDATE accounts SET apple_sub = ? WHERE id = ?", sub, accountID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return advanceGeneration(ctx, tx, accountID, false)
 }
 
+// Disable refuses direct status writes. Use Lifecycle.Disable.
 func (s *Store) Disable(ctx context.Context, id string) error {
-	if l := s.lifecycle.Load(); l != nil {
-		return l.Disable(ctx, id)
-	}
-	return s.setStatus(ctx, id, StatusDisabled)
+	return ErrCoordinator
 }
 
+// Enable refuses direct status writes. Use Lifecycle.Enable.
 func (s *Store) Enable(ctx context.Context, id string) error {
-	if l := s.lifecycle.Load(); l != nil {
-		return l.Enable(ctx, id)
-	}
-	return s.setStatus(ctx, id, StatusActive)
+	return ErrCoordinator
 }
 
 func (s *Store) setStatus(ctx context.Context, id, status string) error {

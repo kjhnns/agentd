@@ -79,6 +79,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err = tx.ExecContext(ctx, round3Schema); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -98,4 +101,25 @@ INSERT INTO account_lifecycle(account_id, generation, cleanup_pending)
     ON CONFLICT(account_id) DO NOTHING;
 INSERT INTO lifecycle_owner(id, epoch) VALUES (1, 1)
     ON CONFLICT(id) DO UPDATE SET epoch = epoch + 1;
+`
+
+// These tables are additive and leave the existing schema version unchanged.
+const round3Schema = `
+CREATE TABLE IF NOT EXISTS invites (
+ code_hash BLOB PRIMARY KEY NOT NULL CHECK(length(code_hash) = 32),
+ created_at TEXT NOT NULL,
+ used_by_sub TEXT,
+ used_at TEXT,
+ CHECK((used_by_sub IS NULL) = (used_at IS NULL))
+);
+CREATE TABLE IF NOT EXISTS admin_requests (
+ id INTEGER PRIMARY KEY,
+ kind TEXT NOT NULL CHECK(kind IN ('disable', 'enable', 'delete', 'bind_apple')),
+ account_id TEXT NOT NULL,
+ argument TEXT NOT NULL,
+ created_at TEXT NOT NULL,
+ done_at TEXT,
+ error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS admin_requests_pending ON admin_requests(done_at, id);
 `

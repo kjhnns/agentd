@@ -182,6 +182,7 @@ func TestAccountDir(t *testing.T) {
 func TestAccountsAndAppleBinding(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)
+	testLifecycle(t, s, time.Second)
 	owner := testAccount(t, s)
 	a, err := s.SignInApple(ctx, "sub-one", owner.Email)
 	if err != nil || a.ID == owner.ID || a.AppleSub != "sub-one" || a.Status != StatusActive || !accountIDPattern.MatchString(a.ID) || !a.CreatedAt.Equal(testNow) {
@@ -200,7 +201,7 @@ func TestAccountsAndAppleBinding(t *testing.T) {
 		{"same binding", owner.ID, "owner", ErrConflict}, {"account bound", owner.ID, "other", ErrConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := s.BindAppleSub(ctx, tc.id, tc.sub); err != tc.want {
+			if err := testControls(t, s).BindAppleSub(ctx, tc.id, tc.sub); err != tc.want {
 				t.Fatalf("BindAppleSub = %v, want %v", err, tc.want)
 			}
 		})
@@ -212,9 +213,9 @@ func TestAccountsAndAppleBinding(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			var err error
 			if status == StatusDisabled {
-				err = s.Disable(ctx, a.ID)
+				err = testControls(t, s).Disable(ctx, a.ID)
 			} else {
-				err = s.Delete(ctx, a.ID)
+				err = testControls(t, s).Delete(ctx, a.ID)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -229,10 +230,10 @@ func TestAccountsAndAppleBinding(t *testing.T) {
 		t.Fatalf("accounts = %+v, %v", all, err)
 	}
 	unbound := testAccount(t, s)
-	if err := s.Delete(ctx, unbound.ID); err != nil {
+	if err := testControls(t, s).Delete(ctx, unbound.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.BindAppleSub(ctx, unbound.ID, "deleted"); err != ErrInactive {
+	if err := testControls(t, s).BindAppleSub(ctx, unbound.ID, "deleted"); err != ErrInactive {
 		t.Fatalf("bound deleted account: %v", err)
 	}
 }
@@ -293,9 +294,9 @@ func TestResolveFailures(t *testing.T) {
 			case "revoked":
 				err = s.RevokeToken(ctx, a.ID, token.ID)
 			case "disabled":
-				err = s.Disable(ctx, a.ID)
+				err = testControls(t, s).Disable(ctx, a.ID)
 			case "deleted":
-				err = s.Delete(ctx, a.ID)
+				err = testControls(t, s).Delete(ctx, a.ID)
 			case "cancelled":
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithCancel(ctx)
@@ -366,14 +367,14 @@ func TestAccountStates(t *testing.T) {
 		want         error
 		resolve      error
 	}{
-		{"disable", StatusDisabled, s.Disable, nil, ErrUnauthorized},
-		{"disable again", StatusDisabled, s.Disable, nil, ErrUnauthorized},
-		{"enable", StatusActive, s.Enable, nil, nil},
-		{"enable again", StatusActive, s.Enable, nil, nil},
-		{"delete", StatusDeleted, s.Delete, nil, ErrUnauthorized},
-		{"delete again", StatusDeleted, s.Delete, nil, ErrUnauthorized},
-		{"cannot enable deleted", StatusDeleted, s.Enable, ErrInactive, ErrUnauthorized},
-		{"cannot disable deleted", StatusDeleted, s.Disable, ErrInactive, ErrUnauthorized},
+		{"disable", StatusDisabled, testControls(t, s).Disable, nil, ErrUnauthorized},
+		{"disable again", StatusDisabled, testControls(t, s).Disable, nil, ErrUnauthorized},
+		{"enable", StatusActive, testControls(t, s).Enable, nil, nil},
+		{"enable again", StatusActive, testControls(t, s).Enable, nil, nil},
+		{"delete", StatusDeleted, testControls(t, s).Delete, nil, ErrUnauthorized},
+		{"delete again", StatusDeleted, testControls(t, s).Delete, nil, ErrUnauthorized},
+		{"cannot enable deleted", StatusDeleted, testControls(t, s).Enable, ErrInactive, ErrUnauthorized},
+		{"cannot disable deleted", StatusDeleted, testControls(t, s).Disable, ErrInactive, ErrUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := tc.change(ctx, a.ID); err != tc.want {
@@ -486,13 +487,13 @@ func TestLinkedRedemptions(t *testing.T) {
 	if got, err := s.ResolveTelegram(ctx, 123); err != nil || got.ID != b.ID {
 		t.Fatalf("foreign unlink changed link: %+v, %v", got, err)
 	}
-	if err := s.Disable(ctx, b.ID); err != nil {
+	if err := testControls(t, s).Disable(ctx, b.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ResolveTelegram(ctx, 123); err != ErrUnauthorized {
 		t.Fatalf("disabled Telegram: %v", err)
 	}
-	if err := s.Enable(ctx, b.ID); err != nil {
+	if err := testControls(t, s).Enable(ctx, b.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.UnlinkTelegram(ctx, b.ID, 123); err != nil {
@@ -567,6 +568,9 @@ func TestConcurrentOperationsAcrossStores(t *testing.T) {
 			}
 			defer second.Close()
 			a, b := testAccount(t, first), testAccount(t, first)
+			if operation == "bind" {
+				testLifecycle(t, first, time.Second)
+			}
 			purpose := PurposeWeb
 			if operation == "telegram" {
 				purpose = PurposeTelegram
@@ -596,7 +600,7 @@ func TestConcurrentOperationsAcrossStores(t *testing.T) {
 						if i == 1 {
 							id = b.ID
 						}
-						err = s.BindAppleSub(ctx, id, "same")
+						err = testControls(t, first).BindAppleSub(ctx, id, "same")
 					case "quota":
 						err = s.AddUsageWithinQuota(ctx, a.ID, "2026-11-25", true, Limits{Turns: 1})
 					case "usage":
@@ -748,7 +752,7 @@ func TestDeleteAndRevocations(t *testing.T) {
 			a := testAccount(t, s)
 			other := testAccount(t, s)
 			if name != "unbound" {
-				if err := s.BindAppleSub(ctx, a.ID, "sub"); err != nil {
+				if err := testControls(t, s).BindAppleSub(ctx, a.ID, "sub"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -786,7 +790,7 @@ func TestDeleteAndRevocations(t *testing.T) {
 			if name == "missing client" {
 				client = nil
 			}
-			if err := s.DeleteWithApple(ctx, a.ID, freshCode, client); err != nil {
+			if err := testControls(t, s).DeleteWithApple(ctx, a.ID, freshCode, client); err != nil {
 				t.Fatalf("delete blocked: %v", err)
 			}
 			ctx = context.Background()
@@ -831,7 +835,7 @@ func TestDeleteAndRevocations(t *testing.T) {
 					t.Fatalf("retry result = %q, %d, %v", done, attempts, err)
 				}
 			}
-			if err := s.DeleteWithApple(ctx, a.ID, "fresh", client); err != nil {
+			if err := testControls(t, s).DeleteWithApple(ctx, a.ID, "fresh", client); err != nil {
 				t.Fatal(err)
 			}
 			wantCalls := 1
@@ -851,7 +855,7 @@ func TestDeleteRollback(t *testing.T) {
 			s := testStore(t)
 			ctx := context.Background()
 			a := testAccount(t, s)
-			if err := s.BindAppleSub(ctx, a.ID, "sub"); err != nil {
+			if err := testControls(t, s).BindAppleSub(ctx, a.ID, "sub"); err != nil {
 				t.Fatal(err)
 			}
 			_, plain := testToken(t, s, a.ID)
@@ -865,7 +869,7 @@ func TestDeleteRollback(t *testing.T) {
 				action = "UPDATE"
 			}
 			execSQL(t, s, "CREATE TRIGGER fail BEFORE "+action+" ON "+table+" BEGIN SELECT RAISE(ABORT, 'injected'); END")
-			if err := s.Delete(ctx, a.ID); err == nil {
+			if err := testControls(t, s).Delete(ctx, a.ID); err == nil {
 				t.Fatal("delete should fail")
 			}
 			execSQL(t, s, "DROP TRIGGER fail")
@@ -898,9 +902,9 @@ func TestInvalidAndMissingOperations(t *testing.T) {
 		{"missing code owner", func() error { _, err := s.CreateLinkCode(ctx, "missing", PurposeWeb); return err }, ErrInactive},
 		{"invalid purpose", func() error { _, err := s.CreateLinkCode(ctx, "missing", "invalid"); return err }, ErrInvalid},
 		{"unknown code", func() error { _, err := s.RedeemLinkCode(ctx, "UNKNOWN1", PurposeWeb); return err }, ErrCode},
-		{"missing disable", func() error { return s.Disable(ctx, "missing") }, ErrInactive},
-		{"missing enable", func() error { return s.Enable(ctx, "missing") }, ErrInactive},
-		{"missing delete", func() error { return s.Delete(ctx, "missing") }, ErrNotFound},
+		{"missing disable", func() error { return testControls(t, s).Disable(ctx, "missing") }, ErrInactive},
+		{"missing enable", func() error { return testControls(t, s).Enable(ctx, "missing") }, ErrInactive},
+		{"missing delete", func() error { return testControls(t, s).Delete(ctx, "missing") }, ErrNotFound},
 		{"missing usage", func() error { return s.AddUsage(ctx, "missing", "2026-11-25", false) }, ErrInactive},
 		{"missing quota", func() error { return s.CheckQuota(ctx, "missing", "2026-11-25", Limits{}) }, ErrInactive},
 		{"missing retry", func() error { return s.RetryAppleRevocation(ctx, 123, "", nil) }, ErrNotFound},
@@ -993,7 +997,7 @@ func TestPersistence(t *testing.T) {
 	t.Cleanup(func() { s.Close() })
 	s.now = func() time.Time { return testNow }
 	a := testAccount(t, s)
-	if err := s.BindAppleSub(ctx, a.ID, "owner-sub"); err != nil {
+	if err := testControls(t, s).BindAppleSub(ctx, a.ID, "owner-sub"); err != nil {
 		t.Fatal(err)
 	}
 	_, plain := testToken(t, s, a.ID)
@@ -1014,7 +1018,7 @@ func TestPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, deletedPlain := testToken(t, s, deleted.ID)
-	if err := s.DeleteWithApple(ctx, deleted.ID, "secret-code", revokerFunc(func(context.Context, string) error {
+	if err := testControls(t, s).DeleteWithApple(ctx, deleted.ID, "secret-code", revokerFunc(func(context.Context, string) error {
 		return errors.New("secret-refresh")
 	})); err != nil {
 		t.Fatal(err)

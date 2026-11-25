@@ -339,3 +339,29 @@ func (s *Store) unlinkTelegram(ctx context.Context, accountID string, userID int
 	_, err := s.db.ExecContext(ctx, "DELETE FROM telegram_links WHERE account_id = ? AND telegram_user_id = ?", accountID, userID)
 	return err
 }
+
+// CreateToken commits token creation using this lease's original credential.
+// It finishes the lease even when authorization or creation fails.
+func (lease *Lease) CreateToken(name, kind, scope string) (Token, string, error) {
+	var token Token
+	var plain string
+	err := lease.Commit(func(ctx context.Context) (err error) {
+		token, plain, err = lease.lifecycle.store.createToken(ctx, lease.accountID, name, kind, scope)
+		return err
+	})
+	if err != nil {
+		return Token{}, "", err
+	}
+	return token, plain, nil
+}
+
+// CreateToken admits and commits a request from creatingTokenID.
+// Use Lease.CreateToken when admission preceded body parsing or other work.
+func (l *Lifecycle) CreateToken(ctx context.Context, accountID, creatingTokenID, name, kind, scope string) (Token, string, error) {
+	lease, err := l.Begin(ctx, accountID, creatingTokenID)
+	if err != nil {
+		return Token{}, "", err
+	}
+	defer lease.Done()
+	return lease.CreateToken(name, kind, scope)
+}

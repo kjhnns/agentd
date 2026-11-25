@@ -13,7 +13,15 @@ import (
 
 func testLifecycle(t *testing.T, s *Store, timeout time.Duration) *Lifecycle {
 	t.Helper()
-	l, err := NewLifecycle(context.Background(), s, timeout)
+	if l := s.lifecycle.Load(); l != nil {
+		return l
+	}
+	owner, err := AcquireOwner(filepath.Dir(s.path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { owner.Close() })
+	l, err := NewLifecycle(context.Background(), s, owner, timeout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +65,7 @@ func TestLifecycleOptIn(t *testing.T) {
 		store   *Store
 		timeout time.Duration
 	}{{nil, time.Second}, {s, 0}, {s, -time.Second}} {
-		if _, err := NewLifecycle(context.Background(), tc.store, tc.timeout); err != ErrInvalid {
+		if _, err := NewLifecycle(context.Background(), tc.store, nil, tc.timeout); err != ErrInvalid {
 			t.Fatalf("constructor = %v", err)
 		}
 	}
@@ -75,9 +83,9 @@ func TestLifecycleAuthorization(t *testing.T) {
 			var err error
 			switch state {
 			case "disabled":
-				err = s.Disable(ctx, a.ID)
+				err = testControls(t, s).Disable(ctx, a.ID)
 			case "deleted":
-				err = s.Delete(ctx, a.ID)
+				err = testControls(t, s).Delete(ctx, a.ID)
 			case "revoked":
 				err = s.RevokeToken(ctx, a.ID, token.ID)
 			case "foreign token":
@@ -134,9 +142,9 @@ func TestLifecycleRaceOrders(t *testing.T) {
 				change := func(ctx context.Context) error {
 					switch transition {
 					case "disable":
-						return s.Disable(ctx, a.ID)
+						return testControls(t, s).Disable(ctx, a.ID)
 					case "delete":
-						return s.Delete(ctx, a.ID)
+						return testControls(t, s).Delete(ctx, a.ID)
 					default:
 						return s.RevokeToken(ctx, a.ID, token.ID)
 					}
@@ -226,7 +234,7 @@ func TestLifecycleDrainDeadline(t *testing.T) {
 				if transition == "disable" {
 					err = l.Disable(ctx, a.ID)
 				} else {
-					err = l.Delete(ctx, a.ID)
+					_, err = l.Delete(ctx, a.ID)
 				}
 				if !errors.Is(err, ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("drain = %v", err)
@@ -257,14 +265,14 @@ func TestLifecycleDrainDeadline(t *testing.T) {
 						t.Fatalf("cleanup called %d times", calls)
 					}
 				} else {
-					if err := s.Enable(context.Background(), a.ID); err != nil {
+					if err := testControls(t, s).Enable(context.Background(), a.ID); err != nil {
 						t.Fatal(err)
 					}
 					if err := lease.Commit(func(context.Context) error { t.Fatal("revived old work"); return nil }); err != ErrUnauthorized {
 						t.Fatal(err)
 					}
 					fresh := testLease(t, l, a, token)
-					if fresh.Generation() != 2 {
+					if fresh.Generation() != 3 {
 						t.Fatal("enable restored generation")
 					}
 				}
@@ -294,7 +302,7 @@ func TestLifecycleRestartFencing(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else if transition == "delete" || transition == "failed cleanup" {
-				if err := l.Delete(context.Background(), a.ID); !errors.Is(err, ErrDrainTimeout) {
+				if _, err := l.Delete(context.Background(), a.ID); !errors.Is(err, ErrDrainTimeout) {
 					t.Fatal(err)
 				}
 				if transition == "failed cleanup" {
@@ -305,7 +313,10 @@ func TestLifecycleRestartFencing(t *testing.T) {
 					}
 				}
 			}
-			// Retain the old handle to prove fencing, without relying on DB closure.
+			// Release the process lock while retaining the old lease to prove fencing.
+			if err := l.owner.Close(); err != nil {
+				t.Fatal(err)
+			}
 			reopened, err := Open(path)
 			if err != nil {
 				t.Fatal(err)
@@ -318,7 +329,7 @@ func TestLifecycleRestartFencing(t *testing.T) {
 			if _, err := l.Begin(context.Background(), a.ID, token.ID); err != ErrUnauthorized {
 				t.Fatalf("old coordinator admitted work: %v", err)
 			}
-			for _, change := range []func(context.Context, string) error{l.Disable, l.Enable, l.Delete} {
+			for _, change := range []func(context.Context, string) error{l.Disable, l.Enable, func(ctx context.Context, id string) error { _, err := l.Delete(ctx, id); return err }} {
 				if err := change(context.Background(), a.ID); err != ErrUnauthorized {
 					t.Fatalf("old coordinator changed status: %v", err)
 				}
@@ -368,7 +379,7 @@ func TestLifecycleManyAccounts(t *testing.T) {
 				}()
 				awaitSignal(t, entered)
 			} else {
-				go func() { heldDone <- l.Delete(context.Background(), a.ID) }()
+				go func() { _, err := l.Delete(context.Background(), a.ID); heldDone <- err }()
 				awaitSignal(t, lease.Context().Done())
 			}
 			const count = 32
@@ -384,7 +395,7 @@ func TestLifecycleManyAccounts(t *testing.T) {
 						err = work.Commit(func(context.Context) error { return nil })
 					}
 					if err == nil {
-						err = s.Disable(ctx, other.ID)
+						err = testControls(t, s).Disable(ctx, other.ID)
 					}
 					results <- err
 				}()
@@ -432,7 +443,7 @@ func TestLifecycleCancellationAndCommitResults(t *testing.T) {
 				}
 				if mode == "transition deadline" {
 					deadline, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
-					err := l.Delete(deadline, a.ID)
+					_, err := l.Delete(deadline, a.ID)
 					stop()
 					b.unlock()
 					if err != context.DeadlineExceeded {
@@ -489,7 +500,7 @@ func TestLifecycleTransitionRollback(t *testing.T) {
 			if transition == "disable" {
 				err = l.Disable(context.Background(), a.ID)
 			} else {
-				err = l.Delete(context.Background(), a.ID)
+				_, err = l.Delete(context.Background(), a.ID)
 			}
 			if err == nil {
 				t.Fatal("transition ignored metadata failure")
@@ -594,7 +605,7 @@ func TestLifecycleCredentialMutationsShareLock(t *testing.T) {
 			change := func(ctx context.Context) error {
 				switch operation {
 				case "bind apple":
-					return s.BindAppleSub(ctx, a.ID, "subject")
+					return testControls(t, s).BindAppleSub(ctx, a.ID, "subject")
 				case "create token":
 					_, _, err := s.CreateToken(ctx, a.ID, "new", KindAPI, ScopeRead)
 					return err
@@ -665,16 +676,16 @@ func TestLifecycleCallbackControlWrites(t *testing.T) {
 				case "revoke":
 					return s.RevokeToken(ctx, a.ID, target.ID)
 				case "bind":
-					return s.BindAppleSub(ctx, a.ID, "subject")
+					return testControls(t, s).BindAppleSub(ctx, a.ID, "subject")
 				case "code":
 					_, err := s.CreateLinkCode(ctx, a.ID, PurposeWeb)
 					return err
 				case "disable":
-					return s.Disable(ctx, a.ID)
+					return testControls(t, s).Disable(ctx, a.ID)
 				case "enable":
-					return s.Enable(ctx, a.ID)
+					return testControls(t, s).Enable(ctx, a.ID)
 				case "delete":
-					return s.Delete(ctx, a.ID)
+					return testControls(t, s).Delete(ctx, a.ID)
 				case "cleanup":
 					return l.Cleanup(ctx, a.ID, func(context.Context) error { return nil })
 				case "unlink":
@@ -697,4 +708,24 @@ func TestLifecycleCallbackControlWrites(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Existing behavioral tests exercise status changes through the required owner.
+type testControl struct{ l *Lifecycle }
+
+func testControls(t *testing.T, s *Store) testControl {
+	t.Helper()
+	return testControl{testLifecycle(t, s, time.Second)}
+}
+func (c testControl) Disable(ctx context.Context, id string) error { return c.l.Disable(ctx, id) }
+func (c testControl) Enable(ctx context.Context, id string) error  { return c.l.Enable(ctx, id) }
+func (c testControl) BindAppleSub(ctx context.Context, id, sub string) error {
+	return c.l.BindAppleSub(ctx, id, sub)
+}
+func (c testControl) Delete(ctx context.Context, id string) error {
+	_, err := c.l.Delete(ctx, id)
+	return err
+}
+func (c testControl) DeleteWithApple(ctx context.Context, id, code string, client AppleRevoker) error {
+	return c.l.store.DeleteWithApple(ctx, id, code, client)
 }

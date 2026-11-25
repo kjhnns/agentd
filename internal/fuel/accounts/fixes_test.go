@@ -282,7 +282,7 @@ func TestAppleDeletionSubject(t *testing.T) {
 			s := testStore(t)
 			a := testAccount(t, s)
 			ctx := context.Background()
-			if err := s.BindAppleSub(ctx, a.ID, tc.accountSub); err != nil {
+			if err := testControls(t, s).BindAppleSub(ctx, a.ID, tc.accountSub); err != nil {
 				t.Fatal(err)
 			}
 			_, plain := testToken(t, s, a.ID)
@@ -316,7 +316,7 @@ func TestAppleDeletionSubject(t *testing.T) {
 					}
 				}),
 			}
-			if err := s.DeleteWithApple(ctx, a.ID, "fresh", client); err != nil {
+			if err := testControls(t, s).DeleteWithApple(ctx, a.ID, "fresh", client); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, _, err := s.Resolve(ctx, plain); err != ErrUnauthorized {
@@ -406,11 +406,11 @@ func TestDeletionRefusesLegacyRevoker(t *testing.T) {
 			s := testStore(t)
 			a := testAccount(t, s)
 			ctx := context.Background()
-			if err := s.BindAppleSub(ctx, a.ID, "subject"); err != nil {
+			if err := testControls(t, s).BindAppleSub(ctx, a.ID, "subject"); err != nil {
 				t.Fatal(err)
 			}
 			client := &legacyRevoker{}
-			if err := s.DeleteWithApple(ctx, a.ID, "fresh", client); err != nil {
+			if err := testControls(t, s).DeleteWithApple(ctx, a.ID, "fresh", client); err != nil {
 				t.Fatal(err)
 			}
 			pending, err := s.PendingAppleRevocations(ctx)
