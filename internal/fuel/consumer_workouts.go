@@ -55,7 +55,7 @@ func consumerWeight(w sqlstore.Weight) consumerWeightView {
 }
 
 // consumerReplay freezes successful client retries independently of source upserts.
-func consumerReplay(ctx context.Context, db *sqlstore.Store, id string, input any) (string, json.RawMessage, error) {
+func consumerReplay(ctx context.Context, db consumerMetaReader, id string, input any) (string, json.RawMessage, error) {
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return "", nil, err
@@ -79,7 +79,9 @@ func consumerReplay(ctx context.Context, db *sqlstore.Store, id string, input an
 	return hash, receipt.Response, nil
 }
 
-func consumerRemember(ctx context.Context, db *sqlstore.Store, id, hash string, response any) (any, error) {
+func consumerRemember(ctx context.Context, db interface {
+	SetLocalMeta(context.Context, string, string) error
+}, id, hash string, response any) (any, error) {
 	raw, err := json.Marshal(struct {
 		Hash     string
 		Response any
@@ -141,62 +143,68 @@ func (s *Service) consumerPostWorkout(r *http.Request, db *sqlstore.Store, raw [
 	if err != nil {
 		return nil, err
 	}
-	hash, replay, err := consumerReplay(r.Context(), db, id, in)
-	if err != nil {
-		return nil, err
-	}
-	if replay != nil {
-		return replay, nil
-	}
-	if in.Date == "" {
-		in.Date, err = s.consumerToday(r.Context(), db)
+	var result any
+	err = db.ConsumerTransact(r.Context(), func(tx *sqlstore.ConsumerTransaction) error {
+		hash, replay, err := consumerReplay(r.Context(), tx, id, in)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-	if err := consumerDate(in.Date); err != nil {
-		return nil, err
-	}
-	if in.ButtonID != nil {
-		buttons, err := db.ListWorkoutButtons(r.Context())
+		if replay != nil {
+			result = replay
+			return nil
+		}
+		if in.Date == "" {
+			in.Date, err = s.consumerToday(r.Context(), tx)
+			if err != nil {
+				return err
+			}
+		}
+		if err := consumerDate(in.Date); err != nil {
+			return err
+		}
+		if in.ButtonID != nil {
+			buttons, err := tx.ListWorkoutButtons(r.Context())
+			if err != nil {
+				return err
+			}
+			found := false
+			for _, b := range buttons {
+				if b.ID != *in.ButtonID {
+					continue
+				}
+				found = true
+				if in.Label == nil {
+					in.Label = &b.Label
+				}
+				if in.Kcal == nil {
+					in.Kcal = &b.Kcal
+				}
+				if in.Minutes == nil {
+					in.Minutes = &b.Minutes
+				}
+				break
+			}
+			if !found {
+				return errf(404, "not_found", false, "no such workout button")
+			}
+			if in.Source == "" {
+				in.Source = "button"
+			}
+		}
+		if err := consumerSource(&in.Source, in.SourceID); err != nil {
+			return err
+		}
+		if err := consumerWorkoutValues(in.Label, in.Kcal, in.Minutes); err != nil {
+			return err
+		}
+		out, err := tx.UpsertWorkout(r.Context(), sqlstore.Workout{ID: id, RecordDate: in.Date, Label: *in.Label, Kcal: *in.Kcal, Minutes: *in.Minutes, Source: in.Source, SourceID: in.SourceID, ButtonID: in.ButtonID, CreatedAt: s.o.Now()})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		found := false
-		for _, b := range buttons {
-			if b.ID != *in.ButtonID {
-				continue
-			}
-			found = true
-			if in.Label == nil {
-				in.Label = &b.Label
-			}
-			if in.Kcal == nil {
-				in.Kcal = &b.Kcal
-			}
-			if in.Minutes == nil {
-				in.Minutes = &b.Minutes
-			}
-			break
-		}
-		if !found {
-			return nil, errf(404, "not_found", false, "no such workout button")
-		}
-		if in.Source == "" {
-			in.Source = "button"
-		}
-	}
-	if err := consumerSource(&in.Source, in.SourceID); err != nil {
-		return nil, err
-	}
-	if err := consumerWorkoutValues(in.Label, in.Kcal, in.Minutes); err != nil {
-		return nil, err
-	}
-	out, err := db.UpsertWorkout(r.Context(), sqlstore.Workout{ID: id, RecordDate: in.Date, Label: *in.Label, Kcal: *in.Kcal, Minutes: *in.Minutes, Source: in.Source, SourceID: in.SourceID, ButtonID: in.ButtonID, CreatedAt: s.o.Now()})
-	if err != nil {
-		return nil, err
-	}
-	return consumerRemember(r.Context(), db, id, hash, consumerWorkout(out))
+		result, err = consumerRemember(r.Context(), tx, id, hash, consumerWorkout(out))
+		return err
+	})
+	return result, err
 }
 
 func (s *Service) consumerGetWorkouts(r *http.Request, db *sqlstore.Store, _ []byte) (any, error) {
@@ -241,33 +249,39 @@ func (s *Service) consumerPostWeight(r *http.Request, db *sqlstore.Store, raw []
 	if err != nil {
 		return nil, err
 	}
-	hash, replay, err := consumerReplay(r.Context(), db, id, in)
-	if err != nil {
-		return nil, err
-	}
-	if replay != nil {
-		return replay, nil
-	}
-	if in.Date == "" {
-		in.Date, err = s.consumerToday(r.Context(), db)
+	var result any
+	err = db.ConsumerTransact(r.Context(), func(tx *sqlstore.ConsumerTransaction) error {
+		hash, replay, err := consumerReplay(r.Context(), tx, id, in)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-	if err := consumerDate(in.Date); err != nil {
-		return nil, err
-	}
-	if err := consumerSource(&in.Source, in.SourceID); err != nil {
-		return nil, err
-	}
-	if in.Kg == nil || *in.Kg <= 0 {
-		return nil, consumerInvalid("kg", "required and positive")
-	}
-	out, err := db.UpsertWeight(r.Context(), sqlstore.Weight{ID: id, RecordDate: in.Date, Kg: *in.Kg, Source: in.Source, SourceID: in.SourceID, CreatedAt: s.o.Now()})
-	if err != nil {
-		return nil, err
-	}
-	return consumerRemember(r.Context(), db, id, hash, consumerWeight(out))
+		if replay != nil {
+			result = replay
+			return nil
+		}
+		if in.Date == "" {
+			in.Date, err = s.consumerToday(r.Context(), tx)
+			if err != nil {
+				return err
+			}
+		}
+		if err := consumerDate(in.Date); err != nil {
+			return err
+		}
+		if err := consumerSource(&in.Source, in.SourceID); err != nil {
+			return err
+		}
+		if in.Kg == nil || *in.Kg <= 0 {
+			return consumerInvalid("kg", "required and positive")
+		}
+		out, err := tx.UpsertWeight(r.Context(), sqlstore.Weight{ID: id, RecordDate: in.Date, Kg: *in.Kg, Source: in.Source, SourceID: in.SourceID, CreatedAt: s.o.Now()})
+		if err != nil {
+			return err
+		}
+		result, err = consumerRemember(r.Context(), tx, id, hash, consumerWeight(out))
+		return err
+	})
+	return result, err
 }
 func (s *Service) consumerGetWeights(r *http.Request, db *sqlstore.Store, _ []byte) (any, error) {
 	days, err := consumerLimit(r, "days", 30, 400)

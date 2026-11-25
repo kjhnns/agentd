@@ -253,6 +253,17 @@ func (s *Store) UpsertWorkout(ctx context.Context, w Workout) (Workout, error) {
 		return Workout{}, err
 	}
 	defer tx.Rollback()
+	out, err := upsertWorkout(ctx, tx, w)
+	if err != nil {
+		return Workout{}, err
+	}
+	return out, tx.Commit()
+}
+
+func upsertWorkout(ctx context.Context, tx *sql.Tx, w Workout) (Workout, error) {
+	if !validConsumerIdentity(w.ID, w.RecordDate, w.Source, w.CreatedAt) || !finiteNonnegative(w.Kcal) || w.Minutes < 0 || w.DeletedAt != nil {
+		return Workout{}, errors.New("sqlstore: invalid workout")
+	}
 	id, err := consumerIdentity(ctx, tx, "workouts", w.ID, w.Source, w.SourceID)
 	if err != nil {
 		return Workout{}, err
@@ -262,7 +273,7 @@ func (s *Store) UpsertWorkout(ctx context.Context, w Workout) (Workout, error) {
 	if err != nil {
 		return Workout{}, err
 	}
-	return out, tx.Commit()
+	return out, nil
 }
 
 // ListWorkouts returns active rows in an inclusive date range, oldest first.
@@ -315,6 +326,17 @@ func (s *Store) UpsertWeight(ctx context.Context, w Weight) (Weight, error) {
 		return Weight{}, err
 	}
 	defer tx.Rollback()
+	out, err := upsertWeight(ctx, tx, w)
+	if err != nil {
+		return Weight{}, err
+	}
+	return out, tx.Commit()
+}
+
+func upsertWeight(ctx context.Context, tx *sql.Tx, w Weight) (Weight, error) {
+	if !validConsumerIdentity(w.ID, w.RecordDate, w.Source, w.CreatedAt) || !finiteNonnegative(w.Kg) || w.Kg == 0 || w.DeletedAt != nil {
+		return Weight{}, errors.New("sqlstore: invalid weight")
+	}
 	id, err := consumerIdentity(ctx, tx, "weights", w.ID, w.Source, w.SourceID)
 	if err != nil {
 		return Weight{}, err
@@ -324,7 +346,7 @@ func (s *Store) UpsertWeight(ctx context.Context, w Weight) (Weight, error) {
 	if err != nil {
 		return Weight{}, err
 	}
-	return out, tx.Commit()
+	return out, nil
 }
 
 func (s *Store) ListWeights(ctx context.Context, from, through string) ([]Weight, error) {

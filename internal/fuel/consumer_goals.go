@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 const consumerGoalsKey = "consumer.goals/1"
 
+// consumerRevision hashes the exact stored JSON and returns nil for absent goals.
 func consumerRevision(raw string) *string {
 	if raw == "" {
 		return nil
@@ -23,13 +25,33 @@ func consumerRevision(raw string) *string {
 	return &rev
 }
 
-func consumerGoals(ctx context.Context, db *sqlstore.Store) (string, *goals.Doc, error) {
+type consumerMetaReader interface {
+	LocalMeta(context.Context, string) (string, error)
+}
+
+func consumerGoals(ctx context.Context, db consumerMetaReader) (string, *goals.Doc, error) {
 	raw, err := db.LocalMeta(ctx, consumerGoalsKey)
 	if err != nil || raw == "" {
 		return raw, nil, err
 	}
 	doc, err := goals.Decode([]byte(raw))
 	return raw, &doc, err
+}
+
+// consumerGoals reads the account document and its stored-byte revision.
+// A nil document and empty revision mean targets are off, with no file fallback.
+func (s *Service) consumerGoals(ctx context.Context) (doc *goals.Doc, revision string, err error) {
+	if s.local == nil {
+		return nil, "", errors.New("consumer store unavailable")
+	}
+	raw, doc, err := consumerGoals(ctx, s.local.db)
+	if err != nil {
+		return nil, "", err
+	}
+	if rev := consumerRevision(raw); rev != nil {
+		revision = *rev
+	}
+	return doc, revision, nil
 }
 
 func (s *Service) consumerGetGoals(r *http.Request, db *sqlstore.Store, _ []byte) (any, error) {
@@ -47,7 +69,7 @@ func (s *Service) consumerGetGoals(r *http.Request, db *sqlstore.Store, _ []byte
 	return map[string]any{"goals": doc, "revision": consumerRevision(raw), "warnings": warnings}, nil
 }
 
-func consumerCheckRevision(ctx context.Context, db *sqlstore.Store, base json.RawMessage) error {
+func consumerCheckRevision(ctx context.Context, db consumerMetaReader, base json.RawMessage) error {
 	if len(base) == 0 {
 		return consumerInvalid("base_revision", "required; use null when no document exists")
 	}
@@ -82,27 +104,33 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 	if len(issues) > 0 {
 		return nil, consumerIssues(issues)
 	}
-	if err := consumerCheckRevision(r.Context(), db, in.Base); err != nil {
-		return nil, err
-	}
-	definitions, err := db.ListMetricDefinitions(r.Context())
-	if err != nil {
-		return nil, err
-	}
-	old := goals.Doc{Schema: goals.Schema}
-	for _, m := range definitions {
-		old.Metrics = append(old.Metrics, goals.Metric{ID: m.ID, Unit: m.Unit, Describe: m.Describe})
-	}
-	if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
-		return nil, consumerIssues(issues)
-	}
-	// Retain definitions before publishing the document that uses them.
-	for _, m := range doc.Metrics {
-		if _, err := db.RegisterMetric(r.Context(), sqlstore.MetricDefinition{ID: m.ID, Unit: m.Unit, Describe: m.Describe, FirstSeen: s.o.Now()}); err != nil {
-			return nil, err
+	err = db.ConsumerTransact(r.Context(), func(db *sqlstore.ConsumerTransaction) error {
+		if err := consumerCheckRevision(r.Context(), db, in.Base); err != nil {
+			return err
 		}
-	}
-	if err := db.SetLocalMeta(r.Context(), consumerGoalsKey, string(in.Goals)); err != nil {
+		definitions, err := db.ListMetricDefinitions(r.Context())
+		if err != nil {
+			return err
+		}
+		old := goals.Doc{Schema: goals.Schema}
+		for _, m := range definitions {
+			old.Metrics = append(old.Metrics, goals.Metric{ID: m.ID, Unit: m.Unit, Describe: m.Describe})
+		}
+		if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
+			return consumerIssues(issues)
+		}
+		// Publish the document and its retained definitions together.
+		for _, m := range doc.Metrics {
+			if _, err := db.RegisterMetric(r.Context(), sqlstore.MetricDefinition{ID: m.ID, Unit: m.Unit, Describe: m.Describe, FirstSeen: s.o.Now()}); err != nil {
+				return err
+			}
+		}
+		if err := db.SetLocalMeta(r.Context(), consumerGoalsKey, string(in.Goals)); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	if warnings == nil {
@@ -118,16 +146,19 @@ func (s *Service) consumerDeleteGoals(r *http.Request, db *sqlstore.Store, raw [
 	if err := consumerDecode(raw, &in); err != nil {
 		return nil, err
 	}
-	if err := consumerCheckRevision(r.Context(), db, in.Base); err != nil {
-		return nil, err
-	}
-	if err := db.SetLocalMeta(r.Context(), consumerGoalsKey, ""); err != nil {
+	err := db.ConsumerTransact(r.Context(), func(db *sqlstore.ConsumerTransaction) error {
+		if err := consumerCheckRevision(r.Context(), db, in.Base); err != nil {
+			return err
+		}
+		return db.SetLocalMeta(r.Context(), consumerGoalsKey, "")
+	})
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"revision": nil, "warnings": []goals.Issue{}}, nil
 }
 
-func (s *Service) consumerToday(ctx context.Context, db *sqlstore.Store) (string, error) {
+func (s *Service) consumerToday(ctx context.Context, db consumerMetaReader) (string, error) {
 	_, doc, err := consumerGoals(ctx, db)
 	if err != nil {
 		return "", err

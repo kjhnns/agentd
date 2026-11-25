@@ -1,6 +1,7 @@
 package fuel
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -183,4 +184,101 @@ func TestC7AccountDatesAndWeightWindow(t *testing.T) {
 		}
 	}
 	h.clk.Add(time.Second)
+}
+
+func c7SQL(t *testing.T, h *harness, statement string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", h.svc.o.StorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(statement); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestC7EntryCrashSequences(t *testing.T) {
+	for _, kind := range []string{"workouts", "weights"} {
+		for _, boundary := range []string{"before receipt", "after commit"} {
+			for _, sequence := range []string{"midnight", "source updated by Y"} {
+				t.Run(kind+"/"+boundary+"/"+sequence, func(t *testing.T) {
+					h := newConsumerHarness(t)
+					loc := time.UTC
+					targets, _ := h.svc.loadTargets()
+					if targets != nil {
+						loc = targets.loc
+					}
+					midnight, err := time.ParseInLocation("2006-01-02 15:04", h.svc.today()+" 23:59", loc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					h.clk.Add(midnight.Sub(h.clk.Now()))
+					before := h.svc.today()
+					path := "/fuel/" + kind
+					body := func(id string, value int) string {
+						if kind == "weights" {
+							return fmt.Sprintf(`{"client_id":%q,"kg":%d,"source":"import","source_id":"pair"}`, id, value)
+						}
+						return fmt.Sprintf(`{"client_id":%q,"label":"Run","kcal":%d,"minutes":30,"source":"import","source_id":"pair"}`, id, value)
+					}
+					status := 200
+					if boundary == "before receipt" {
+						c7SQL(t, h, `CREATE TRIGGER fail_receipt BEFORE INSERT ON store_metadata WHEN NEW.key LIKE 'consumer.receipt/%' BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END`)
+						status = 503
+					}
+					first := c7Request(t, h, "POST", path, body("X", 80), status).Body.String()
+					h.restart()
+					h.svc.Stop()
+					if boundary == "before receipt" {
+						c7SQL(t, h, `DROP TRIGGER fail_receipt`)
+						listed := decode[map[string][]json.RawMessage](t, c7Request(t, h, "GET", path, "", 200))
+						if len(listed[kind]) != 0 {
+							t.Fatalf("row survived failed receipt: %s", listed[kind])
+						}
+					}
+					if sequence == "source updated by Y" {
+						// X must have either no effect or a durable receipt before Y can commit.
+						if boundary == "before receipt" {
+							first = c7Request(t, h, "POST", path, body("X", 80), 200).Body.String()
+						}
+						c7Request(t, h, "POST", path, body("Y", 82), 200)
+					} else {
+						h.clk.Add(2 * time.Minute)
+						if h.svc.today() == before {
+							t.Fatal("fixture did not cross midnight")
+						}
+					}
+					replay := c7Request(t, h, "POST", path, body("X", 80), 200)
+					if boundary == "after commit" || sequence == "source updated by Y" {
+						if replay.Body.String() != first {
+							t.Fatalf("receipt changed: %s versus %s", replay.Body, first)
+						}
+					} else {
+						row := decode[map[string]any](t, replay)
+						if row["date"] != h.svc.today() {
+							t.Fatalf("uncommitted retry date: %v", row)
+						}
+					}
+					query := "?days=2"
+					field := "kg"
+					if kind == "workouts" {
+						query = "?date=" + before
+						field = "kcal"
+					}
+					if kind == "workouts" && boundary == "before receipt" && sequence == "midnight" {
+						query = "?date=" + h.svc.today()
+					}
+					listed := decode[map[string][]map[string]any](t, c7Request(t, h, "GET", path+query, "", 200))
+					want := float64(80)
+					if sequence == "source updated by Y" {
+						want = 82
+					}
+					if len(listed[kind]) != 1 || listed[kind][0][field] != want {
+						t.Fatalf("retry changed source row: %v", listed)
+					}
+				})
+			}
+		}
+	}
 }
