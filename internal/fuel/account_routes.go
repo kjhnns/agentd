@@ -44,6 +44,16 @@ type AccountHandler struct {
 	patterns     []string
 	appleWorkers sync.WaitGroup
 	verify       func(context.Context, string, string) (string, string, error)
+	// now is the clock for the arrival instant of a request. Nil means time.Now.
+	now func() time.Time
+}
+
+// arrival is the instant a request reached the account entry, before any wait.
+func (a *AccountHandler) arrival() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func NewAccountHandler(cfg DaemonConfig, store *accounts.Store, registry *Registry, keys accounts.KeySource, apple accounts.AppleRevoker, owner *accounts.Owner) (*AccountHandler, error) {

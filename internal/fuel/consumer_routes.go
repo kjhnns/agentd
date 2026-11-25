@@ -74,8 +74,9 @@ func consumerArrival(ctx context.Context, fallback time.Time) time.Time {
 	return fallback
 }
 
-// consumerGoalsRoute decides a PUT on its arrival instant: before the account
-// gate in account mode, else before the body read and the route lock.
+// consumerGoalsRoute decides a PUT on its arrival instant: the one the account
+// entry recorded before any wait, else the instant before the body read and
+// the route lock.
 func (s *Service) consumerGoalsRoute(w http.ResponseWriter, r *http.Request) {
 	at := consumerArrival(r.Context(), s.o.Now())
 	handler := s.consumerRoute(func(r *http.Request, db *sqlstore.Store, raw []byte) (any, error) {

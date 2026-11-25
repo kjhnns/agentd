@@ -147,8 +147,6 @@ func (s *Service) gate(next http.Handler) http.Handler {
 					return
 				}
 			}
-			// The arrival instant is taken before any wait at the account gate.
-			r = r.WithContext(consumerWithArrival(r.Context(), s.o.Now()))
 			response := &accountResponse{ResponseWriter: w, ctx: r.Context()}
 			if r.Method == "POST" && r.URL.Path == "/fuel/log" {
 				next.ServeHTTP(response, r)

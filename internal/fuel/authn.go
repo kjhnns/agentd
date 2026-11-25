@@ -106,6 +106,9 @@ func accountError(w http.ResponseWriter, err error) {
 
 func (a *AccountHandler) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Record the arrival before authentication, the account barrier and
+		// the registry: each of them can wait. A goals PUT is decided on it.
+		r = r.WithContext(consumerWithArrival(r.Context(), a.arrival()))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		webRoute := r.URL.Path == "/fuel/session" || strings.HasPrefix(r.URL.Path, "/fuel/session/") || r.URL.Path == "/fuel/link/confirm"
