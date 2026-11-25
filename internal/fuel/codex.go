@@ -26,6 +26,38 @@ type Codex struct {
 
 var _ Model = (*Codex)(nil)
 
+// Add a version only after TestCodexToolInventory passes on the deployment machine.
+var codexVerifiedVersions = []string{}
+
+// ValidateCodex checks the experimental opt-in and the installed binary at startup.
+func (c DaemonConfig) ValidateCodex(ctx context.Context) error {
+	if c.ModelProvider != "codex" {
+		return nil
+	}
+	if !c.CodexExperimental {
+		return errors.New("codex provider is experimental; set codex_experimental = true")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.CodexBin, "--version")
+	cmd.Env = []string{"HOME=" + c.CodexHome, "CODEX_HOME=" + c.CodexHome, "PATH=" + os.Getenv("PATH")}
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("codex: --version failed: %w; TestCodexToolInventory (build tag integration) must pass before enabling this provider", err)
+	}
+	return checkCodexVersion(string(out), codexVerifiedVersions)
+}
+
+func checkCodexVersion(output string, verified []string) error {
+	version := strings.TrimSpace(output)
+	for _, v := range verified {
+		if version == "codex-cli "+v {
+			return nil
+		}
+	}
+	return fmt.Errorf("codex: unverified version %q; run TestCodexToolInventory (build tag integration) on this machine before adding a version to codexVerifiedVersions", version)
+}
+
 // Keep this list aligned with guestgw's CODEX_DISABLE.
 var codexDisable = []string{
 	"shell_tool", "unified_exec", "unified_exec_tty", "apps", "browser_use",
@@ -94,7 +126,7 @@ func (c *Codex) Estimate(ctx context.Context, in ModelInput) (json.RawMessage, e
 	if bin == "" {
 		bin = "codex"
 	}
-	cmd := exec.CommandContext(ctx, bin, append(args, "-")...)
+	cmd := exec.CommandContext(ctx, bin, append(args, "--", "-")...)
 	cmd.Dir = work
 	cmd.Env = []string{"HOME=" + c.Home, "CODEX_HOME=" + c.Home, "PATH=" + os.Getenv("PATH")}
 	cmd.Stdin = strings.NewReader(prompt)

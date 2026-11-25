@@ -31,10 +31,13 @@ type DaemonConfig struct {
 	ModelProvider string
 	Model         string
 	ModelKey      string // literal or "env:VAR"
+	WhisperKey    string // literal or "env:VAR"
 	ModelEffort   string
 	ModelBaseURL  string
 	CodexBin      string
 	CodexHome     string
+
+	CodexExperimental bool
 	// ModelChat / ModelChatEffort: the model for non-log intents (spec 17
 	// G). Both empty = the fast model answers everything.
 	ModelChat       string
@@ -178,7 +181,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		}
 		key := strings.TrimSpace(line[:eq])
 		raw := stripTOMLComment(strings.TrimSpace(line[eq+1:]))
-		if b := map[string]*bool{"export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
+		if b := map[string]*bool{"codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
 			"web_enabled": &c.WebEnabled, "web_insecure_test_cookie": &c.WebInsecureTestCookie,
 			"telegram_enabled": &c.TelegramEnabled, "telegram_gauges": &c.TelegramGauges}[key]; b != nil {
 			v, err := strconv.ParseBool(raw)
@@ -200,6 +203,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			"model_effort": &c.ModelEffort, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
 			"model_base_url": &c.ModelBaseURL, "codex_bin": &c.CodexBin, "codex_home": &c.CodexHome,
 			"log_budget": &c.LogBudget, "model_timeout": &c.ModelTimeout,
+			"whisper_key":   &c.WhisperKey,
 			"whisper_model": &c.WhisperModel,
 			"targets_file":  &c.TargetsFile, "staples_file": &c.StaplesFile,
 			"store_path": &c.StorePath, "store_mode": &c.StoreMode,
@@ -318,6 +322,9 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		return c, fmt.Errorf("model_provider %q is not supported (openai, codex)", c.ModelProvider)
 	}
 	if c.ModelProvider == "codex" {
+		if !c.CodexExperimental {
+			return c, errors.New("codex provider is experimental; set codex_experimental = true")
+		}
 		if !filepath.IsAbs(c.CodexHome) {
 			return c, errors.New("codex provider needs an absolute codex_home")
 		}
@@ -326,6 +333,17 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		}
 	}
 	return c, nil
+}
+
+// ResolvedWhisperKey keeps alternate model credentials away from OpenAI.
+func (c DaemonConfig) ResolvedWhisperKey() string {
+	if key := ResolveSecret(c.WhisperKey); key != "" {
+		return key
+	}
+	if c.ModelProvider == "openai" && c.ModelBaseURL == "" {
+		return ResolveSecret(c.ModelKey)
+	}
+	return ""
 }
 
 func stripTOMLComment(raw string) string {
