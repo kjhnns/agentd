@@ -260,6 +260,9 @@ func build(cfg fuel.DaemonConfig, options ...func(*fuel.Options)) (*fuel.Service
 				return nil, err
 			}
 		}
+		if cfg.TurnProtocolOptimized {
+			transport = &fuel.ProtocolOptimizedTransport{Transport: transport}
+		}
 	}
 	var asr media.Transcriber
 	if key := cfg.ResolvedWhisperKey(); key != "" {

@@ -36,6 +36,9 @@ type DaemonConfig struct {
 
 	ConsumerEnabled     bool
 	TurnProtocolEnabled bool
+	// TurnProtocolOptimized turns on the provider profile of round 14: a
+	// stable request prefix, a smaller context for a plain log, short names.
+	TurnProtocolOptimized bool
 
 	Listen       string
 	Token        string // literal or "env:VAR"
@@ -207,7 +210,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 		}
 		key := strings.TrimSpace(line[:eq])
 		raw := stripTOMLComment(strings.TrimSpace(line[eq+1:]))
-		if b := map[string]*bool{"accounts_enabled": &c.AccountsEnabled, "consumer_enabled": &c.ConsumerEnabled, "turn_protocol_enabled": &c.TurnProtocolEnabled, "codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
+		if b := map[string]*bool{"accounts_enabled": &c.AccountsEnabled, "consumer_enabled": &c.ConsumerEnabled, "turn_protocol_enabled": &c.TurnProtocolEnabled, "turn_protocol_optimized": &c.TurnProtocolOptimized, "codex_experimental": &c.CodexExperimental, "export_variables": &c.ExportVariables, "test_mode": &c.TestMode, "recalibrate_enabled": &c.RecalibrateEnabled,
 			"web_enabled": &c.WebEnabled, "web_insecure_test_cookie": &c.WebInsecureTestCookie,
 			"telegram_enabled": &c.TelegramEnabled, "telegram_gauges": &c.TelegramGauges}[key]; b != nil {
 			v, err := strconv.ParseBool(raw)
