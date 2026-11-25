@@ -1,0 +1,257 @@
+package accounts
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"math/big"
+	"time"
+)
+
+// Token contains metadata only. Credentials are returned separately on creation.
+type Token struct {
+	ID         string
+	AccountID  string
+	Name       string
+	Kind       string
+	Scope      string
+	CreatedAt  time.Time
+	LastUsedAt *time.Time
+	RevokedAt  *time.Time
+}
+
+func validTokenOptions(kind, scope string) bool {
+	return (kind == KindApp || kind == KindAPI || kind == KindWeb) && (scope == ScopeFull || scope == ScopeRead)
+}
+
+func createToken(ctx context.Context, tx *sql.Tx, accountID, name, kind, scope string, now time.Time) (Token, string, error) {
+	if !validTokenOptions(kind, scope) {
+		return Token{}, "", ErrInvalid
+	}
+	id, err := randomHex("tk_", 10)
+	if err != nil {
+		return Token{}, "", err
+	}
+	plain, err := randomHex("fuel_", 20)
+	if err != nil {
+		return Token{}, "", err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO tokens(id, account_id, name, kind, scope, hash, created_at)
+        SELECT ?, id, ?, ?, ?, ?, ? FROM accounts WHERE id = ? AND status = 'active'`,
+		id, name, kind, scope, secretHash(plain), stamp(now), accountID)
+	if err = affected(res, err, ErrInactive); err != nil {
+		return Token{}, "", err
+	}
+	return Token{ID: id, AccountID: accountID, Name: name, Kind: kind, Scope: scope, CreatedAt: now.UTC()}, plain, nil
+}
+
+func (s *Store) CreateToken(ctx context.Context, accountID, name, kind, scope string) (Token, string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Token{}, "", err
+	}
+	defer tx.Rollback()
+	token, plain, err := createToken(ctx, tx, accountID, name, kind, scope, s.now())
+	if err != nil {
+		return Token{}, "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return Token{}, "", err
+	}
+	return token, plain, nil
+}
+
+// Resolve returns the same sentinel for credential, storage and context failures.
+// The timestamp update uses a database condition shared by every store instance.
+func (s *Store) Resolve(ctx context.Context, plain string) (Account, string, string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Account{}, "", "", ErrUnauthorized
+	}
+	defer tx.Rollback()
+	var a Account
+	var scope, id, created string
+	err = tx.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), coalesce(a.email, ''), t.scope, t.id
+        FROM tokens t JOIN accounts a ON a.id = t.account_id
+        WHERE t.hash = ? AND t.revoked_at IS NULL AND a.status = 'active'`, secretHash(plain)).
+		Scan(&a.ID, &created, &a.Status, &a.AppleSub, &a.Email, &scope, &id)
+	if err != nil {
+		return Account{}, "", "", ErrUnauthorized
+	}
+	a.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return Account{}, "", "", ErrUnauthorized
+	}
+	now := s.now()
+	_, err = tx.ExecContext(ctx, `UPDATE tokens SET last_used_at = ? WHERE id = ?
+        AND (last_used_at IS NULL OR last_used_at <= ?)`, stamp(now), id, stamp(now.Add(-time.Minute)))
+	if err != nil || tx.Commit() != nil {
+		return Account{}, "", "", ErrUnauthorized
+	}
+	return a, scope, id, nil
+}
+
+// RevokeToken scopes the mutation to its account and preserves the first time.
+func (s *Store) RevokeToken(ctx context.Context, accountID, tokenID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE tokens SET revoked_at = coalesce(revoked_at, ?)
+        WHERE id = ? AND account_id = ?`, stamp(s.now()), tokenID, accountID)
+	return affected(res, err, ErrNotFound)
+}
+
+func (s *Store) ListTokens(ctx context.Context, accountID string) ([]Token, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, account_id, name, kind, scope, created_at, last_used_at, revoked_at
+        FROM tokens WHERE account_id = ? ORDER BY created_at, id`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Token{}
+	for rows.Next() {
+		var t Token
+		var created string
+		var used, revoked sql.NullString
+		if err = rows.Scan(&t.ID, &t.AccountID, &t.Name, &t.Kind, &t.Scope, &created, &used, &revoked); err != nil {
+			return nil, err
+		}
+		if t.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
+			return nil, err
+		}
+		if t.LastUsedAt, err = optionalTime(used); err != nil {
+			return nil, err
+		}
+		if t.RevokedAt, err = optionalTime(revoked); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func optionalTime(v sql.NullString) (*time.Time, error) {
+	if !v.Valid {
+		return nil, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, v.String)
+	return &t, err
+}
+
+const codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+func validPurpose(purpose string) bool { return purpose == PurposeWeb || purpose == PurposeTelegram }
+
+func (s *Store) CreateLinkCode(ctx context.Context, accountID, purpose string) (string, error) {
+	if !validPurpose(purpose) {
+		return "", ErrInvalid
+	}
+	var code [8]byte
+	for i := range code {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(codeAlphabet))))
+		if err != nil {
+			return "", err
+		}
+		code[i] = codeAlphabet[n.Int64()]
+	}
+	now := s.now()
+	res, err := s.db.ExecContext(ctx, `INSERT INTO link_codes(code_hash, account_id, purpose, created_at, expires_at)
+        SELECT ?, id, ?, ?, ? FROM accounts WHERE id = ? AND status = 'active'`,
+		secretHash(string(code[:])), purpose, stamp(now), stamp(now.Add(10*time.Minute)), accountID)
+	if err = affected(res, err, ErrInactive); err != nil {
+		return "", err
+	}
+	return string(code[:]), nil
+}
+
+func consumeCode(ctx context.Context, tx *sql.Tx, code, purpose string, now time.Time) (Account, error) {
+	if !validPurpose(purpose) {
+		return Account{}, ErrCode
+	}
+	var accountID string
+	err := tx.QueryRowContext(ctx, `UPDATE link_codes SET used_at = ?
+        WHERE code_hash = ? AND purpose = ? AND used_at IS NULL AND expires_at > ?
+        AND account_id IN (SELECT id FROM accounts WHERE status = 'active') RETURNING account_id`,
+		stamp(now), secretHash(code), purpose, stamp(now)).Scan(&accountID)
+	if err != nil {
+		return Account{}, ErrCode
+	}
+	return scanAccount(tx.QueryRowContext(ctx, "SELECT "+accountColumns+" FROM accounts WHERE id = ?", accountID))
+}
+
+// RedeemLinkCode consumes a code. Use the specialized methods for linked writes.
+func (s *Store) RedeemLinkCode(ctx context.Context, code, purpose string) (Account, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback()
+	a, err := consumeCode(ctx, tx, code, purpose, s.now())
+	if err != nil {
+		return Account{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Account{}, err
+	}
+	return a, nil
+}
+
+// RedeemWebCode consumes the code and creates its web token in one transaction.
+// The caller chooses the web session scope through its server policy.
+func (s *Store) RedeemWebCode(ctx context.Context, code, name, scope string) (Token, string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Token{}, "", err
+	}
+	defer tx.Rollback()
+	now := s.now()
+	a, err := consumeCode(ctx, tx, code, PurposeWeb, now)
+	if err != nil {
+		return Token{}, "", err
+	}
+	token, plain, err := createToken(ctx, tx, a.ID, name, KindWeb, scope, now)
+	if err != nil {
+		return Token{}, "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return Token{}, "", err
+	}
+	return token, plain, nil
+}
+
+// RedeemTelegramCode replaces the user's link and consumes the code atomically.
+func (s *Store) RedeemTelegramCode(ctx context.Context, code string, userID int64) (Account, error) {
+	if userID <= 0 {
+		return Account{}, ErrInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback()
+	now := s.now()
+	a, err := consumeCode(ctx, tx, code, PurposeTelegram, now)
+	if err != nil {
+		return Account{}, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO telegram_links(telegram_user_id, account_id, linked_at) VALUES (?, ?, ?)
+        ON CONFLICT(telegram_user_id) DO UPDATE SET account_id = excluded.account_id, linked_at = excluded.linked_at`, userID, a.ID, stamp(now))
+	if err != nil {
+		return Account{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Account{}, err
+	}
+	return a, nil
+}
+
+func (s *Store) ResolveTelegram(ctx context.Context, userID int64) (Account, error) {
+	a, err := scanAccount(s.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts
+        WHERE id = (SELECT account_id FROM telegram_links WHERE telegram_user_id = ?) AND status = 'active'`, userID))
+	if err != nil {
+		return Account{}, ErrUnauthorized
+	}
+	return a, nil
+}
+
+func (s *Store) UnlinkTelegram(ctx context.Context, accountID string, userID int64) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM telegram_links WHERE account_id = ? AND telegram_user_id = ?", accountID, userID)
+	return err
+}
