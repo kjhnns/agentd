@@ -367,7 +367,8 @@ func TestCodexVersion(t *testing.T) {
 		verified     []string
 		valid        bool
 	}{
-		{"production_list_empty", "codex-cli 0.158.0\n", codexVerifiedVersions, false},
+		{"production_list", "codex-cli 0.158.0\n", codexVerifiedVersions, true},
+		{"production_list_other_version", "codex-cli 0.159.0\n", codexVerifiedVersions, false},
 		{"verified", "codex-cli 0.158.0\n", []string{"0.158.0"}, true},
 		{"different", "codex-cli 0.159.0\n", []string{"0.158.0"}, false},
 		{"suffix", "codex-cli 0.158.0-dev\n", []string{"0.158.0"}, false},
@@ -388,11 +389,14 @@ func TestValidateCodex(t *testing.T) {
 	for _, tc := range []struct {
 		name, provider, body, want string
 		optIn, runs, canceled      bool
+		model                      string
 	}{
 		{name: "default", provider: "openai"},
 		{name: "unused_opt_in", provider: "openai", optIn: true},
 		{name: "no_opt_in", provider: "codex", want: "codex_experimental = true"},
-		{name: "unverified", provider: "codex", optIn: true, runs: true, body: "printf 'codex-cli 0.158.0\\n'", want: "unverified version"},
+		{name: "unverified", provider: "codex", optIn: true, runs: true, body: "printf 'codex-cli 0.157.0\\n'", want: "unverified version"},
+		{name: "unverified_model", provider: "codex", optIn: true, runs: true, body: "printf 'codex-cli 0.158.0\\n'", model: "gpt-5.1", want: "unverified model"},
+		{name: "verified_pair", provider: "codex", optIn: true, runs: true, body: "printf 'codex-cli 0.158.0\\n'", model: "gpt-6-astra"},
 		{name: "failed", provider: "codex", optIn: true, runs: true, body: "exit 7", want: "--version failed"},
 		{name: "empty", provider: "codex", optIn: true, runs: true, want: "unverified version"},
 		{name: "canceled", provider: "codex", optIn: true, canceled: true, want: "--version failed"},
@@ -409,6 +413,9 @@ func TestValidateCodex(t *testing.T) {
 			}
 			c := DefaultDaemonConfig()
 			c.ModelProvider, c.CodexBin, c.CodexHome, c.CodexExperimental = tc.provider, bin, home, tc.optIn
+			if tc.model != "" {
+				c.Model = tc.model
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if tc.canceled {
@@ -603,5 +610,17 @@ func TestCodexConstructorGate(t *testing.T) {
 				t.Fatalf("binary executed: %v", err)
 			}
 		})
+	}
+}
+
+// The provider starts only for a model the tool inventory test has covered.
+func TestCodexModelGate(t *testing.T) {
+	if err := checkCodexModel("gpt-6-astra"); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []string{"", "gpt-5.1", "gpt-5.3-codex", "gpt-6-astra-mini", "GPT-6-ASTRA"} {
+		if err := checkCodexModel(model); err == nil || !strings.Contains(err.Error(), "TestCodexToolInventory") {
+			t.Fatalf("model %q: %v", model, err)
+		}
 	}
 }

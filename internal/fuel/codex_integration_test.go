@@ -54,7 +54,7 @@ func TestCodexToolInventory(t *testing.T) {
 	if err := jpeg.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 32, 32)), nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, model := range []string{"gpt-5.1", "gpt-5.3-codex"} {
+	for _, model := range []string{"gpt-5.1", "gpt-5.3-codex", "gpt-6-astra"} {
 		for _, tc := range []struct {
 			name         string
 			images, refs int
@@ -175,7 +175,12 @@ func TestCodexToolInventory(t *testing.T) {
 						}
 						t.Logf("request %d: %d tools", i, len(request.Tools))
 						if len(request.Tools) != 0 {
-							t.Errorf("request %d carries tools; keep %s out of codexVerifiedVersions", i, strings.TrimSpace(string(version)))
+							// A verified model must carry no tools. Other models are listed for information.
+							if codexInventoryVerified(model) {
+								t.Errorf("request %d carries tools; remove %s or %s from the verified lists", i, strings.TrimSpace(string(version)), model)
+							} else {
+								t.Logf("request %d carries tools; keep model %s out of codexVerifiedModels", i, model)
+							}
 						}
 						if request.Model != model {
 							t.Errorf("model = %q, want %q", request.Model, model)
@@ -340,4 +345,13 @@ func TestCodexInventoryWrapper(t *testing.T) {
 			}
 		})
 	}
+}
+
+func codexInventoryVerified(model string) bool {
+	for _, m := range codexVerifiedModels {
+		if m == model {
+			return true
+		}
+	}
+	return false
 }

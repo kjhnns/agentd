@@ -29,9 +29,16 @@ type codexSettings struct {
 	bin, home, model, effort string
 }
 
-// NewCodex validates opt-in and the binary before allowing execution.
+// NewCodex validates opt-in, the model and the binary before allowing execution.
 func NewCodex(ctx context.Context, cfg DaemonConfig) (*Codex, error) {
-	return newCodex(ctx, cfg, codexVerifiedVersions)
+	c, err := newCodex(ctx, cfg, codexVerifiedVersions)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCodexModel(cfg.Model); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func newCodex(ctx context.Context, cfg DaemonConfig, verified []string) (*Codex, error) {
@@ -71,12 +78,31 @@ func (c *Codex) checkValidated() error {
 
 var _ Model = (*Codex)(nil)
 
-// Add a version only after TestCodexToolInventory passes on the deployment machine.
-var codexVerifiedVersions = []string{}
+// Add a version or a model only after TestCodexToolInventory passes for that pair on the
+// deployment machine. The tool list of a request depends on the model.
+// 2026-11-25, box: codex-cli 0.158.0 sends no tools for gpt-6-astra, in text and photo turns.
+// The same version sends one tool (request_user_input) for gpt-5.1 and gpt-5.3-codex.
+var codexVerifiedVersions = []string{"0.158.0"}
+var codexVerifiedModels = []string{"gpt-6-astra"}
 
-// ValidateCodex checks the experimental opt-in and the installed binary at startup.
+// ValidateCodex checks the experimental opt-in, the model and the installed binary at startup.
 func (c DaemonConfig) ValidateCodex(ctx context.Context) error {
-	return validateCodex(ctx, c, codexVerifiedVersions)
+	if err := validateCodex(ctx, c, codexVerifiedVersions); err != nil {
+		return err
+	}
+	if c.ModelProvider == "codex" {
+		return checkCodexModel(c.Model)
+	}
+	return nil
+}
+
+func checkCodexModel(model string) error {
+	for _, m := range codexVerifiedModels {
+		if model == m {
+			return nil
+		}
+	}
+	return fmt.Errorf("codex: unverified model %q; run TestCodexToolInventory (build tag integration) for this model before adding it to codexVerifiedModels", model)
 }
 
 func validateCodex(ctx context.Context, c DaemonConfig, verified []string) error {
