@@ -221,6 +221,62 @@ var compat57Records = compat57Table{
 	{"records?.[].data.note?", "string"},
 }
 
+// Records.swift: record and void decode failures are caught by RecordState.
+// Check present objects too, so polling does not silently lose their state.
+var compat57Record = compat57Table{
+	{"record_id", "string"}, {"type", "string"}, {"measured_at", "string"},
+	{"data", "object"}, {"pending?", "boolean"},
+	{"data.systolic_mmhg?", "integer"}, {"data.diastolic_mmhg?", "integer"},
+	{"data.pulse_bpm?", "integer"}, {"data.context?", "string"},
+	{"data.category?", "string"}, {"data.present?", "boolean"},
+	{"data.waist_cm?", "number"}, {"data.note?", "string"},
+}
+var compat57RecordState = compat57Join(compat57Table{
+	{"status", "string"}, {"void?", "object"}, {"void?.status", "string"},
+	{"record?", "object"},
+}, compat57Under("record?", compat57Record))
+
+// RecordResponse tolerates missing fields but needs status to finish a save.
+var compat57RecordResponse = compat57Join(compat57Table{
+	{"status?", "string"}, {"record_id?", "string"}, {"record?", "object"},
+	{"review?", "object"}, {"review?.text", "string"},
+	{"review?.set_by?", "string"}, {"review?.set_on?", "string"},
+}, compat57Under("record?", compat57Record))
+
+// APIClient.send uses APIErrorBody in Models.swift for every non-2xx answer.
+var compat57Error = compat57Table{
+	{"error", "object"}, {"error.code", "string"},
+	{"error.message", "string"}, {"error.retryable", "boolean"},
+}
+
+// FaceFetch decodes Snapshot before WatchFace projects budgets and fluids.
+// Optional v7 objects stay optional, but protect their present payloads.
+var compat57WatchSnapshot = compat57Join(compat57Snapshot, compat57Table{
+	{"budgets?", "array"}, {"context?", "object"},
+	{"context?.fluids_ml?", "object"}, {"context?.fluids_ml?.consumed", "number"},
+}, compat57Under("budgets?.[]", compat57Macro))
+
+// WatchFace and WatchSync encode these local keys with their Swift spelling.
+// These are cache and phone-transfer shapes, not extra server response keys.
+var compat57FaceSnapshot = compat57Table{
+	{"date", "string"}, {"revision", "integer"}, {"asOf", "string"},
+	{"budgets", "array"}, {"budgets.[].key", "string"},
+	{"budgets.[].unit", "string"}, {"budgets.[].kind", "string"},
+	{"budgets.[].consumed", "number"}, {"budgets.[].target?", "number"},
+	{"budgets.[].paceTargetNow?", "number"}, {"fluidsMl?", "number"},
+}
+var compat57WatchCache = compat57Join(compat57Table{
+	{"config", "object"}, {"config.url", "string"}, {"config.token", "string"},
+	{"config.generation?", "integer"},
+	{"snapshot", "object"}, {"snapshot.generation", "integer"}, {"snapshot.value", "object"},
+	{"recent", "object"}, {"recent.generation", "integer"}, {"recent.value", "array"},
+	{"frequent", "object"}, {"frequent.generation", "integer"}, {"frequent.value", "array"},
+	{"frequent.value.[].key", "string"}, {"frequent.value.[].times", "integer"},
+	{"frequent.value.[].last_eaten_at", "string"}, {"frequent.value.[].items", "array"},
+}, compat57Under("snapshot.value", compat57FaceSnapshot),
+	compat57Under("recent.value.[]", compat57RecentItem),
+	compat57Under("frequent.value.[].items.[]", compat57RecentItem))
+
 // compat57Check checks decoded JSON without depending on server response types.
 func compat57Check(root map[string]any, table compat57Table) []string {
 	if root == nil {
@@ -413,6 +469,7 @@ func TestCompat57Responses(t *testing.T) {
 				{"tap_entry", "/fuel/entry/" + tap["entry_id"].(string), compat57Entry, "items"},
 				{"spread_entry", "/fuel/entry/" + *sp.EntryID, compat57Entry, "blocks"},
 				{"snapshot", "/fuel/snapshot", compat57Snapshot, "macros"},
+				{"watch_snapshot", "/fuel/snapshot", compat57WatchSnapshot, "budgets"},
 				{"day", "/fuel/day", compat57Day, "items"},
 				{"week", "/fuel/week", compat57Week, ""},
 				{"feed", "/fuel/feed", compat57Feed, "items"},
@@ -500,6 +557,194 @@ func TestCompat57RecalibrationRevert(t *testing.T) {
 	compat57Response(t, "recalibration_revert", rh.revert("compat57-recal-revert", id), compat57Mutation)
 }
 
+func compat57HTTPResponse(t *testing.T, rec *httptest.ResponseRecorder, code int, table compat57Table) map[string]any {
+	t.Helper()
+	if rec.Code != code {
+		t.Fatalf("want HTTP %d, got %d: %s", code, rec.Code, rec.Body)
+	}
+	body := decode[map[string]any](t, rec)
+	for _, err := range compat57Check(body, table) {
+		t.Error(err)
+	}
+	return body
+}
+
+func TestCompat57RecordPolling(t *testing.T) {
+	for _, mode := range []string{"legacy", "local"} {
+		for _, state := range []struct {
+			name                 string
+			pending, voidPending bool
+			void                 bool
+		}{
+			{name: "pending", pending: true},
+			{name: "completed"},
+			{name: "voided", void: true},
+			{name: "void_pending", void: true, voidPending: true},
+		} {
+			// Local records commit synchronously and do not await Variables.
+			if mode == "local" && (state.pending || state.voidPending) {
+				continue
+			}
+			for _, record := range []struct {
+				typ  string
+				data map[string]any
+			}{
+				{"blood_pressure", bp(120, 80)},
+				{"symptom", map[string]any{"category": "none", "present": false, "note": ""}},
+				{"waist", map[string]any{"waist_cm": 84, "note": ""}},
+			} {
+				t.Run(mode+"/"+state.name+"/"+record.typ, func(t *testing.T) {
+					h := newHarnessMode(t, true, recOpts, func(o *Options) {
+						if mode == "local" {
+							o.StoreMode = mode
+						}
+					})
+					h.svc.Stop()
+					if state.pending {
+						h.vars.onPost = func(int, map[string]any) (bool, int) { return false, 503 }
+					}
+					code, status := http.StatusOK, "done"
+					if state.pending {
+						code, status = http.StatusAccepted, "pending_reconciliation"
+					}
+					saved := compat57HTTPResponse(t, h.post("/fuel/record", map[string]any{
+						"client_id": "compat57-record-save", "type": record.typ, "data": record.data,
+					}), code, compat57RecordResponse)
+					if saved["status"] != status {
+						t.Fatalf("save status: got %v, want %s", saved["status"], status)
+					}
+					id, _ := saved["record_id"].(string)
+					if r, ok := saved["record"].(map[string]any); ok {
+						id, _ = r["record_id"].(string)
+					}
+					if id == "" {
+						t.Fatal("save must identify the record to poll")
+					}
+					voidStatus := "done"
+					if state.void {
+						if state.voidPending {
+							h.vars.onPost = func(int, map[string]any) (bool, int) { return false, 503 }
+							code, voidStatus = http.StatusAccepted, "pending_reconciliation"
+						}
+						removed := compat57HTTPResponse(t, h.post("/fuel/record/void", map[string]any{
+							"client_id": "compat57-record-void", "record_id": id,
+						}), code, compat57RecordResponse)
+						if removed["status"] != voidStatus || removed["record_id"] != id {
+							t.Fatalf("void answer lost its status or record identity: %v", removed)
+						}
+					}
+					polled := compat57HTTPResponse(t, h.get("/fuel/record/"+id), http.StatusOK, compat57RecordState)
+					if polled["status"] != status {
+						t.Errorf("poll status: got %v, want %s", polled["status"], status)
+					}
+					r, ok := polled["record"].(map[string]any)
+					if !ok || r["record_id"] != id || r["type"] != record.typ || r["pending"] != state.pending {
+						t.Errorf("poll lost record identity or pending state: %v", r)
+					}
+					if state.void {
+						v, ok := polled["void"].(map[string]any)
+						if !ok || v["status"] != voidStatus {
+							t.Errorf("poll lost void status %s: %v", voidStatus, v)
+						}
+					} else if polled["void"] != nil {
+						t.Errorf("unexpected void: %v", polled["void"])
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCompat57Errors(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		retryable  bool
+		request    func(*harness) *httptest.ResponseRecorder
+	}{
+		{"auth", "unauthorized", 401, false, func(h *harness) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			h.h.ServeHTTP(rec, httptest.NewRequest("GET", "/fuel/snapshot", nil))
+			return rec
+		}},
+		{"bad_input", "bad_input", 400, false, func(h *harness) *httptest.ResponseRecorder {
+			return h.post("/fuel/record", map[string]any{})
+		}},
+		{"missing_record", "not_found", 404, false, func(h *harness) *httptest.ResponseRecorder {
+			return h.get("/fuel/record/rc_missing")
+		}},
+		{"conflict", "idempotency_conflict", 409, false, func(h *harness) *httptest.ResponseRecorder {
+			body := map[string]any{"client_id": "compat57-conflict", "type": "blood_pressure", "data": bp(120, 80)}
+			compat57HTTPResponse(h.t, h.post("/fuel/record", body), 200, compat57RecordResponse)
+			body["data"] = bp(121, 80)
+			return h.post("/fuel/record", body)
+		}},
+		{"upstream_rejected", "upstream_failed", 502, false, func(h *harness) *httptest.ResponseRecorder {
+			h.vars.onPost = func(int, map[string]any) (bool, int) { return false, 400 }
+			return h.post("/fuel/record", map[string]any{
+				"client_id": "compat57-rejected", "type": "blood_pressure", "data": bp(120, 80),
+			})
+		}},
+		{"starting", "busy", 503, true, func(h *harness) *httptest.ResponseRecorder {
+			h.svc.mu.Lock()
+			h.svc.ready = false
+			h.svc.mu.Unlock()
+			return h.get("/fuel/snapshot")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarnessMode(t, true, recOpts)
+			h.svc.Stop()
+			body := compat57HTTPResponse(t, tc.request(h), tc.status, compat57Error)
+			detail, ok := body["error"].(map[string]any)
+			if !ok || detail["code"] != tc.code || detail["retryable"] != tc.retryable {
+				t.Errorf("error detail: got %v, want %s retryable=%v", detail, tc.code, tc.retryable)
+			}
+		})
+	}
+}
+
+func TestCompat57Watch(t *testing.T) {
+	for _, schema := range []string{"legacy", "v7"} {
+		t.Run(schema, func(t *testing.T) {
+			h := newHarnessMode(t, true, func(o *Options) {
+				if schema == "v7" {
+					if err := os.WriteFile(o.TargetsFile, []byte(v2()), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			h.svc.Stop()
+			body := compat57HTTPResponse(t, h.get("/fuel/snapshot"), 200, compat57WatchSnapshot)
+			key := "macros"
+			if schema == "v7" {
+				key = "budgets"
+				context, ok := body["context"].(map[string]any)
+				if !ok || context["fluids_ml"] == nil {
+					t.Fatal("fixture must exercise v7 fluids")
+				}
+			}
+			values, ok := body[key].([]any)
+			if !ok || len(values) == 0 {
+				t.Fatalf("fixture must populate %s", key)
+			}
+		})
+	}
+	t.Run("shared_store", func(t *testing.T) {
+		raw, err := os.ReadFile("testdata/compat57/watch-cache.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		for _, err := range compat57Check(body, compat57WatchCache) {
+			t.Error(err)
+		}
+	})
+}
+
 func TestCompat57Checker(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, path, kind string
@@ -557,6 +802,9 @@ func TestCompat57RequiredPaths(t *testing.T) {
 		{"week", compat57Week}, {"feed", compat57Feed}, {"recent", compat57Recent},
 		{"frequent", compat57Frequent}, {"spreads", compat57Spreads},
 		{"spread", compat57SpreadWithCounts}, {"records", compat57Records},
+		{"record_state", compat57RecordState}, {"record_response", compat57RecordResponse},
+		{"error", compat57Error}, {"watch_snapshot", compat57WatchSnapshot},
+		{"face_snapshot", compat57FaceSnapshot}, {"watch_cache", compat57WatchCache},
 	} {
 		t.Run(response.name, func(t *testing.T) {
 			for _, field := range response.table {

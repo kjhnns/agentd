@@ -52,6 +52,9 @@ Swift would swallow. They do not require those optional containers to exist.
 | `GET /fuel/spreads` | `SpreadsPage`, `Spread.swift` | `spreads`: array of SpreadWithCounts |
 | `GET /fuel/spread/{id}` | `SpreadWithCounts`, `Spread.swift` | `spread`: Spread object; `counts`: object whose values are numbers |
 | `GET /fuel/records?type=...` | `RecordsPage`, `Records.swift` | `type`: string. Present `records` must be an array of FuelRecord |
+| `GET /fuel/record/{id}` (200, including pending writes) | `RecordState`, `Records.swift` | `status`: string. Present `void` must be an object with string `status`; present `record` must be a FuelRecord object. Swift catches failures of these two optional objects |
+| `POST /fuel/record`, `POST /fuel/record/void` (200 and 202) | `RecordResponse`, `Records.swift` | No required root member. Root must be an object. The guard checks present `status`, `record_id` (string), `record` (FuelRecord), and `review` (Instruction) |
+| Non-2xx answers on FuelClient routes | `APIErrorBody`, `APIErrorBody.Detail`, `Models.swift`; `FuelClient.send`, `APIClient.swift` | `error`: object with `code`, `message`: string and `retryable`: Boolean |
 
 Optional response fields that affect presentation or follow-up:
 
@@ -242,6 +245,34 @@ are caught with `try?`. They affect saving state, the displayed record and revie
 These record mutation shapes differ from the food MutationResponse. The scenario
 creates each record type through HTTP to populate all three records reads.
 
+Fix-round coverage also checks both record mutation responses and
+`GET /fuel/record/{id}` through the real handler for all three record types.
+"Pending", "completed" and "voided" name test scenarios, not new wire enum values:
+
+| Scenario | Save/void HTTP status | Poll HTTP status | Poll `status` | Poll `void` |
+| --- | --- | --- | --- | --- |
+| Pending record | 202 | 200 | `pending_reconciliation` | null |
+| Completed record | 200 | 200 | `done` | null |
+| Voided record | 200 | 200 | `done` | `{"status":"done"}` |
+| Pending void | 202 | 200 | `done` | `{"status":"pending_reconciliation"}` |
+
+This follows section 18.4 of the older API contract. The status of the original
+write stays `done` when its removal finishes. A pending void must not replace that
+original status. Pending writes and voids use the journal mode's failing Variables
+transport. Local SQLite writes commit synchronously, so the live local scenarios
+cover completed and voided records. All polling scenarios assert a present record
+with its original identity and the correct pending flag. Mutation scenarios assert
+the status and record identity the outbox needs to finish or poll, although those
+keys are not fatal to RecordResponse decoding.
+
+Error decoding is caught with `try?` by FuelClient.send. Losing any required key
+discards the entire structured error, including the message and explicit retry
+decision. FuelError then falls back to the HTTP status. The guard therefore checks
+all four paths, including a Boolean `error.retryable` when it is false. Live cases
+cover 400 bad input, 401 authentication, 404 record lookup, 409 idempotency conflict,
+502 rejected upstream write (not retryable), and 503 startup busy (retryable).
+`Retry-After` is an optional HTTP header, not a required JSON field.
+
 ## V7 snapshot fields and the watch
 
 `Snapshot` tries `SnapshotV7(from:)` at the same JSON root with `try?`. Consequently
@@ -273,6 +304,90 @@ available, otherwise legacy macros; fluids come from `context.fluids_ml.consumed
 otherwise legacy `intake`. Missing targets remove target/pace markers and may
 replace the carbohydrate slot with fluids. No extra server key is required by
 WatchFace beyond the audited Snapshot.
+
+The fix-round `compat57WatchSnapshot` table adds checks for present `budgets`
+(array of Macro-shaped Budget objects) and present `context.fluids_ml.consumed`
+(number). It keeps both containers optional for older snapshots. Live tests use
+legacy and schema 2 targets, and require populated v7 budgets and fluids in the
+v7 scenario. The populated snapshot scenario also runs against local SQLite.
+Budget's `provisional`, `basis` and `info` are not used by FaceSnapshot and are not
+part of this added watch table.
+
+### Watch app and complication reads
+
+The source audit includes `Watch/Sources/WatchModel.swift`,
+`WatchShared/Sources/SharedStore.swift`, and
+`WatchWidgets/Sources/FuelWidgets.swift`, in addition to FuelCore. There is no
+separate complication HTTP decoder. SharedStore's FaceFetch calls
+`FuelClient.snapshot()`, decodes the full Snapshot, projects a FaceSnapshot, and
+stores it in WatchVault. The complication calls FaceFetch when its cache is stale.
+
+| Consumer | Server response decoded | Guard and required keys |
+| --- | --- | --- |
+| WatchModel and FaceFetch; complication refresh | `GET /fuel/snapshot`: Snapshot | `compat57WatchSnapshot`; all Snapshot keys above, plus checks on present v7 budgets and fluids |
+| WatchModel recent buttons | `GET /fuel/recent`: RecentPage | `compat57Recent`; optional `items`, each requiring `key`, `item`, `last_eaten_at` |
+| WatchModel most repeated buttons | `GET /fuel/frequent`: local Page and FrequentMeal | `compat57Frequent`; `items`, each requiring `key`, `times`, `last_eaten_at`, `items` of RecentItem |
+| WatchModel chat | `GET /fuel/feed`: FeedPage | `compat57Feed`; `items`, each requiring `id`, `at`, `role`, with present items and blocks checked |
+| WatchOutbox quick actions, voice/text and repeat | `POST /fuel/log`, `/fuel/relog`: LogResponse | `compat57Log`; `status`, `entry_id`, `intent`, `photo_ids`, `items`, `blocks`, `snapshot`, including 202 |
+| WatchOutbox accepted-operation polling | `GET /fuel/entry/{id}`: EntryResponse | `compat57Entry`; `status`, `entry_id`, `items`, `blocks`, `snapshot`, including pending |
+| FuelClient errors in all watch calls | APIErrorBody | `compat57Error`; `error.code`, `error.message`, `error.retryable` |
+
+### Local watch cache and phone transfer
+
+These formats are encoded by the app, not returned by fueld. They are documented
+and exercised by `compat57WatchCache` and `watch-cache.json` without imposing local
+keys on any HTTP response. The fixture groups four separate keychain entries into
+one test object; SharedStore does not store that wrapper object.
+
+| Decoder | Required keys | Optional keys |
+| --- | --- | --- |
+| WatchConfig in WatchSync.swift | `url`, `token`: string | `generation`: integer, defaults to 0 |
+| WatchVault.Stamped<T> | `generation`: integer; `value`: T | None |
+| FaceSnapshot in WatchFace.swift | `date`, `asOf`: string; `revision`: integer; `budgets`: array of FaceBudget | `fluidsMl`: number |
+| FaceBudget | `key`, `unit`, `kind`: string; `consumed`: number | `target`, `paceTargetNow`: number |
+| Stamped snapshot value | FaceSnapshot object | As above |
+| Stamped recent value | Array of RecentItem | Same item fields as the server read |
+| Stamped frequent value | Array of FrequentMeal | Same meal/item fields as the server read |
+
+Local FaceSnapshot uses `asOf`, `fluidsMl`, and `paceTargetNow`, unlike the server's
+snake_case keys. WatchPayload is a WatchConnectivity dictionary, not JSON or a
+Decodable type: `url`, `token`, `status` are optional strings, `gen` is an optional
+integer, and `snapshot` is optional Data holding encoded FaceSnapshot. Its encoder
+also sends `v=2`; the receiver does not require or inspect `v`. The Go fixture
+checks the decoded snapshot shape, not Data transport or WatchConnectivity.
+
+## Decoder audit completeness after the fix round
+
+The audit searched `Decodable`, `init(from`, `decode(` and `Codable` in FuelCore,
+Watch and WatchShared, then traced FuelClient calls and the complication refresh.
+Including Codable matters because Swift synthesizes many response decoders without
+an explicit Decodable declaration. Every server JSON response root decoded by
+these clients now has a guard table and real-handler coverage. The remaining
+uncovered decoded response parts are:
+
+| Response part or alternate shape | Types | Reason it is outside the executable guard |
+| --- | --- | --- |
+| Snapshot's remaining optional v7 cards and Budget metadata | SnapshotV7 `day_class`, `budget_score`, `budget_next_action`; Budget `provisional`, `basis`, `info`; Lever, Coffee, Energy, Calibration, Calibration.Candidate, SnapshotStrength, SnapshotStrength.WeekSets | Each v7 part catches decode failures. This round adds the watch's budgets and SnapshotContext.Amount; the other cards remain documented optional presentation data |
+| Week calendar metadata and strength card | WeekDay, WeekStrength, StrengthPeriod, StrengthDay, StrengthVariable; optional WeekBudget and DayCell members; WeekPage `missing` | Swift catches these failures and can omit calendar details or the strength card. Required period, budget and cell paths remain guarded |
+| Record list clinician instructions and symptom rules | Instruction, RecordsPage.Rule, RecordsPage.Rules; `info` | RecordsPage catches failures. RecordResponse.review now checks Instruction when present, but that does not guard the separate clinician list shapes |
+| Recalibration badges and details on item, entry and day | Recalibration, RecalValues and recursive suggestions/items | Their custom decoders default unreadable values. The revert HTTP response is guarded, but these optional nested values are not |
+| Item lever contents in items, dishes and day rows | ItemLevers | Its numeric dictionary and brew method decode leniently. The item/dish object boundary is checked; individual lever values and day-row levers are not |
+| Day row optional data beyond dish association | DayRow metadata, amounts, MacroValues, photos, actions and recalibration | Required `row_key` and `item` and present dish associations are checked. Other optional values are documented, but the guard does not yet test their types; some malformed present values can fail the whole DayPage |
+| Recent item optional portion, photo, source, kind and intake fields | RecentItem | The guard checks identity, time, times, nested macros and dish association. Other optional members remain outside it; malformed present values can fail RecentPage or FrequentMeal |
+| Alternate day `rows` and bare recent array | DayPage, RecentPage | The app accepts these fallbacks; the current server returns day `items` and the recent object wrapper |
+
+Other decoded data is not a server response: LogRequest, SpreadChange, FixAmount,
+RecordRequest, StepsDay, MutationRequest, OutboxEntry, RecordOp, WatchOp, the saved
+open feed turns (SlowTurn.Saved), their queue enums, and MockFuelServer's request
+bodies. LaunchCache rereads Snapshot, RecentItem and FeedPage from local storage;
+it adds no wire response type. WatchConfig, Stamped, FaceSnapshot and FaceBudget
+have the local shape checks above, but Swift encoding, keychain I/O, queue replay,
+generation rejection and WatchPayload's Data envelope are not executed in Go.
+PaceMark and ChatIntent are local enums, not additional response objects.
+
+`POST /fuel/steps` ignores a successful body; `GET /fuel/photo/{id}` returns bytes.
+Neither has a decoded JSON success response to guard. Their non-2xx answers use
+the shared APIErrorBody shape.
 
 ## Scope and findings
 
