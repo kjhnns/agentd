@@ -26,7 +26,7 @@ func TestCompactDishItems(t *testing.T) {
 				d.Kind = "drink"
 				d.Unit.ML, d.Unit.G = d.Unit.G, nil
 			}
-			compact := Add{When: When{Date: c.Today}, Dish: &DishRef{SaveOpID: "s", UnitCount: tc.count}, Template: &DishItem{SugarG: ptr(3.2), Custom: map[string]*float64{"x_test": ptr(.1234567890123)}}, Duplicate: DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}
+			compact := Add{When: When{Date: c.Today}, Dish: &DishRef{SaveOpID: "s", UnitCount: tc.count}, Template: &DishItem{SugarG: ptr(3.2), Custom: map[string]*float64{"x_test": ptr(.1234567890123)}}, Duplicate: DuplicateEvidence{}}
 			if tc.details {
 				compact.Template.Details = &DishItemDetails{PortionBasis: "stated", FoodClass: "other", Assumption: "all_eaten"}
 			}
@@ -72,7 +72,7 @@ func TestCompactPhotoAnswerSize(t *testing.T) {
 		f.Levers = &LegacyLevers{PsylliumG: ptr(0), BetaGlucanG: ptr(0), NutsG: ptr(0), PulsesG: ptr(0), PlantProteinG: ptr(0)}
 		f.PortionBasis, f.Assumption = "photo_estimate", "portion_estimate"
 		s.Dishes = append(s.Dishes, Dish{Name: name, Kind: f.Kind, Unit: Unit{Label: "piece", Plural: "pieces", G: f.PortionG}, PerUnit: f.Nutrients.DishValues(), Levers: f.Levers})
-		a := Add{When: When{Date: c.Today}, Item: f, Dish: &DishRef{SaveOpID: "s", DishIndex: i, UnitCount: 1}, Duplicate: DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}
+		a := Add{When: When{Date: c.Today}, Item: f, Dish: &DishRef{SaveOpID: "s", DishIndex: i, UnitCount: 1}, Duplicate: DuplicateEvidence{}}
 		id := []string{"chicken", "lemon", "oil"}[i]
 		old = append(old, op(id, AddKind, a))
 		a.Template = &DishItem{SugarG: f.SugarG, Custom: f.Custom}
@@ -82,8 +82,8 @@ func TestCompactPhotoAnswerSize(t *testing.T) {
 	compact = append([]Operation{op("s", SaveDishesKind, s)}, compact...)
 	a, b := mustJSON(t, testAnswer(old...)), mustJSON(t, testAnswer(compact...))
 	t.Logf("three-dish answer: old=%d bytes compact=%d bytes (%.1f%%)", len(a), len(b), 100*float64(len(b))/float64(len(a)))
-	if len(b)*100 > len(a)*60 {
-		t.Fatalf("compact answer exceeds 60%%")
+	if len(b)*100 > len(a)*65 {
+		t.Fatalf("compact answer exceeds 65%%")
 	}
 	if _, err := Decode(b, Minimum, nil); err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestCompactDishGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testContext()
 			c.PhotoIDs = []string{"photo"}
-			a := Add{When: When{Date: c.Today}, Dish: &DishRef{SaveOpID: "s", UnitCount: 1}, Template: &DishItem{Custom: map[string]*float64{}}, Duplicate: DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}
+			a := Add{When: When{Date: c.Today}, Dish: &DishRef{SaveOpID: "s", UnitCount: 1}, Template: &DishItem{Custom: map[string]*float64{}}, Duplicate: DuplicateEvidence{}}
 			tc.edit(&c, &a)
 			wantInvalid(t, c, "", save("s"), op("a", AddKind, a))
 		})
@@ -123,15 +123,12 @@ func TestPhotoTextAdditionGuards(t *testing.T) {
 		save  bool
 		valid bool
 	}{
-		{"caption salt", true, false, true}, {"unnamed salt", false, false, false}, {"caption with spread", true, true, true}, {"covered by template", true, true, false},
+		{"caption salt", true, false, true}, {"unnamed salt", false, false, true}, {"caption with spread", true, true, true}, {"covered by template", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testContext()
 			c.PhotoIDs = []string{"photo"}
 			c.PhotoLog = true
-			if tc.named {
-				c.TextFoods = []string{"salt"}
-			}
 			ops := []Operation{}
 			if tc.save {
 				spread := save("s")

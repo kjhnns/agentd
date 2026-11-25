@@ -104,7 +104,7 @@ func TestValidateNormalizedSimulationProperty(t *testing.T) {
 				it.Food.ScaleG = ptr(350.06)
 				c.Items["i1"] = it
 				revised.ScaleG = ptr(400.06)
-				c.NewMeasurements = map[string]float64{"i1": 400.06}
+				c.Message = "400.06 g"
 			}
 			payload := f.Payload.(Fix)
 			payload.Change = Change{Form: "revised", Revised: &revised}
@@ -139,7 +139,7 @@ func TestNormalizedRevisionScaleReadings(t *testing.T) {
 			want := 150.1
 			if fresh {
 				food.ScaleG = ptr(200.06)
-				c.NewMeasurements = map[string]float64{"i1": 200.06}
+				c.Message = "200.06 g"
 				want = 200.1
 			}
 			f := fix("f", "share", 1).Payload.(Fix)

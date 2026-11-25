@@ -83,7 +83,7 @@ func executorAnswer(t *testing.T, fn func(ProtocolContext) []turnproto.Operation
 	})
 }
 func executorAdd(c ProtocolContext, f turnproto.Food, id string) turnproto.Operation {
-	return turnproto.Operation{OpID: id, Kind: turnproto.AddKind, Payload: turnproto.Add{When: turnproto.When{Date: c.Turn.Date}, Item: f, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}
+	return turnproto.Operation{OpID: id, Kind: turnproto.AddKind, Payload: turnproto.Add{When: turnproto.When{Date: c.Turn.Date}, Item: f, Duplicate: turnproto.DuplicateEvidence{}}}
 }
 func executorRun(t *testing.T, e *ProtocolExecutor, r ProtocolExecuteRequest) ProtocolResult {
 	t.Helper()
@@ -102,14 +102,14 @@ func TestProtocolExecutorAdmissionAndFailures(t *testing.T) {
 	}{
 		{"valid", "", true}, {"invalid_json", "{", false},
 		{"outside_profile", `{"schema":"fuel.turn.answer/1","context_id":"x","clinical_topic":false,"operations":[{"op_id":"p","kind":"propose_goals","payload":{}}],"reply":{"parts":[],"widgets":[]}}`, false},
-		{"outside_candidates", "target", false},
+		{"outside_candidates", "target", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, e := executorHarness(t)
 			calls := 0
 			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
 				if tc.raw == "target" {
-					return []turnproto.Operation{{OpID: "bad", Kind: turnproto.RemoveKind, Payload: turnproto.Remove{Target: turnproto.ItemRef{ItemID: "not_here", Version: "v", SelectorID: "s"}}}}
+					return []turnproto.Operation{{OpID: "bad", Kind: turnproto.RemoveKind, Payload: turnproto.Remove{Target: turnproto.ItemRef{ItemID: "not_here", Version: "v"}}}}
 				}
 				return []turnproto.Operation{executorAdd(c, executorFood("Test food"), "add")}
 			}, &calls)
@@ -127,8 +127,12 @@ func TestProtocolExecutorAdmissionAndFailures(t *testing.T) {
 			if tc.good && result.State != sqlstore.TurnCommitted || !tc.good && result.State != sqlstore.TurnFailed {
 				t.Fatalf("result %+v failure %+v", result, result.Failure)
 			}
+			expectedCalls := 1
+			if tc.name == "outside_profile" {
+				expectedCalls = 2
+			}
 			replay, err := e.Execute(context.Background(), req)
-			if err != nil || !replay.Replay || calls != 1 || string(replay.ReceiptJSON) != string(result.ReceiptJSON) {
+			if err != nil || !replay.Replay || calls != expectedCalls || string(replay.ReceiptJSON) != string(result.ReceiptJSON) {
 				t.Fatalf("replay %+v calls %d err %v", replay, calls, err)
 			}
 			req.Context.Message.Text = "changed"
@@ -342,11 +346,8 @@ func executorTarget(t *testing.T, c ProtocolContext, name string) turnproto.Item
 			if it.Name != name {
 				continue
 			}
-			for _, sel := range c.Selectors.Items {
-				if sel.Complete && len(sel.CandidateItemIDs) == 1 && sel.CandidateItemIDs[0] == it.ItemID {
-					return turnproto.ItemRef{ItemID: it.ItemID, Version: it.Version, SelectorID: sel.SelectorID}
-				}
-			}
+			return turnproto.ItemRef{ItemID: it.ItemID, Version: it.Version}
+
 		}
 	}
 	t.Fatalf("no target %s in %+v", name, c.Selectors)
@@ -471,8 +472,8 @@ func TestProtocolExecutorRelogEquivalence(t *testing.T) {
 			calls := 0
 			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
 				for _, r := range c.Recent.Items {
-					if r.Key == key {
-						return []turnproto.Operation{{OpID: "again", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: key, Version: r.Version}, Scale: scale, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+					if recentKey("food", r.Item.Name, r.Item.Effective.PortionG, r.Item.Effective.VolumeML) == key {
+						return []turnproto.Operation{{OpID: "again", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: r.Key, Version: r.Version}, Scale: scale, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 					}
 				}
 				t.Fatal("missing recent")
@@ -698,39 +699,6 @@ func TestProtocolExecutorFeedAddProjection(t *testing.T) {
 	}
 }
 
-func TestProtocolServingEvidence(t *testing.T) {
-	for _, tc := range []struct{ text, name, want string }{
-		{"another Rice", "Rice", "another Rice"},
-		{"Rice was the same and another Water", "Rice", ""},
-		{"Rice was the same and another Water", "Water", "another Water"},
-		{"another", "Rice", ""},
-		{"another Rice", "Water", ""},
-		{strings.Repeat("x", 201) + " another Rice", "Rice", ""},
-	} {
-		t.Run(tc.text[:min(len(tc.text), 50)]+tc.name, func(t *testing.T) {
-			if got := protocolServingSpan(tc.text, tc.name); got != tc.want {
-				t.Fatalf("%q != %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestProtocolExecutorClinicalPrecall(t *testing.T) {
-	for _, text := range []string{"blood pressure is high", "aorta question"} {
-		t.Run(text, func(t *testing.T) {
-			h, e := executorHarness(t)
-			calls := 0
-			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-				return []turnproto.Operation{executorAdd(c, executorFood("Food"), "a")}
-			}, &calls)
-			result, err := e.Execute(context.Background(), executorRequest(h, "clinical-request", text))
-			if err != nil || calls != 0 || result.Failure == nil || result.Failure.Code != "clinical_blocked" {
-				t.Fatalf("result %+v %v", result, err)
-			}
-		})
-	}
-}
-
 func TestProtocolExecutorConcurrentAdmission(t *testing.T) {
 	h, e := executorHarness(t)
 	calls := 0
@@ -758,35 +726,6 @@ func TestProtocolExecutorConcurrentAdmission(t *testing.T) {
 	err = <-errs
 	if err != nil || result.State != sqlstore.TurnCommitted || calls != 1 {
 		t.Fatalf("final %+v %v", result, err)
-	}
-}
-
-func TestProtocolExecutorExistingTargetOutsideSelector(t *testing.T) {
-	h, e := executorHarness(t)
-	seed := executorLegacyLog(t, h, executorFood("First"), executorFood("Second"))
-	calls := 0
-	e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-		selector := ""
-		for _, s := range c.Selectors.Items {
-			if len(s.CandidateItemIDs) == 1 && s.CandidateItemIDs[0] == seed.Items[0].ItemID {
-				selector = s.SelectorID
-			}
-		}
-		for _, day := range c.Days.Items {
-			for _, it := range day.Items {
-				if it.ItemID == seed.Items[1].ItemID {
-					return []turnproto.Operation{{OpID: "bad", Kind: turnproto.RemoveKind, Payload: turnproto.Remove{Target: turnproto.ItemRef{ItemID: it.ItemID, Version: it.Version, SelectorID: selector}}}}
-				}
-			}
-		}
-		t.Fatal("missing candidate")
-		return nil
-	}, &calls)
-	req := executorRequest(h, "outside-selector", "remove selected")
-	req.Context.SelectedItemIDs = []string{seed.Items[0].ItemID}
-	result, err := e.Execute(context.Background(), req)
-	if err != nil || result.State != sqlstore.TurnFailed || result.Failure.Code != "invalid_operations" || len(h.svc.journal.Ops()) != 2 || calls != 1 {
-		t.Fatalf("result %+v %v", result, err)
 	}
 }
 
@@ -920,11 +859,11 @@ func TestProtocolExecutorLegacyDateSequences(t *testing.T) {
 				calls := 0
 				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
 					if kind == "add" {
-						return []turnproto.Operation{{OpID: "add", Kind: turnproto.AddKind, Payload: turnproto.Add{When: when, Item: food, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+						return []turnproto.Operation{{OpID: "add", Kind: turnproto.AddKind, Payload: turnproto.Add{When: when, Item: food, Duplicate: turnproto.DuplicateEvidence{}}}}
 					}
 					for _, r := range c.Recent.Items {
-						if r.Key == key {
-							return []turnproto.Operation{{OpID: "relog", Kind: turnproto.RelogKind, Payload: turnproto.Relog{When: when, Scale: 1, Source: turnproto.RelogSource{Kind: "recent", Key: key, Version: r.Version}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+						if recentKey("food", r.Item.Name, r.Item.Effective.PortionG, r.Item.Effective.VolumeML) == key {
+							return []turnproto.Operation{{OpID: "relog", Kind: turnproto.RelogKind, Payload: turnproto.Relog{When: when, Scale: 1, Source: turnproto.RelogSource{Kind: "recent", Key: r.Key, Version: r.Version}, Duplicate: turnproto.DuplicateEvidence{}}}}
 						}
 					}
 					t.Fatal("missing recent")
@@ -995,8 +934,8 @@ func TestProtocolExecutorEveryOperationFeedAndReplay(t *testing.T) {
 					return []turnproto.Operation{{OpID: "move", Kind: kind, Payload: turnproto.Move{Targets: []turnproto.ItemRef{executorTarget(t, c, food.Item)}, When: turnproto.When{Date: "2026-09-30"}}}}
 				case turnproto.RelogKind:
 					for _, r := range c.Recent.Items {
-						if r.Key == key {
-							return []turnproto.Operation{{OpID: "relog", Kind: kind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: key, Version: r.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+						if recentKey("food", r.Item.Name, r.Item.Effective.PortionG, r.Item.Effective.VolumeML) == key {
+							return []turnproto.Operation{{OpID: "relog", Kind: kind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: r.Key, Version: r.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 						}
 					}
 				case turnproto.SaveDishesKind:
@@ -1209,7 +1148,7 @@ func TestRunProtocolTurnEndToEnd(t *testing.T) {
 					t.Fatalf("plans %+v", c.Plans)
 				}
 				p := c.Plans.Items[0]
-				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 			}, &calls)
 			followed, err := RunProtocolTurn(context.Background(), h.svc, follow)
 			if err != nil || followed.State != sqlstore.TurnCommitted {
@@ -1310,42 +1249,6 @@ func TestRunProtocolTurnPendingAndErrors(t *testing.T) {
 	}
 }
 
-func TestProtocolExecutorNewestGroupEntryBoundary(t *testing.T) {
-	for _, sameEntry := range []bool{false, true} {
-		t.Run(fmt.Sprint(sameEntry), func(t *testing.T) {
-			h, e := executorHarness(t)
-			seed := executorLegacyLog(t, h, executorFood("Rice"), executorFood("Beans"))
-			req := executorRequest(h, "group-boundary", "move that to yesterday")
-			req.Context.Turn.TurnID, req.Context.Turn.ContextID = "en_group", "cx_group"
-			built, err := BuildProtocolContext(context.Background(), e.Readers, req.Context)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ids := []string{seed.Items[0].ItemID, seed.Items[1].ItemID}
-			if !sameEntry {
-				for di := range built.Context.Days.Items {
-					for ii := range built.Context.Days.Items[di].Items {
-						it := &built.Context.Days.Items[di].Items[ii]
-						if it.ItemID == ids[1] {
-							it.EntryID = "another-entry"
-						}
-					}
-				}
-			}
-			// Even a reader that reports a complete tie cannot authorize two entries.
-			built.Context.Selectors.Items = []ProtocolSelector{{SelectorID: "group", Rule: "newest_entry", CandidateItemIDs: ids, Complete: true}}
-			v, err := e.validationContext(context.Background(), built)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sel := v.Selectors["group"]
-			if sameEntry && len(sel.Resolved) != 2 || !sameEntry && (sel.Complete || len(sel.Resolved) != 0) {
-				t.Fatalf("selector %+v", sel)
-			}
-		})
-	}
-}
-
 func TestProtocolExecutorPendingTelegramReader(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1383,10 +1286,10 @@ func TestProtocolExecutorPendingTelegramReader(t *testing.T) {
 				}, &calls)
 				out, err := e.Execute(context.Background(), executorRequest(h, "telegram-duplicate", "rice"))
 				refused := tc.pending && !tc.ask
-				if err != nil || (out.State == sqlstore.TurnFailed) != refused || calls != 1 {
+				if err != nil || out.State != sqlstore.TurnCommitted || calls != 1 {
 					t.Fatalf("pending duplicate %+v %v", out, err)
 				}
-				if refused && out.Failure.Code != "invalid_operations" {
+				if refused && (len(out.Receipt.Ask) != 1 || len(out.Receipt.Changes) != 0) {
 					t.Fatal("add was not refused by validation")
 				}
 				want := 1

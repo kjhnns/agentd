@@ -3,8 +3,6 @@ package turnproto
 import (
 	"fmt"
 	"math"
-	"strings"
-	"time"
 )
 
 type NewItem struct {
@@ -162,18 +160,6 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 					return fail(o.OpID, err)
 				}
 				p.Item = f
-				for _, grant := range c.ServingEvidence {
-					if NameKey(grant.Name) == NameKey(f.Item) && grant.Date == p.When.Date && grant.Span != "" && strings.Contains(c.Message, grant.Span) && sameSet(grant.CandidateIDs, p.Duplicate.CandidateIDs) {
-						p.Duplicate.Choice, p.Duplicate.UserSpan = "additional_serving", ptrString(grant.Span)
-						break
-					}
-				}
-				if noDuplicateCandidates(f, p.When, c, written) {
-					if len(p.Duplicate.CandidateIDs) != 0 {
-						return fail(o.OpID, issue("duplicate", "duplicate", "claimed duplicate candidate does not exist"))
-					}
-					p.Duplicate = DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}
-				}
 				n.operations[oi].Payload = p
 			}
 			if why := hardPlausibility(f); why != "" {
@@ -227,6 +213,7 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 						return fail(o.OpID, err)
 					}
 					f = nf
+					p.Dishes[i].Name = f.Item
 					p.Dishes[i].Unit.G = f.PortionG
 					p.Dishes[i].Unit.ML = f.VolumeML
 					p.Dishes[i].PerUnit = f.Nutrients.DishValues()
@@ -255,9 +242,6 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 			if !it.FuelOwned && (p.Change.Form == "revised" || !contains(it.AllowedForms, p.Change.Form)) {
 				return fail(o.OpID, issue("change", "ownership", "imported item does not support this fix"))
 			}
-			if c.MoreTargets[it.ID] && (p.Change.Value == nil || *p.Change.Value <= 0 || !strings.HasSuffix(p.Change.Form, "_delta")) {
-				return fail(o.OpID, issue("change", "more", "more requires a positive delta"))
-			}
 			if p.Change.Form == "revised" {
 				f := *p.Change.Revised
 				if f.Kind != it.Food.Kind {
@@ -275,8 +259,12 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 				}
 				// An explicit later measurement may replace the previous reading.
 				if normalize && it.Food.ScaleG != nil {
-					reading, fresh := c.NewMeasurements[it.ID]
-					fresh = fresh && f.ScaleG != nil && *f.ScaleG == reading
+					fresh := false
+					if f.ScaleG != nil {
+						for _, a := range amounts(c.Message) {
+							fresh = fresh || !a.volume && a.value == *f.ScaleG
+						}
+					}
 					if !fresh && (f.ScaleG == nil || *f.ScaleG != *it.Food.ScaleG) {
 						f.ScaleG = it.Food.ScaleG
 					}
@@ -308,9 +296,6 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 			}
 			if err = foodBounds(it.Food, c, false); err != nil {
 				return fail(o.OpID, err)
-			}
-			if c.MoreTargets[it.ID] && reduces(before.Food, it.Food) {
-				return fail(o.OpID, issue("change", "more", "more cannot reduce known intake"))
 			}
 			if _, ok := original[it.ID]; !ok {
 				original[it.ID] = before
@@ -358,18 +343,13 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 			delete(written, it.ID)
 			r.Steps = append(r.Steps, Step{o.OpID, o.Kind, it.ID, &before, nil})
 		case Relog:
-			if c.PhotoLog && len(r.Spreads) != 1 {
-				return fail(o.OpID, issue("source", "photo", "photo relog requires preceding save_dishes"))
-			}
 			items := []Item{}
 			confirmed := false
 			switch p.Source.Kind {
 			case "item":
 				it, ok := c.Items[p.Source.Key]
-				today, _ := time.Parse("2006-01-02", c.Today)
-				yesterday := today.AddDate(0, 0, -1).Format("2006-01-02")
-				if !ok || it.ID == "" || it.Hidden || it.Version != p.Source.Version || (it.When.Date != c.Today && it.When.Date != yesterday) {
-					return fail(o.OpID, issue("source", "source", "item source is missing, stale or outside today and yesterday"))
+				if !ok || it.ID == "" || it.Hidden || it.Version != p.Source.Version {
+					return fail(o.OpID, issue("source", "target_guard", "item source is missing or stale"))
 				}
 				if contains(r.Removed, it.ID) {
 					return fail(o.OpID, issue("source", "removed", "item was already removed"))
@@ -380,13 +360,13 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 				items = append(items, it)
 			case "recent":
 				src, ok := c.Recent[p.Source.Key]
-				if !ok || src.Version != p.Source.Version || p.Source.SelectorID != nil || src.Item.Hidden {
-					return fail(o.OpID, issue("source", "source", "recent source is missing or its version changed"))
+				if !ok || src.Version != p.Source.Version || src.Item.Hidden {
+					return fail(o.OpID, issue("source", "target_guard", "recent source is missing or its version changed"))
 				}
 				items = append(items, src.Item)
 			case "plan":
 				src, ok := c.Plans[p.Source.Key]
-				if !ok || !src.Selected || src.Consumed || contains(r.ConsumedPlans, p.Source.Key) || src.Version != p.Source.Version || src.Purpose != "meal" || p.Scale != 1 || p.Source.SelectorID != nil || len(src.Items) == 0 || len(src.Items) > 12 {
+				if !ok || src.Consumed || contains(r.ConsumedPlans, p.Source.Key) || src.Version != p.Source.Version || src.Purpose != "meal" || p.Scale != 1 || len(src.Items) == 0 || len(src.Items) > 12 {
 					return fail(o.OpID, issue("source", "plan", "plan is not consumable"))
 				}
 				items = clone(src.Items)
@@ -412,15 +392,6 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 						items[i].Dish.Count = round(items[i].Dish.Count * p.Scale)
 					}
 				}
-			}
-			if normalize && len(items) == 1 {
-				for _, grant := range c.ServingEvidence {
-					if NameKey(grant.Name) == NameKey(items[0].Food.Item) && grant.Date == p.When.Date && grant.Span != "" && strings.Contains(c.Message, grant.Span) && sameSet(grant.CandidateIDs, p.Duplicate.CandidateIDs) {
-						p.Duplicate.Choice, p.Duplicate.UserSpan = "additional_serving", ptrString(grant.Span)
-						break
-					}
-				}
-				n.operations[oi].Payload = p
 			}
 			if err := addItems(o.OpID, items, p.When, p.Duplicate, confirmed); err != nil {
 				return fail(o.OpID, err)
@@ -539,129 +510,14 @@ func recount(it *Item) error {
 	}
 	return nil
 }
-func reduces(a, b Food) bool {
-	if b.Kcal < a.Kcal || b.ProteinG < a.ProteinG || b.CarbsG < a.CarbsG || b.FatG < a.FatG || b.SatFatG < a.SatFatG {
-		return true
-	}
-	for _, pair := range [][2]*float64{{a.PortionG, b.PortionG}, {a.VolumeML, b.VolumeML}} {
-		if pair[0] != nil && (pair[1] == nil || *pair[1] < *pair[0]) {
-			return true
-		}
-	}
-	if a.Levers != nil {
-		if b.Levers == nil {
-			for _, p := range leverPointers(a.Levers) {
-				if *p != nil {
-					return true
-				}
-			}
-		} else {
-			x, y := leverPointers(a.Levers), leverPointers(b.Levers)
-			for i, p := range x {
-				if *p != nil && (*y[i] == nil || **y[i] < **p) {
-					return true
-				}
-			}
-		}
-	}
-	x, y := nutrientPointers(&a.Nutrients), nutrientPointers(&b.Nutrients)
-	for i, p := range x {
-		if *p != nil && (*y[i] == nil || **y[i] < **p) {
-			return true
-		}
-	}
-	for k, v := range a.Custom {
-		if v != nil && (b.Custom[k] == nil || *b.Custom[k] < *v) {
-			return true
-		}
-	}
-	return false
-}
 func checkDuplicates(items []Item, w When, e DuplicateEvidence, c Context, written map[string]string, confirmedPlan bool) error {
-	candidates := []string{}
-	perName := map[string][]string{}
-	for _, it := range items {
-		name := NameKey(it.Food.Item)
-		for _, set := range c.DuplicateSets {
-			if (set.Name == "" || NameKey(set.Name) == name) && (set.Date == "" || set.Date == w.Date) {
-				if !set.Complete || set.Unresolved {
-					return issue("duplicate", "duplicate", "duplicate candidates are incomplete or unresolved")
-				}
-				for _, id := range set.CandidateIDs {
-					if !contains(perName[name], id) {
-						perName[name] = append(perName[name], id)
-					}
-				}
-			}
-		}
-		for id, key := range written {
-			if key == name+"\x00"+w.Date && !contains(perName[name], id) {
-				perName[name] = append(perName[name], id)
-			}
-		}
-		for _, id := range perName[name] {
-			if !contains(candidates, id) {
-				candidates = append(candidates, id)
-			}
+	for _, set := range c.DuplicateSets {
+		if !set.Complete || set.Unresolved {
+			return issue("duplicate", "target_guard", "a Telegram turn is pending or unavailable")
 		}
 	}
-	if !sameSet(candidates, e.CandidateIDs) {
-		return issue("duplicate", "duplicate", "candidate IDs do not equal the code candidate set")
-	}
-	if len(candidates) == 0 {
-		if e.Choice != "no_candidate" || e.UserSpan != nil {
-			return issue("duplicate", "duplicate", "no candidates requires no_candidate and null span")
-		}
-		return nil
-	}
-	if confirmedPlan && e.Choice == "confirmed_second_serving" && (e.UserSpan == nil || strings.Contains(c.Message, *e.UserSpan)) {
-		return nil
-	}
-	if e.Choice == "no_candidate" {
-		return issue("duplicate", "duplicate", "duplicate needs serving evidence")
-	}
-	for name, ids := range perName {
-		if len(ids) == 0 {
-			continue
-		}
-		authorized := false
-		for _, grant := range c.ServingEvidence {
-			if NameKey(grant.Name) != name || grant.Date != w.Date || !sameSet(ids, grant.CandidateIDs) {
-				continue
-			}
-			switch e.Choice {
-			case "additional_serving":
-				authorized = e.UserSpan != nil && *e.UserSpan == grant.Span && grant.Span != "" && strings.Contains(c.Message, grant.Span)
-			case "confirmed_second_serving":
-				authorized = grant.Confirmed && (e.UserSpan == nil || strings.Contains(c.Message, *e.UserSpan))
-			}
-			if authorized {
-				break
-			}
-		}
-		if !authorized {
-			return issue("duplicate", "duplicate", "no food-specific serving evidence")
-		}
+	if e.QuestionID != nil && (*e.QuestionID == "" || *e.QuestionID != c.PendingQuestionID) {
+		return issue("duplicate.question_id", "duplicate", "duplicate question is missing or expired")
 	}
 	return nil
 }
-
-// Empty complete sets make the model's choice and span redundant.
-func noDuplicateCandidates(f Food, w When, c Context, written map[string]string) bool {
-	name := NameKey(f.Item)
-	for _, set := range c.DuplicateSets {
-		if (set.Name == "" || NameKey(set.Name) == name) && (set.Date == "" || set.Date == w.Date) {
-			if !set.Complete || set.Unresolved || len(set.CandidateIDs) > 0 {
-				return false
-			}
-		}
-	}
-	for _, key := range written {
-		if key == name+"\x00"+w.Date {
-			return false
-		}
-	}
-	return true
-}
-
-func ptrString(s string) *string { return &s }

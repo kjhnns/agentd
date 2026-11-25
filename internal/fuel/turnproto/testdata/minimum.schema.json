@@ -58,24 +58,8 @@
             "duplicate": {
               "additionalProperties": false,
               "properties": {
-                "candidate_ids": {
-                  "items": {
-                    "$ref": "#/$defs/id"
-                  },
-                  "maxItems": 44,
-                  "minItems": 0,
-                  "type": "array"
-                },
-                "choice": {
-                  "enum": [
-                    "no_candidate",
-                    "additional_serving",
-                    "confirmed_second_serving"
-                  ],
-                  "type": "string"
-                },
-                "user_span": {
-                  "maxLength": 200,
+                "question_id": {
+                  "maxLength": 128,
                   "minLength": 1,
                   "type": [
                     "string",
@@ -84,9 +68,7 @@
                 }
               },
               "required": [
-                "candidate_ids",
-                "choice",
-                "user_span"
+                "question_id"
               ],
               "type": [
                 "object",
@@ -103,14 +85,8 @@
                   "additionalProperties": false,
                   "properties": {
                     "assumption": {
-                      "enum": [
-                        "none",
-                        "all_eaten",
-                        "portion_estimate",
-                        "edible_part",
-                        "label_scaled",
-                        "default_drink"
-                      ],
+                      "maxLength": 400,
+                      "minLength": 0,
                       "type": "string"
                     },
                     "food_class": {
@@ -198,7 +174,7 @@
           "items": {
             "$ref": "#/$defs/choice"
           },
-          "maxItems": 6,
+          "maxItems": 60,
           "minItems": 0,
           "type": "array"
         },
@@ -264,14 +240,8 @@
               ]
             },
             "assumption": {
-              "enum": [
-                "none",
-                "all_eaten",
-                "portion_estimate",
-                "edible_part",
-                "label_scaled",
-                "default_drink"
-              ],
+              "maxLength": 400,
+              "minLength": 0,
               "type": "string"
             },
             "caffeine_mg": {
@@ -534,14 +504,14 @@
           "minLength": 1,
           "type": "string"
         },
-        "selector_id": {
+        "version": {
           "$ref": "#/$defs/id"
         }
       },
       "required": [
         "item_id",
         "label",
-        "selector_id"
+        "version"
       ],
       "type": "object"
     },
@@ -771,24 +741,8 @@
     "duplicate": {
       "additionalProperties": false,
       "properties": {
-        "candidate_ids": {
-          "items": {
-            "$ref": "#/$defs/id"
-          },
-          "maxItems": 44,
-          "minItems": 0,
-          "type": "array"
-        },
-        "choice": {
-          "enum": [
-            "no_candidate",
-            "additional_serving",
-            "confirmed_second_serving"
-          ],
-          "type": "string"
-        },
-        "user_span": {
-          "maxLength": 200,
+        "question_id": {
+          "maxLength": 128,
           "minLength": 1,
           "type": [
             "string",
@@ -797,9 +751,7 @@
         }
       },
       "required": [
-        "candidate_ids",
-        "choice",
-        "user_span"
+        "question_id"
       ],
       "type": "object"
     },
@@ -871,14 +823,8 @@
           ]
         },
         "assumption": {
-          "enum": [
-            "none",
-            "all_eaten",
-            "portion_estimate",
-            "edible_part",
-            "label_scaled",
-            "default_drink"
-          ],
+          "maxLength": 400,
+          "minLength": 0,
           "type": "string"
         },
         "caffeine_mg": {
@@ -1119,10 +1065,39 @@
     "item_ref": {
       "additionalProperties": false,
       "properties": {
-        "item_id": {
-          "$ref": "#/$defs/id"
+        "disambiguator": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "amount",
+                "time",
+                "order"
+              ],
+              "type": "string"
+            },
+            "user_span": {
+              "maxLength": 200,
+              "minLength": 0,
+              "type": "string"
+            },
+            "value": {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "user_span",
+            "value"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
         },
-        "selector_id": {
+        "item_id": {
           "$ref": "#/$defs/id"
         },
         "version": {
@@ -1130,8 +1105,8 @@
         }
       },
       "required": [
+        "disambiguator",
         "item_id",
-        "selector_id",
         "version"
       ],
       "type": "object"
@@ -1616,14 +1591,6 @@
           ],
           "type": "string"
         },
-        "selector_id": {
-          "maxLength": 128,
-          "minLength": 1,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "version": {
           "$ref": "#/$defs/id"
         }
@@ -1631,7 +1598,6 @@
       "required": [
         "key",
         "kind",
-        "selector_id",
         "version"
       ],
       "type": "object"

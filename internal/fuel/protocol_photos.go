@@ -128,15 +128,12 @@ func BuildProtocolPhotos(ctx context.Context, r ProtocolPhotoReader, current []P
 			continue
 		}
 		priority := 0
-		if s.Rule == "newest_entry" {
-			priority = 1
-		}
 		old, exists := selected[it.PhotoEntryID]
 		if !exists || priority < old.priority {
 			selected[it.PhotoEntryID] = candidate{it.PhotoEntryID, it.CreatedAt, priority}
 		}
 	}
-	if protocolDeictic(text) {
+	if len(current) == 0 {
 		newest := time.Time{}
 		for _, it := range items {
 			if it.Kind == "food" && it.EntryID != "" && it.CreatedAt.After(newest) {

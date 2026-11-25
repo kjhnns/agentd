@@ -2538,7 +2538,7 @@ func writeProtocolLog(w http.ResponseWriter, out ProtocolTurnResponse) {
 }
 
 func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in logInput, imgs []*processedImage, transcript *string, eatenAt, now time.Time, loc *time.Location) {
-	loc, err := s.accountLocation(ctx)
+	loc, err := s.protocolRequestLocation(ctx, in.LocalTime)
 	if err != nil {
 		protocolHTTPError(w, err)
 		return

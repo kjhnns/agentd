@@ -59,9 +59,9 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	d := map[string]any{}
 	d["id"] = str(128)
 	d["when"] = obj(fields{"date": dateSchema(), "time": nullable(fields{"type": "string", "pattern": `^([01][0-9]|2[0-3]):[0-5][0-9]$`})})
-	d["item_ref"] = obj(fields{"item_id": ref("id"), "version": ref("id"), "selector_id": ref("id")})
+	d["item_ref"] = obj(fields{"item_id": ref("id"), "version": ref("id"), "disambiguator": nullable(obj(fields{"kind": enum("amount", "time", "order"), "value": str(32), "user_span": fields{"type": "string", "minLength": 0, "maxLength": 200}}))})
 	d["dish_ref"] = obj(fields{"save_op_id": ref("id"), "dish_index": integer(0, 19), "unit_count": fields{"type": "number", "exclusiveMinimum": float64(0)}})
-	d["duplicate"] = obj(fields{"choice": enum("no_candidate", "additional_serving", "confirmed_second_serving"), "candidate_ids": set(ref("id"), 0, 44), "user_span": nullable(str(200))})
+	d["duplicate"] = obj(fields{"question_id": nullable(str(128))})
 	d["levers"] = leversSchema()
 	dishNutrients := nutrientFields()
 	delete(dishNutrients, "sugar_g")
@@ -76,7 +76,7 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 		"item": str(200), "kind": enum("food", "drink", "supplement"), "portion_g": nullable(positive(5000)), "volume_ml": nullable(number(0, 5000)),
 		"portion_basis": enum("stated", "scale", "label", "photo_estimate", "unspecified"), "scale_g": nullable(positive(5000)), "staple_key": nullable(str(128)),
 		"food_class": enum("leafy_vegetable", "vegetable", "fruit", "meat_fish", "dairy", "grain_starch", "nuts_seeds", "oil_fat", "sweet", "mixed_dish", "drink", "supplement", "other"),
-		"custom":     ref("custom"), "levers": nullable(leversSchema()), "assumption": enum("none", "all_eaten", "portion_estimate", "edible_part", "label_scaled", "default_drink"),
+		"custom":     ref("custom"), "levers": nullable(leversSchema()), "assumption": fields{"type": "string", "minLength": 0, "maxLength": 400},
 	}) {
 		f[k] = v
 	}
@@ -85,8 +85,8 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	d["dish"] = obj(fields{"name": str(60), "kind": enum("food", "drink", "supplement"), "photo_index": integer(0, 3), "x": nullable(number(0, 1)), "y": nullable(number(0, 1)), "unit": ref("unit"), "per_unit": ref("nutrients"), "levers": nullable(leversSchema())})
 	d["change"] = obj(fields{"form": enum("portion_g", "volume_ml", "share", "portion_g_delta", "volume_ml_delta", "count_delta", "revised"), "value": nullable(number(-5000, 5000)), "revised": nullable(obj(f))})
 	d["evidence"] = obj(fields{"basis": enum("stored_amount", "user_description", "photo", "label"), "user_span": nullable(str(200)), "photo_ids": set(ref("id"), 0, 8)})
-	d["relog_source"] = obj(fields{"kind": enum("recent", "item", "plan"), "key": ref("id"), "version": ref("id"), "selector_id": nullable(str(128))})
-	d["choice"] = obj(fields{"selector_id": ref("id"), "item_id": ref("id"), "label": str(80)})
+	d["relog_source"] = obj(fields{"kind": enum("recent", "item", "plan"), "key": ref("id"), "version": ref("id")})
+	d["choice"] = obj(fields{"item_id": ref("id"), "version": ref("id"), "label": str(80)})
 	payloads := fields{
 		"add":         obj(fields{"when": ref("when"), "item": ref("food"), "dish": nullable(d["dish_ref"].(fields)), "duplicate": ref("duplicate")}),
 		"fix":         obj(fields{"target": ref("item_ref"), "change": ref("change"), "evidence": ref("evidence")}),
@@ -95,7 +95,7 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 		"relog":       obj(fields{"source": ref("relog_source"), "scale": number(0.5, 2), "when": ref("when"), "duplicate": ref("duplicate")}),
 		"save_dishes": obj(fields{"title": str(60), "photo_indexes": set(integer(0, 3), 1, 4), "dishes": array(ref("dish"), 1, 20)}),
 		"plan":        obj(fields{"label": str(60), "date": dateSchema(), "purpose": enum("meal", "comparison"), "items": array(ref("food"), 1, 12)}),
-		"ask":         obj(fields{"purpose": enum("answer", "clarify", "scope", "identity", "no_food"), "choices": array(ref("choice"), 0, 6), "missing": set(enum("item", "date", "amount", "photo", "source", "plan", "duplicate"), 0, 7)}),
+		"ask":         obj(fields{"purpose": enum("answer", "clarify", "scope", "identity", "no_food"), "choices": array(ref("choice"), 0, 60), "missing": set(enum("item", "date", "amount", "photo", "source", "plan", "duplicate"), 0, 7)}),
 	}
 	if profile == Minimum {
 		details := obj(fields{"portion_basis": f["portion_basis"], "scale_g": f["scale_g"], "food_class": f["food_class"], "assumption": f["assumption"]})

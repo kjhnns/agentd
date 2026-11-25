@@ -82,6 +82,8 @@ type ProtocolResult struct {
 // Operation references in reply use local op_id; changes resolves stored IDs.
 // This receipt confirms local commit only. It makes no remote export claim.
 type ProtocolReceipt struct {
+	ChoiceLabels map[string]string            `json:"choice_labels,omitempty"`
+	Weeks        map[string]ProtocolDayTotals `json:"weeks,omitempty"`
 	Turn         ProtocolTurn                 `json:"turn"`
 	Schema       string                       `json:"schema"`
 	TurnID       string                       `json:"turn_id"`
@@ -169,9 +171,7 @@ func protocolRequestHash(r ProtocolExecuteRequest) string {
 // The Service and Store must share one authoritative local database and one owner.
 // Every writer must join the lifecycle barrier before enabling account traffic.
 func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteRequest) (ProtocolResult, error) {
-	if protocolOptimized(e.Transport) {
-		ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now()})
-	}
+	ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now()})
 	if e.Service == nil || e.Service.local == nil || e.Store == nil || e.Transport == nil || req.ClientID == "" {
 		return ProtocolResult{}, errors.New("protocol: local service, consumer store, transport and client id required")
 	}
@@ -226,10 +226,11 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			return er
 		}
 		metadata, er := json.Marshal(struct {
-			Schema string          `json:"schema"`
-			Turn   ProtocolTurn    `json:"turn"`
-			Audit  json.RawMessage `json:"audit"`
-		}{"fuel.turn.admission/1", req.Context.Turn, req.Metadata})
+			Schema    string          `json:"schema"`
+			Turn      ProtocolTurn    `json:"turn"`
+			Audit     json.RawMessage `json:"audit"`
+			InputHash string          `json:"input_hash"`
+		}{"fuel.turn.admission/1", req.Context.Turn, req.Metadata, protocolInputHash(req)})
 		if er != nil {
 			return er
 		}
@@ -246,9 +247,6 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	if replay {
 		return protocolStoredResult(turn, true)
 	}
-	if clinicalWords(req.Context.Message.Text + " " + req.Context.Message.Transcript) {
-		return e.fail(ctx, turn, "clinical_blocked", nil, nil)
-	}
 
 	readers := e.Readers
 	if readers.Days == nil {
@@ -261,12 +259,17 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	if reader, ok := readers.Goals.(*ProtocolServiceReader); ok {
 		readers.Goals = protocolLockedGoals{reader}
 	}
+	var duplicate bool
 	var lastWrite string
 	var built ProtocolContextResult
 	err = e.guarded(ctx, func() error {
 		s.stateMu.Lock()
 		defer s.stateMu.Unlock()
 		var err error
+		duplicate, req.Context.PendingQuestion, err = e.duplicateQuestion(ctx, req)
+		if err != nil {
+			return err
+		}
 		lastWrite, err = s.local.db.LocalMeta(ctx, "last_write")
 		if err == nil {
 			built, err = BuildProtocolContext(ctx, readers, req.Context)
@@ -291,63 +294,90 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	if err != nil {
 		return e.fail(ctx, turn, "schema", nil, err)
 	}
-	providerRequest := TransportRequest{Instructions: ProtocolInstructions, Context: built.JSON, Images: built.Images, Schema: schema, SchemaName: "fuel_turn_answer", Effort: e.Effort}
+	providerData, err := protocolProviderContext(req.Context, built.Context)
+	if err != nil {
+		return e.fail(ctx, turn, "context", nil, err)
+	}
+	providerRequest := TransportRequest{Instructions: ProtocolInstructions, Context: providerData, Images: built.Images, Schema: schema, SchemaName: "fuel_turn_answer", Effort: e.Effort}
 	if protocolOptimized(e.Transport) {
 		providerRequest, err = protocolProviderRequest(req.Context, built, ids, e.Effort)
 		if err != nil {
 			return e.fail(ctx, turn, "schema", nil, err)
 		}
 	}
-	providerStart := time.Now()
-	raw, usage, err := e.Transport.Call(ctx, providerRequest)
-	protocolRecordUsage(ctx, usage, time.Since(providerStart))
-	if err != nil {
-		return e.fail(ctx, turn, "transport", nil, err)
-	}
-	if err = ctx.Err(); err != nil {
-		return e.fail(ctx, turn, "cancelled", nil, err)
-	}
+	var raw json.RawMessage
+	var answer turnproto.Answer
+	var normalized *turnproto.Normalized
+	var simulated turnproto.Result
+	var issues []turnproto.Issue
 	decode := turnproto.Decode
 	if protocolOptimized(e.Transport) {
 		decode = turnproto.DecodeProvider
 	}
-	answer, err := decode(raw, turnproto.Minimum, ids)
-	if err != nil {
-		return e.fail(ctx, turn, "invalid_output", nil, err)
-	}
-	// Caption-only additions need no invented photo template.
-	for _, op := range answer.Operations {
-		if add, ok := op.Payload.(turnproto.Add); ok && add.Dish == nil && protocolServingName(vc.Message, protocolNameHead(add.Item.Item)) {
-			vc.TextFoods = append(vc.TextFoods, add.Item.Item)
-		}
-	}
-	// A literal food word can name an already complete, unique selector.
-	for _, op := range answer.Operations {
-		fix, ok := op.Payload.(turnproto.Fix)
-		if !ok || !protocolPhrase(vc.Message, fix.Target.SelectorID) {
-			continue
-		}
-		if _, exists := vc.Selectors[fix.Target.SelectorID]; exists {
-			continue
-		}
-		for _, selector := range vc.Selectors {
-			if !selector.Complete || len(selector.Resolved) != 1 || selector.Resolved[0] != fix.Target.ItemID {
-				continue
+	for attempt := 0; attempt < 2; attempt++ {
+		if duplicate {
+			answer = turnproto.Answer{Schema: turnproto.AnswerSchema, ContextID: vc.ID, Operations: []turnproto.Operation{{OpID: "duplicate", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "clarify", Choices: []turnproto.Choice{}, Missing: []string{"duplicate"}}}}, Reply: json.RawMessage(`{"parts":[],"widgets":[]}`)}
+		} else {
+			if err = ctx.Err(); err != nil {
+				return e.fail(ctx, turn, "cancelled", nil, err)
 			}
-			item := vc.Items[fix.Target.ItemID]
-			if protocolSelectorName(ProtocolItem{Name: protocolNameHead(item.Food.Item)}, fix.Target.SelectorID, false) {
-				vc.Selectors[fix.Target.SelectorID] = selector
-				break
+			start := time.Now()
+			var usage TransportUsage
+			raw, usage, err = e.Transport.Call(ctx, providerRequest)
+			protocolRecordUsage(ctx, usage, time.Since(start))
+			ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock).raw = append([]byte(nil), raw...)
+			if err != nil {
+				return e.fail(ctx, turn, "transport", nil, err)
+			}
+			if err = ctx.Err(); err != nil {
+				return e.fail(ctx, turn, "cancelled", nil, err)
+			}
+			answer, err = decode(raw, turnproto.Minimum, ids)
+			if err != nil {
+				var envelope struct {
+					Operations []json.RawMessage `json:"operations"`
+				}
+				if json.Unmarshal(raw, &envelope) != nil || envelope.Operations == nil {
+					return e.fail(ctx, turn, "invalid_output", nil, err)
+				}
 			}
 		}
-	}
-	normalized, issues := turnproto.Validate(answer, vc)
-	if len(issues) > 0 {
-		return e.fail(ctx, turn, "invalid_operations", issues, nil)
-	}
-	simulated, issues := turnproto.Simulate(normalized)
-	if len(issues) > 0 {
-		return e.fail(ctx, turn, "invalid_operations", issues, nil)
+		issues = nil
+		if err != nil {
+			issues = []turnproto.Issue{{Path: "$", Code: "decode", Message: err.Error()}}
+		} else {
+			normalized, issues = turnproto.Validate(answer, vc)
+			if len(issues) > 0 {
+				// Optional templates cannot block independent valid food adds.
+				if stripped, ok := turnproto.DropDishes(answer); ok {
+					if n, errs := turnproto.Validate(stripped, vc); len(errs) == 0 {
+						answer, normalized, issues = stripped, n, nil
+					}
+				}
+			}
+			if len(issues) > 0 {
+				if guarded, ok := protocolGuardAnswer(vc, answer, issues); ok {
+					answer = guarded
+					normalized, issues = turnproto.Validate(answer, vc)
+				}
+			}
+			if len(issues) == 0 {
+				simulated, issues = turnproto.Simulate(normalized)
+			}
+		}
+		if len(issues) == 0 {
+			break
+		}
+		if attempt == 1 || duplicate {
+			return e.fail(ctx, turn, "invalid_operations", issues, nil)
+		}
+		// Keep the complete stable prefix and original context in the repair call.
+		repair, _ := json.Marshal(struct {
+			Issues []turnproto.Issue `json:"issues"`
+		}{issues})
+		providerRequest.Context = append(append(append([]byte(nil), providerRequest.Context[:len(providerRequest.Context)-1]...), []byte(`,"repair":`)...), repair...)
+		providerRequest.Context = append(providerRequest.Context, '}')
+		err = nil
 	}
 	var result ProtocolResult
 	err = e.guarded(ctx, func() error {
@@ -358,7 +388,35 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			return er
 		}
 		if !bytes.Equal(built.JSON, fresh.JSON) {
-			return errors.New("protocol: context changed before commit")
+			targeted := false
+			for _, op := range answer.Operations {
+				switch op.Kind {
+				case turnproto.FixKind, turnproto.RemoveKind, turnproto.MoveKind, turnproto.RelogKind:
+					targeted = true
+				}
+			}
+			if !targeted {
+				return errors.New("protocol: context changed before commit")
+			}
+			current, err := e.validationContext(ctx, fresh)
+			if err != nil {
+				return err
+			}
+			answer.ContextID = current.ID
+			answer, _ = protocolGuardAnswer(current, answer, []turnproto.Issue{{Code: "stale", Message: "context changed before commit"}})
+			normalized, issues = turnproto.Validate(answer, current)
+			if len(issues) != 0 {
+				return errors.New("protocol: fresh clarification is invalid")
+			}
+			simulated, issues = turnproto.Simulate(normalized)
+			if len(issues) != 0 {
+				return errors.New("protocol: fresh clarification cannot be simulated")
+			}
+			built = fresh
+			lastWrite, err = s.local.db.LocalMeta(ctx, "last_write")
+			if err != nil {
+				return err
+			}
 		}
 		commit, receipt, journal, er := e.materialize(ctx, turn, built, normalized, simulated, answer)
 		if er != nil {
@@ -415,6 +473,22 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 		issues = append(issues, turnproto.Issue{Code: "storage", Message: cause.Error()})
 	}
 	f := ProtocolFailure{Code: code, Issues: issues, Execution: protocolExecution(ctx)}
+	if dir := e.Service.o.ProtocolDebugDir; dir != "" {
+		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok && len(clock.raw) > 0 {
+			er := os.MkdirAll(dir, 0700)
+			if er == nil {
+				var file *os.File
+				file, er = os.OpenFile(filepath.Join(dir, t.ID+".json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+				if er == nil {
+					_, er = file.Write(clock.raw)
+					er = errors.Join(er, file.Close())
+				}
+			}
+			if er != nil {
+				f.Issues = append(f.Issues, turnproto.Issue{Path: "debug", Code: "debug_write", Message: "could not save model answer"})
+			}
+		}
+	}
 	raw, _ := json.Marshal(f)
 	var saved sqlstore.Turn
 	// Failure persistence may outlive a cancelled model, but still needs the lease.
@@ -489,7 +563,7 @@ func protocolContextItem(it ProtocolItem, loc *time.Location) turnproto.Item {
 	} else if b.Kcal > 0 {
 		share = f.Kcal / b.Kcal
 	}
-	out := turnproto.Item{ID: it.ItemID, Version: it.Version, When: turnproto.When{Date: it.RecordDate, Time: &clock}, Base: b, Food: f, Share: share, FuelOwned: it.Source == "fuel", PhotoIDs: it.PhotoIDs, CanMove: true, CanRemove: true, AllowedForms: []string{"share", "portion_g", "volume_ml", "portion_g_delta", "volume_ml_delta", "count_delta"}}
+	out := turnproto.Item{EntryID: it.EntryID, EatenAt: it.EatenAt, ID: it.ItemID, Version: it.Version, When: turnproto.When{Date: it.RecordDate, Time: &clock}, Base: b, Food: f, Share: share, FuelOwned: it.Source == "fuel", PhotoIDs: it.PhotoIDs, CanMove: true, CanRemove: true, AllowedForms: []string{"share", "portion_g", "volume_ml", "portion_g_delta", "volume_ml_delta", "count_delta"}}
 	if it.Unit != nil && it.UnitCount != nil {
 		var u turnproto.Unit
 		_ = protocolCopyJSON(it.Unit, &u)
@@ -500,16 +574,19 @@ func protocolContextItem(it ProtocolItem, loc *time.Location) turnproto.Item {
 
 func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolContextResult) (turnproto.Context, error) {
 	c := b.Context
-	loc, err := time.LoadLocation(c.Turn.TZ)
+	loc, err := protocolLoadLocation(c.Turn.TZ)
 	if err != nil {
 		return turnproto.Context{}, err
 	}
-	v := turnproto.Context{ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: accountDate(c.Turn.ReceivedAt, loc), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Selectors: map[string]turnproto.Selector{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}, MoreTargets: map[string]bool{}}
+	v := turnproto.Context{IncompleteDates: map[string]bool{}, ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: accountDate(c.Turn.ReceivedAt, loc), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}}
+	if c.PendingQuestion != nil {
+		v.PendingQuestionID = c.PendingQuestion.ID
+	}
 	for _, m := range c.Goals.Metrics {
 		v.Metrics[m.ID] = turnproto.Metric{Unit: m.Unit, Describe: m.Describe, Active: m.Active}
 	}
-	entryIDs := map[string]string{}
 	for _, day := range c.Days.Items {
+		v.IncompleteDates[day.Date] = !day.Complete || day.Unavailable
 		v.Dates[day.Date] = turnproto.DateContext{TargetsAvailable: c.Goals.Document != nil || c.Goals.LegacyTargets != nil}
 		for _, it := range day.Items {
 			pi := protocolContextItem(it, loc)
@@ -536,42 +613,10 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 				pi.Share = protocolGroupShare(g, bm)
 			}
 			v.Items[it.ItemID] = pi
-			entryIDs[it.ItemID] = it.EntryID
 		}
 	}
-	for _, sel := range c.Selectors.Items {
-		resolved := []string{}
-		if sel.Complete && len(sel.CandidateItemIDs) == 1 {
-			resolved = append(resolved, sel.CandidateItemIDs...)
-		}
-		// Group selectors are explicitly built by code for the newest entry.
-		group := strings.Contains(sel.Rule, "newest_entry")
-		if group {
-			entryID := ""
-			for _, id := range sel.CandidateItemIDs {
-				if entryIDs[id] == "" || entryID != "" && entryID != entryIDs[id] {
-					sel.Complete = false
-					resolved = nil
-					break
-				}
-				entryID = entryIDs[id]
-			}
-		}
-		if group && sel.Complete {
-			resolved = append([]string(nil), sel.CandidateItemIDs...)
-		}
-		if protocolContains(strings.Split(sel.Rule, "&"), "all_alcohol") {
-			group = true
-			if sel.Complete {
-				resolved = append([]string(nil), sel.CandidateItemIDs...)
-			}
-		}
-		v.Selectors[sel.SelectorID] = turnproto.Selector{Candidates: sel.CandidateItemIDs, Resolved: resolved, Complete: sel.Complete, Group: group}
-		for _, id := range resolved {
-			if protocolServingSpan(v.Message, v.Items[id].Food.Item) != "" {
-				v.MoreTargets[id] = true
-			}
-		}
+	for i := -7; i <= 1; i++ {
+		v.Dates[dateAdd(v.Today, i)] = turnproto.DateContext{Projected: i > 0}
 	}
 	for _, r := range c.Recent.Items {
 		it := protocolContextItem(r.Item, loc)
@@ -618,9 +663,6 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		}
 	}
 	v.PhotoLog = len(v.PhotoIDs) > 0 && (v.Mode == "auto" || v.Mode == "log")
-	if len(v.PhotoIDs) > 0 && protocolMenuText(v.Message) {
-		v.Mode, v.PhotoLog = "question", false
-	}
 	if c.Duplicates.AdditionsBlocked {
 		v.DuplicateSets = append(v.DuplicateSets, turnproto.DuplicateSet{Complete: false})
 	}
@@ -636,18 +678,6 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		}
 		for _, d := range t.Items {
 			addDuplicate(d)
-		}
-	}
-	// Serving evidence names literal user text and all code-selected candidates.
-	if protocolAdditionalServing(v.Message) {
-		byName := map[string][]string{}
-		for _, d := range v.DuplicateSets {
-			byName[d.Name] = append(byName[d.Name], d.CandidateIDs...)
-		}
-		for name, ids := range byName {
-			if span := protocolServingSpan(v.Message, name); span != "" {
-				v.ServingEvidence = append(v.ServingEvidence, turnproto.ServingEvidence{Name: name, Date: c.Turn.Date, Span: span, CandidateIDs: ids})
-			}
 		}
 	}
 	return v, nil
@@ -713,7 +743,7 @@ func protocolMetricDelta(before, after ItemMetrics) ItemMetrics {
 }
 
 func protocolAddAt(w turnproto.When, t ProtocolTurn) (time.Time, error) {
-	loc, err := time.LoadLocation(t.TZ)
+	loc, err := protocolLoadLocation(t.TZ)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -726,7 +756,7 @@ func protocolAddAt(w turnproto.When, t ProtocolTurn) (time.Time, error) {
 
 // Moves preserve the selected item's clock, including a stated replacement.
 func protocolMoveAt(w turnproto.When, t ProtocolTurn) time.Time {
-	loc, _ := time.LoadLocation(t.TZ)
+	loc, _ := protocolLoadLocation(t.TZ)
 	clock := t.EffectiveAt.In(loc).Format("15:04")
 	if w.Time != nil {
 		clock = *w.Time
@@ -828,6 +858,23 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 	s := e.Service
 	c := b.Context
 	at := s.o.Now()
+	for _, op := range n.Operations() {
+		if move, ok := op.Payload.(turnproto.Move); ok {
+			found := false
+			for _, d := range c.Days.Items {
+				found = found || d.Date == move.When.Date
+			}
+			if !found {
+				loc, _ := protocolLoadLocation(c.Turn.TZ)
+				reader := ProtocolServiceReader{Service: s}
+				d, err := reader.ProtocolDay(context.WithValue(ctx, protocolLocationKey{}, loc), move.When.Date)
+				if err != nil {
+					return sqlstore.TurnCommit{}, ProtocolReceipt{}, journalRec{}, err
+				}
+				c.Days.Items = append(c.Days.Items, d)
+			}
+		}
+	}
 	entry := Entry{Chat: protocolChat, ID: t.ID, ClientID: t.ClientID, Date: c.Turn.Date, EatenAt: c.Turn.EffectiveAt, CreatedAt: t.AcceptedAt, Intent: "question", ReqHash: t.RequestHash, UserText: c.Message.Text, PhotoIDs: []string{}, ItemIDs: []string{}, Via: protocolLegacyVia(c.Turn.Via), Clinical: answer.ClinicalTopic}
 	if c.Message.Transcript != "" {
 		entry.Transcript = &c.Message.Transcript
@@ -841,6 +888,18 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 		}
 	}
 	receipt := ProtocolReceipt{Turn: c.Turn, Schema: "fuel.turn.receipt/1", TurnID: t.ID, ContextID: c.Turn.ContextID, Changes: []ProtocolChange{}, Days: map[string]ProtocolDayTotals{}, Plans: []ProtocolPlanReceipt{}, Spreads: []Spread{}, Ask: []turnproto.Ask{}, Checks: r.Checks}
+	receipt.ChoiceLabels = map[string]string{}
+	for _, day := range c.Days.Items {
+		for _, it := range day.Items {
+			label := it.Name
+			if amount := protocolFoodAmount(protocolFood(it, false)); amount != "" {
+				label += " (" + amount + ")"
+			}
+			loc, _ := protocolLoadLocation(c.Turn.TZ)
+			label += " at " + it.EatenAt.In(loc).Format("15:04")
+			receipt.ChoiceLabels[it.ItemID] = label
+		}
+	}
 	commit := sqlstore.TurnCommit{At: at}
 	if c.Goals.Document != nil {
 		for _, m := range c.Goals.Document.Metrics {
@@ -884,7 +943,9 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			if err != nil {
 				return fail(err)
 			}
-			commit.Operations = append(commit.Operations, sqlstore.TurnOperation{Plan: &p})
+			if p.Consumable {
+				commit.Operations = append(commit.Operations, sqlstore.TurnOperation{Plan: &p})
+			}
 			change.PlanID = p.ID
 			pr := ProtocolPlanReceipt{OpID: intent.OpID, ID: p.ID, Version: p.Version, Label: p.Label, Date: intent.Plan.Plan.Date, Consumable: p.Consumable, Items: intent.Plan.Plan.Items, Totals: ProtocolTotals{intent.Plan.Totals.Values, intent.Plan.Totals.Unknown}}
 			if c.Goals.Document != nil {
@@ -1244,6 +1305,17 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			receipt.Days[legacy.Date] = day
 		}
 	}
+	week := ProtocolDayTotals{Before: ProtocolTotals{Values: map[string]float64{}, Unknown: map[string]int{}}, After: ProtocolTotals{Values: map[string]float64{}, Unknown: map[string]int{}}}
+	for date, day := range receipt.Days {
+		if date >= mondayOf(c.Turn.Date) && date <= c.Turn.Date {
+			week.Before.Values = protocolSumMaps(week.Before.Values, day.Before.Values)
+			week.Before.Unknown = protocolSumCounts(week.Before.Unknown, day.Before.Unknown)
+			week.After.Values = protocolSumMaps(week.After.Values, day.After.Values)
+			week.After.Unknown = protocolSumCounts(week.After.Unknown, day.After.Unknown)
+		}
+	}
+	week.Goals = receipt.Days[c.Turn.Date].Goals
+	receipt.Weeks = map[string]ProtocolDayTotals{mondayOf(c.Turn.Date): week}
 	replyCtx := turnproto.ReplyContext{Sources: map[string]turnproto.ReplySource{}, UnavailableSource: true}
 	for date, day := range receipt.Days {
 		metrics := []string{}
@@ -1261,9 +1333,23 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 		}
 		replyCtx.Sources["day:"+date] = source
 	}
-	// Only explicit food comparisons authorize recommendation templates.
-	lower := strings.ToLower(c.Message.Text + " " + c.Message.Transcript)
-	replyCtx.RecommendationRequested = strings.Contains(lower, "which") || strings.Contains(lower, "compare") || strings.Contains(lower, "should")
+	for key, week := range receipt.Weeks {
+		source := turnproto.ReplySource{}
+		for metric := range week.After.Values {
+			source.Metrics = append(source.Metrics, metric)
+		}
+		if week.Goals != nil {
+			for _, state := range week.Goals.States {
+				if state.Period == "week" && state.Unresolved == "" {
+					source.BudgetMetrics = append(source.BudgetMetrics, state.Metric)
+				}
+			}
+		}
+		replyCtx.Sources["week:"+key] = source
+	}
+	for _, p := range receipt.Plans {
+		replyCtx.RecommendationRequested = replyCtx.RecommendationRequested || !p.Consumable
+	}
 	receipt.Clinical = answer.ClinicalTopic
 	reply, dropped := turnproto.DecodeReply(answer.Reply, n, replyCtx)
 	receipt.Reply, _ = json.Marshal(reply)
@@ -1332,22 +1418,6 @@ func (r protocolLockedGoals) ProtocolGoals(ctx context.Context, date string) (Pr
 func protocolLegacyVia(via string) string {
 	if via == ViaTelegram {
 		return via
-	}
-	return ""
-}
-
-// protocolServingSpan grants only a food-specific literal addition clause.
-func protocolServingSpan(message, name string) string {
-	if name == "" {
-		return ""
-	}
-	for _, part := range strings.FieldsFunc(message, func(r rune) bool { return r == ';' || r == '\n' || r == '.' }) {
-		for _, clause := range strings.Split(part, " and ") {
-			clause = strings.TrimSpace(clause)
-			if len([]rune(clause)) <= 200 && protocolAdditionalServing(clause) && protocolServingName(clause, name) {
-				return clause
-			}
-		}
 	}
 	return ""
 }
@@ -1427,7 +1497,7 @@ type ProtocolTurnResponse struct {
 // and ErrProtocolTurnDisabled or other storage/context errors to 503.
 // Use the existing error envelope, including status and error.retryable.
 // A nonempty TurnID on error may already be committed. Retry that ID, not a backend.
-// Invalid model output is a terminal failed payload, not an error or a second call.
+// Invalid operation lists get one repair attempt before a terminal failed payload.
 func RunProtocolTurn(ctx context.Context, s *Service, req ProtocolTurnRequest) (ProtocolTurnResponse, error) {
 	e, err := protocolTurnExecutor(s)
 	if err != nil {
@@ -1436,7 +1506,7 @@ func RunProtocolTurn(ctx context.Context, s *Service, req ProtocolTurnRequest) (
 	if req.Transport == nil || req.Request.ClientID == "" || req.Request.Context.Turn.Provider == "" || req.Request.Context.Turn.Model == "" || req.Request.Context.Turn.StateRevision == "" || req.Request.Context.Turn.Profile != "" && req.Request.Context.Turn.Profile != "minimum" || len(req.Request.Metadata) > 0 && !json.Valid(req.Request.Metadata) {
 		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
 	}
-	if _, err := time.LoadLocation(req.Request.Context.Turn.TZ); err != nil {
+	if _, err := protocolLoadLocation(req.Request.Context.Turn.TZ); err != nil {
 		return ProtocolTurnResponse{}, ErrProtocolTurnRequest
 	}
 	if !protocolOneOf(req.Request.Context.Turn.Mode, "auto", "log", "question", "later") || !protocolOneOf(req.Request.Context.Turn.Via, "app", "web", "telegram") {
@@ -1468,30 +1538,4 @@ func protocolTurnExecutor(s *Service) (*ProtocolExecutor, error) {
 		return s.commitStore(ctx, func(context.Context) error { return fn() })
 	}
 	return e, nil
-}
-
-func protocolAdditionalServing(text string) bool {
-	for _, word := range []string{"not", "no", "never", "without", "nicht", "kein", "keine", "keinen", "keinem", "keiner", "keines"} {
-		if protocolPhrase(text, word) {
-			return false
-		}
-	}
-	for _, phrase := range []string{"again", "second", "the usual", "noch ein", "noch eine", "noch einen", "noch zwei", "nochmal", "noch einmal", "zweite", "zweiten", "zweiter", "zweites"} {
-		if protocolPhrase(text, phrase) {
-			return true
-		}
-	}
-	return isAdditive(text)
-}
-
-func protocolServingName(text, name string) bool {
-	if protocolPhrase(text, name) {
-		return true
-	}
-	for _, word := range protocolNameWords(text) {
-		if !protocolNameNoise(word) && protocolSelectorName(ProtocolItem{Name: name}, word, false) {
-			return true
-		}
-	}
-	return false
 }

@@ -38,40 +38,6 @@ type ProtocolDuplicates struct {
 // BuildProtocolDuplicates retains pending turns and closes the guard on overflow.
 func BuildProtocolDuplicates(items []ProtocolItem, telegram ProtocolCollection[ProtocolTelegramTurn], text string, turn ProtocolTurn, complete bool) (ProtocolDuplicates, error) {
 	out := ProtocolDuplicates{Local: protocolCollection([]ProtocolDuplicateItem{}), Telegram: telegram}
-	out.Local.Complete = complete
-	for _, it := range items {
-		anchor := turn.ReceivedAt
-		if anchor.IsZero() {
-			anchor = turn.EffectiveAt
-		}
-		age := anchor.Sub(it.CreatedAt)
-		if it.RecordDate != turn.Date || age < 0 || age > 10*time.Minute {
-			continue
-		}
-		// Match shared significant words as the existing chat guard does.
-		match := protocolPhrase(text, it.Name)
-		for _, a := range it.Aliases {
-			match = match || protocolPhrase(text, a)
-		}
-		words := nameWords(text)
-		for word := range nameWords(it.Name) {
-			if words[word] {
-				match = true
-			}
-		}
-		// A photo-only turn cannot rule out any recent food by its caption.
-		if !match && strings.TrimSpace(text) != "" {
-			continue
-		}
-		out.Local.Items = append(out.Local.Items, ProtocolDuplicateItem{ItemID: it.ItemID, EntryID: it.EntryID, Date: it.RecordDate, Name: it.Name, Effective: it.Effective, Source: it.Source, MessageTime: it.CreatedAt, Outcome: "done"})
-	}
-	sort.Slice(out.Local.Items, func(i, j int) bool {
-		a, b := out.Local.Items[i], out.Local.Items[j]
-		if !a.MessageTime.Equal(b.MessageTime) {
-			return a.MessageTime.Before(b.MessageTime)
-		}
-		return a.ItemID < b.ItemID
-	})
 	if turn.Via == ViaTelegram {
 		out.Telegram = protocolCollection([]ProtocolTelegramTurn{})
 	} else {
@@ -206,7 +172,7 @@ func (r *ProtocolServiceReader) ProtocolTelegram(ctx context.Context, at time.Ti
 			t.Text = *f.Text
 		}
 		// Clinical turns carry identity and outcome only.
-		if e.Clinical || clinicalWords(t.Text) {
+		if e.Clinical {
 			t.Text = ""
 			out = append(out, t)
 			continue
@@ -239,9 +205,6 @@ func (r *ProtocolServiceReader) ProtocolTelegram(ctx context.Context, at time.Ti
 		t.Outcome = "pending"
 		// Pending jobs have no authoritative food set yet.
 		t.Items = []ProtocolDuplicateItem{}
-		if clinicalWords(t.Text) {
-			t.Text = ""
-		}
 		out = append(out, t)
 	}
 	pending.Items = out

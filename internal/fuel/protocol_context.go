@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -121,6 +122,7 @@ type ProtocolAmount struct {
 	UnitCount *float64 `json:"unit_count"`
 }
 type ProtocolItem struct {
+	compactName, compactEntry *int
 	SpreadItem
 	ItemID        string                     `json:"item_id"`
 	EntryID       string                     `json:"entry_id"`
@@ -235,22 +237,24 @@ type ProtocolSources struct {
 	Reason string `json:"reason"`
 }
 type ProtocolContext struct {
-	Schema         string                                  `json:"schema"`
-	Turn           ProtocolTurn                            `json:"turn"`
-	Message        ProtocolMessage                         `json:"message"`
-	Goals          ProtocolGoals                           `json:"goals"`
-	Days           ProtocolCollection[ProtocolDay]         `json:"days"`
-	Selectors      ProtocolCollection[ProtocolSelector]    `json:"selectors"`
-	Recent         ProtocolCollection[ProtocolRecent]      `json:"recent"`
-	Staples        ProtocolCollection[ProtocolStaple]      `json:"staples"`
-	History        ProtocolCollection[ProtocolHistoryLine] `json:"history"`
-	Plans          ProtocolPlans                           `json:"plans"`
-	Duplicates     ProtocolDuplicates                      `json:"duplicates"`
-	Sources        ProtocolSources                         `json:"sources"`
-	Photos         ProtocolPhotos                          `json:"photos"`
-	selectedRecent map[string]bool
+	PendingQuestion *ProtocolPendingQuestion                `json:"pending_question,omitempty"`
+	Schema          string                                  `json:"schema"`
+	Turn            ProtocolTurn                            `json:"turn"`
+	Message         ProtocolMessage                         `json:"message"`
+	Goals           ProtocolGoals                           `json:"goals"`
+	Days            ProtocolCollection[ProtocolDay]         `json:"days"`
+	Selectors       ProtocolCollection[ProtocolSelector]    `json:"selectors"`
+	Recent          ProtocolCollection[ProtocolRecent]      `json:"recent"`
+	Staples         ProtocolCollection[ProtocolStaple]      `json:"staples"`
+	History         ProtocolCollection[ProtocolHistoryLine] `json:"history"`
+	Plans           ProtocolPlans                           `json:"plans"`
+	Duplicates      ProtocolDuplicates                      `json:"duplicates"`
+	Sources         ProtocolSources                         `json:"sources"`
+	Photos          ProtocolPhotos                          `json:"photos"`
+	selectedRecent  map[string]bool
 }
 type ProtocolContextRequest struct {
+	PendingQuestion     *ProtocolPendingQuestion
 	Turn                ProtocolTurn
 	Message             ProtocolMessage
 	TrustedInstructions string
@@ -306,7 +310,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	if err := ctx.Err(); err != nil {
 		return out, err
 	}
-	loc, err := time.LoadLocation(req.Turn.TZ)
+	loc, err := protocolLoadLocation(req.Turn.TZ)
 	if err != nil {
 		return out, err
 	}
@@ -362,7 +366,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		defer closeSnapshot()
 		r = frozen
 	}
-	c := ProtocolContext{Schema: ProtocolContextSchema, Turn: req.Turn, Message: req.Message, selectedRecent: map[string]bool{}}
+	c := ProtocolContext{PendingQuestion: req.PendingQuestion, Schema: ProtocolContextSchema, Turn: req.Turn, Message: req.Message, selectedRecent: map[string]bool{}}
 	for _, key := range req.SelectedRecentKeys {
 		c.selectedRecent[key] = true
 	}
@@ -418,31 +422,16 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	}
 	c.Turn.GoalsRevision = gd.Revision
 	text := strings.TrimSpace(req.Message.Text + " " + req.Message.Transcript)
-	dates := protocolDates(text, req.Turn.EffectiveAt, loc)
-	dates = append(append([]string{}, req.Dates...), dates...)
-	for _, query := range req.Selectors {
-		if query.Date != "" {
-			dates = append(dates, query.Date)
-		}
-	}
-	requested := []string{date, dateAdd(date, -1)}
-	for _, d := range dates {
-		if !protocolContains(requested, d) {
-			requested = append(requested, d)
-		}
+	requested := []string{}
+	today := accountDate(req.Turn.ReceivedAt, loc)
+	for i := 0; i < 7; i++ {
+		requested = append(requested, dateAdd(today, -i))
 	}
 	c.Days = protocolCollection([]ProtocolDay{})
-	today := accountDate(req.Turn.ReceivedAt, loc)
 	allItems := []ProtocolItem{}
 	allComplete := true
 	out.ItemKeys = map[string]string{}
-	for i, d := range requested {
-		if i >= 4 {
-			c.Days.Complete = false
-			c.Days.OmittedCount++
-			allComplete = false
-			continue
-		}
+	for _, d := range requested {
 		day := ProtocolDay{Date: d, ProtocolCollection: protocolCollection([]ProtocolItem{})}
 		if _, e := time.Parse("2006-01-02", d); e != nil || d > today || d < dateAdd(today, -34) {
 			day.Complete, day.Unavailable = false, true
@@ -483,9 +472,8 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	}
 	queries := append([]ProtocolSelectorQuery{}, req.Selectors...)
 	for _, id := range req.SelectedItemIDs {
-		queries = append(queries, ProtocolSelectorQuery{ItemID: id, TextSpan: "selected item"})
+		queries = append(queries, ProtocolSelectorQuery{ItemID: id})
 	}
-	queries = append(queries, ProtocolTextSelectors(text, allItems, req.Turn.EffectiveAt, loc)...)
 	c.Selectors, err = BuildProtocolSelectors(allItems, queries, allComplete, loc)
 	if err != nil {
 		return out, err
@@ -532,13 +520,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		}
 	}
 	c.Recent.Items = append([]ProtocolRecent{}, c.Recent.Items...)
-	sort.Slice(c.Recent.Items, func(i, j int) bool {
-		a, b := c.Recent.Items[i], c.Recent.Items[j]
-		if !a.LastUse.Equal(b.LastUse) {
-			return a.LastUse.Before(b.LastUse)
-		}
-		return a.Key < b.Key
-	})
+
 	for i := range c.Recent.Items {
 		recent := &c.Recent.Items[i]
 		if strings.HasPrefix(recent.Item.ItemID, "v:") {
@@ -557,7 +539,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 			return out, errors.New("protocol: unpinned recent source")
 		}
 	}
-	for len(c.Recent.Items) > 25 || protocolSize(c.Recent, 24*1024, "recent") != nil {
+	for len(c.Recent.Items) > 20 || protocolSize(c.Recent, 24*1024, "recent") != nil {
 		if !protocolDropRecent(&c) {
 			return out, errors.New("protocol: selected recent sources exceed limits")
 		}
@@ -572,10 +554,6 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	c.Staples.Items = append([]ProtocolStaple{}, c.Staples.Items...)
 	sort.SliceStable(c.Staples.Items, func(i, j int) bool {
 		a, b := c.Staples.Items[i], c.Staples.Items[j]
-		am, bm := protocolStapleMatch(text, a), protocolStapleMatch(text, b)
-		if am != bm {
-			return !am
-		}
 		return a.Key > b.Key
 	})
 	if err = protocolBound(&c.Staples, 40, 16*1024, "staples"); err != nil {
@@ -600,7 +578,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	}
 	lines := []ProtocolHistoryLine{}
 	for _, l := range c.History.Items {
-		if l.Clinical || clinical[l.EntryID] {
+		if l.EntryID == req.Turn.TurnID || l.Clinical || clinical[l.EntryID] {
 			continue
 		}
 		writes := []rune(l.Writes)
@@ -610,7 +588,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 			writes = writes[:400]
 		}
 		rs := []rune(l.Text)
-		remaining := 400 - len(writes)
+		remaining := 400
 		if len(rs) > remaining {
 			l.Text = string(rs[:remaining])
 			l.Truncated = true
@@ -628,10 +606,19 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		}
 		return a.Role > b.Role
 	})
-	if err = protocolBound(&c.History, 16, 16*1024, "history"); err != nil {
+	entries := map[string]bool{}
+	for i := len(c.History.Items) - 1; i >= 0; i-- {
+		line := c.History.Items[i]
+		if !entries[line.EntryID] && len(entries) >= 3 {
+			c.History.omit(i)
+		} else {
+			entries[line.EntryID] = true
+		}
+	}
+	if err = protocolBound(&c.History, 6, 16*1024, "history"); err != nil {
 		return out, err
 	}
-	c.Plans, err = protocolBuildPlans(ctx, r.Plans, req.SelectedPlanID, req.PlanReference || protocolOneOf(normName(text), "ate it", "ate the plan", "had the planned meal"))
+	c.Plans, err = protocolBuildPlans(ctx, r.Plans, req.SelectedPlanID, req.PlanReference)
 	if err != nil {
 		return out, err
 	}
@@ -685,14 +672,6 @@ func protocolDropDayItem(d *ProtocolDay, protected map[string]bool) bool {
 	for i, it := range d.Items {
 		if !protected[it.ItemID] {
 			d.omit(i)
-			return true
-		}
-	}
-	return false
-}
-func protocolStapleMatch(text string, s ProtocolStaple) bool {
-	for _, a := range append([]string{s.Key}, s.Aliases...) {
-		if protocolPhrase(text, a) {
 			return true
 		}
 	}
@@ -922,7 +901,8 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 			}
 		}
 		s.mu.Unlock()
-		it.Version = "rows_" + protocolHash(g.rows)
+		hash, _ := hex.DecodeString(protocolHash(g.rows))
+		it.Version = "v" + base64.RawURLEncoding.EncodeToString(hash[:12])
 		day.Items = append(day.Items, it)
 	}
 	totals := totalsFromRows(rows)
@@ -984,6 +964,7 @@ func protocolNutrients(m Macros) map[string]*float64 {
 }
 func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCollection[ProtocolRecent], error) {
 	byKey := map[string]ProtocolRecent{}
+	uses := []ButtonUse{}
 	loc := time.UTC
 	if accepted, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
 		loc = accepted
@@ -994,7 +975,7 @@ func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCol
 			return ProtocolCollection[ProtocolRecent]{}, err
 		}
 		if doc != nil && doc.TZ != "" {
-			loc, err = time.LoadLocation(doc.TZ)
+			loc, err = protocolLoadLocation(doc.TZ)
 			if err != nil {
 				return ProtocolCollection[ProtocolRecent]{}, err
 			}
@@ -1007,22 +988,65 @@ func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCol
 		loc = targets.loc
 	}
 	today := accountDate(r.Service.o.Now(), loc)
-	for i := 0; i < recentDays; i++ {
-		d, err := r.ProtocolDay(ctx, dateAdd(today, -i))
+	prefs := []ButtonPreference{}
+	dates := []string{}
+	if r.Service.o.Consumer {
+		stored, err := r.Service.local.db.LoggedUses(ctx, dateAdd(today, -400))
+		if err != nil {
+			return ProtocolCollection[ProtocolRecent]{}, err
+		}
+		for _, it := range stored {
+			uses = append(uses, ButtonUse{Key: it.Key, Item: it.Name, Kind: it.Kind, PortionG: it.PortionG, VolumeML: it.VolumeML, At: it.EatenAt})
+		}
+		storedPrefs, err := r.Service.local.db.ListButtons(ctx)
+		if err != nil {
+			return ProtocolCollection[ProtocolRecent]{}, err
+		}
+		for _, p := range storedPrefs {
+			prefs = append(prefs, ButtonPreference{Key: p.Key, PinRank: p.PinRank, Hidden: p.Hidden, Label: p.Label, Scale: p.Scale})
+		}
+		wanted := map[string]bool{}
+		for _, b := range RankButtons(uses, prefs, r.Service.o.Now(), 20) {
+			wanted[b.Key] = true
+		}
+		seen := map[string]bool{}
+		for _, it := range stored {
+			if wanted[it.Key] && !seen[it.Key] {
+				dates = append(dates, it.RecordDate)
+				seen[it.Key] = true
+			}
+		}
+	} else {
+		for i := 0; i < recentDays; i++ {
+			dates = append(dates, dateAdd(today, -i))
+		}
+	}
+	readDates := map[string]bool{}
+	for _, date := range dates {
+		if readDates[date] {
+			continue
+		}
+		readDates[date] = true
+		d, err := r.ProtocolDay(ctx, date)
 		if err != nil {
 			return ProtocolCollection[ProtocolRecent]{}, err
 		}
 		for _, it := range d.Items {
 			key := recentKey(it.Kind, it.Name, it.Effective.PortionG, it.Effective.VolumeML)
+			if !r.Service.o.Consumer {
+				uses = append(uses, ButtonUse{Key: key, Item: it.Name, Kind: it.Kind, PortionG: it.Effective.PortionG, VolumeML: it.Effective.VolumeML, At: it.EatenAt})
+			}
 			old, ok := byKey[key]
 			if !ok || protocolItemLess(old.Item, it) {
-				byKey[key] = ProtocolRecent{Key: key, Version: it.Version, SourceItemID: it.ItemID, Item: it, LastUse: it.EatenAt}
+				byKey[key] = ProtocolRecent{Key: it.ItemID, Version: it.Version, SourceItemID: it.ItemID, Item: it, LastUse: it.EatenAt}
 			}
 		}
 	}
 	out := []ProtocolRecent{}
-	for _, v := range byKey {
-		out = append(out, v)
+	for _, ranked := range RankButtons(uses, prefs, r.Service.o.Now(), 20) {
+		if v, ok := byKey[ranked.Key]; ok {
+			out = append(out, v)
+		}
 	}
 	return protocolCollection(out), nil
 }
@@ -1198,9 +1222,6 @@ func (r *ProtocolServiceReader) ProtocolHistory(ctx context.Context, at time.Tim
 					line.Text += b.Text
 				}
 			}
-		}
-		if clinicalWords(line.Text) {
-			line.Clinical = true
 		}
 		out = append(out, line)
 	}

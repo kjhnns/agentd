@@ -30,6 +30,12 @@ func Decode(raw []byte, profile Profile, customIDs []string) (Answer, error) {
 	if !ok {
 		return zero, issue("$", "type", "answer must be an object")
 	}
+	if dropMalformedDishes(m, s["$defs"].(fields)) {
+		raw, err = json.Marshal(m)
+		if err != nil {
+			return zero, err
+		}
+	}
 	envelope := obj(fields{"schema": enum(AnswerSchema), "context_id": ref("id"), "clinical_topic": fields{"type": "boolean"}, "operations": s["properties"].(fields)["operations"]})
 	copyMap := fields{}
 	for k, v := range m {

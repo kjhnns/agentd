@@ -58,7 +58,7 @@ func TestProtocolExecutorPlans(t *testing.T) {
 					t.Fatalf("plans %+v", c.Plans)
 				}
 				p := c.Plans.Items[0]
-				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 			}, &calls)
 			req := executorRequest(h, "protocol-eat", "ate it")
 			req.Context.PlanReference = true
@@ -76,10 +76,10 @@ func TestProtocolExecutorPlans(t *testing.T) {
 			req.ClientID = "protocol-eat-again"
 			old := planned.Receipt.Plans[0]
 			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: old.ID, Version: old.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: old.ID, Version: old.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 			}, &calls)
 			result, err := e.Execute(context.Background(), req)
-			if err != nil || result.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 2 {
+			if err != nil || result.State != sqlstore.TurnCommitted || len(result.Receipt.Ask) != 1 || len(h.svc.journal.Ops()) != 2 {
 				t.Fatalf("second consume %+v %v", result, err)
 			}
 		})
@@ -119,7 +119,7 @@ func TestProtocolPlanConsumptionRollsBack(t *testing.T) {
 	}
 	p := planned.Receipt.Plans[0]
 	e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-		return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+		return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{}}}}
 	}, &calls)
 	req := executorRequest(h, "rollback-eat", "ate it")
 	req.Context.PlanReference = true

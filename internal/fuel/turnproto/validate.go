@@ -96,70 +96,26 @@ func canonical(id string, c Context) (string, bool) {
 func selected(r ItemRef, c Context, group bool) (Item, error) {
 	it, ok := c.Items[r.ItemID]
 	if !ok || it.Hidden || it.ID == "" {
-		return Item{}, issue("target", "target", "missing or hidden item")
+		return Item{}, issue("target", "target_guard", "missing or hidden item")
+	}
+	if c.IncompleteDates[it.When.Date] {
+		return Item{}, issue("target", "target_guard", "target date has omitted items")
 	}
 	if it.Version != r.Version {
 		return Item{}, issue("target.version", "stale", "item version changed")
 	}
-	s, ok := c.Selectors[r.SelectorID]
-	if !ok || !s.Complete {
-		return Item{}, issue("target.selector_id", "selector", "missing or incomplete selector")
+	if strings.TrimSpace(c.Message) == "" {
+		return Item{}, issue("target", "target_guard", "stored items need user text")
 	}
-	candidates, err := canonicalSet(s.Candidates, c)
-	if err != nil {
+	if err := checkTwin(it, r.Disambiguator, c); err != nil {
 		return Item{}, err
-	}
-	resolved, err := canonicalSet(s.Resolved, c)
-	if err != nil {
-		return Item{}, err
-	}
-	if !contains(candidates, it.ID) || !contains(resolved, it.ID) || len(resolved) == 0 || (!group || !s.Group) && len(resolved) != 1 {
-		return Item{}, issue("target.selector_id", "selector", "selector does not resolve the target uniquely")
-	}
-	for _, id := range resolved {
-		if !contains(candidates, id) {
-			return Item{}, issue("target.selector_id", "selector", "resolved item is not a candidate")
-		}
 	}
 	return it, nil
 }
-func canonicalSet(ids []string, c Context) ([]string, error) {
-	out := []string{}
-	for _, id := range ids {
-		key, ok := canonical(id, c)
-		if !ok || contains(out, key) {
-			return nil, issue("selector", "selector", "invalid or aliased candidate set")
-		}
-		out = append(out, key)
-	}
-	return out, nil
-}
-func sameSet(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := map[string]bool{}
-	for _, s := range a {
-		if seen[s] {
-			return false
-		}
-		seen[s] = true
-	}
-	for _, s := range b {
-		if !seen[s] {
-			return false
-		}
-		delete(seen, s)
-	}
-	return len(seen) == 0
-}
-
 func validateSequence(n *Normalized) []Issue {
 	c := n.context
 	seen := map[string]bool{}
 	stages := map[string]int{}
-	groups := map[string][]string{}
-	groupWant := map[string][]string{}
 	saves := 0
 	answeringAsks := 0
 	fail := func(op string, e error) []Issue { return []Issue{pathError(op, e)} }
@@ -185,13 +141,6 @@ func validateSequence(n *Normalized) []Issue {
 		stage := 0
 		switch p := o.Payload.(type) {
 		case Ask:
-			if p.Purpose == "clarify" && len(c.PhotoIDs) > 0 && len(p.Choices) == 0 && len(c.Selectors) == 0 {
-				for _, missing := range p.Missing {
-					if missing == "photo" || missing == "source" || missing == "item" {
-						return fail(o.OpID, issue("missing", "photo", "current photos already supply the food or source"))
-					}
-				}
-			}
 			if p.Purpose == "answer" {
 				answeringAsks++
 				if c.Mode == "later" && answeringAsks > 1 {
@@ -212,30 +161,15 @@ func validateSequence(n *Normalized) []Issue {
 			}
 			choiceIDs := []string{}
 			for _, ch := range p.Choices {
-				s, ok := c.Selectors[ch.SelectorID]
 				id, exists := canonical(ch.ItemID, c)
-				if !ok || !s.Complete || !exists || !contains(s.Candidates, ch.ItemID) || contains(choiceIDs, id) {
-					return fail(o.OpID, issue("choices", "selector", "invalid or duplicate choice"))
+				if !exists || c.Items[ch.ItemID].Version != ch.Version || contains(choiceIDs, id) {
+					return fail(o.OpID, issue("choices", "target_guard", "invalid, stale or duplicate choice"))
 				}
 				choiceIDs = append(choiceIDs, id)
 			}
 		case Add:
 			if err := validateWhen(p.When, c); err != nil {
 				return fail(o.OpID, err)
-			}
-			if c.PhotoLog && c.Mode != "question" && saves != 1 && !(p.Dish == nil && contains(c.TextFoods, p.Item.Item)) {
-				return fail(o.OpID, issue("dish", "photo", "photo addition requires preceding save_dishes"))
-			}
-			if c.PhotoLog && p.Dish == nil {
-				for _, candidate := range n.operations {
-					if spread, ok := candidate.Payload.(SaveDishes); ok {
-						for _, dish := range spread.Dishes {
-							if NameKey(dish.Name) == NameKey(p.Item.Item) {
-								return fail(o.OpID, issue("dish", "photo", "food covered by a template requires a binding"))
-							}
-						}
-					}
-				}
 			}
 			if p.Dish != nil && (!seen[p.Dish.SaveOpID] || p.Dish.SaveOpID == o.OpID) {
 				return fail(o.OpID, issue("dish", "reference", "dish reference must point backwards"))
@@ -266,7 +200,7 @@ func validateSequence(n *Normalized) []Issue {
 		case Move:
 			refs = p.Targets
 			stage = 2
-			if err := validateWhen(p.When, c); err != nil {
+			if err := validateMoveWhen(p.When, c); err != nil {
 				return fail(o.OpID, err)
 			}
 		case Remove:
@@ -316,22 +250,11 @@ func validateSequence(n *Normalized) []Issue {
 				return fail(o.OpID, issue("target", "sequence", "only one fix, move and remove, in that order"))
 			}
 			stages[it.ID] = stage
-			s := c.Selectors[r.SelectorID]
-			if s.Group {
-				key := string(o.Kind) + ":" + r.SelectorID
-				groups[key] = append(groups[key], it.ID)
-				want, _ := canonicalSet(s.Resolved, c)
-				groupWant[key] = want
-			}
+
 		}
 	}
-	if len(stages) > c.Limits.MutationTargets {
-		return []Issue{issue("operations", "limit", "too many distinct mutation targets")}
-	}
-	for _, key := range sortedKeysOf(groups) {
-		if !sameSet(groups[key], groupWant[key]) {
-			return []Issue{issue("operations", "group", "target list does not equal the complete selected group")}
-		}
+	if mutationCount(n.operations, c) > 4 || len(stages) > c.Limits.MutationTargets {
+		return []Issue{issue("operations", "target_guard", "at most four stored items may change")}
 	}
 	if c.Mode == "later" && saves == 0 {
 		if len(n.operations) != 1 {

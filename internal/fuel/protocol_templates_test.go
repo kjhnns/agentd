@@ -141,8 +141,8 @@ func TestProtocolTemplatesPlanBudgets(t *testing.T) {
 				p.Goals = &goals.Result{States: []goals.State{state}}
 			}
 			r.Plans = []ProtocolPlanReceipt{p}
-			out := replyRender(t, r, s)
-			text := strings.Join(textBlocks(out.Log.Blocks), " ")
+			renderer := protocolReplyRenderer{receipt: r, current: s}
+			text := strings.Join(renderer.planBudgets(p), " ")
 			want := map[string]string{"goals": "left -10 g", "legacy": "left -90 kcal", "unknown": "unknown after intake", "unresolved": "unresolved (no weight)", "range": "90 to 110 g"}[tc]
 			if !strings.Contains(text, want) {
 				t.Fatalf("%q missing %q", text, want)
@@ -182,8 +182,8 @@ func TestProtocolTemplatesMixedPreview(t *testing.T) {
 				s.Snapshot.Budgets = nil
 			}
 			r.Plans = []ProtocolPlanReceipt{p}
-			out := replyRender(t, r, s)
-			text := strings.Join(textBlocks(out.Log.Blocks), " ")
+			renderer := protocolReplyRenderer{receipt: r, current: s}
+			text := strings.Join(renderer.planBudgets(p), " ")
 			want := "left 50 kcal"
 			if tc == "weekly_unknown_move" {
 				want = "left 150 kcal"

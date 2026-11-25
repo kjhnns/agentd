@@ -677,8 +677,9 @@ func TestC6SQLWriterCallSites(t *testing.T) {
 		"Backup":           "export protocolSnapshot",
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight",
 		"CommitLocal":      "initLocal projectProtocolFailure", // projectProtocolFailure commits inside the executor guard
-		"SetLocalMeta":     "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals",
-		"RegisterMetric":   "consumerPutGoals", "UpsertButton": "consumerPutButton",
+		// protocolRequestLocation stores the client's UTC offset inside withAccountWrites.
+		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals protocolRequestLocation",
+		"RegisterMetric": "consumerPutGoals", "UpsertButton": "consumerPutButton",
 		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",
 		"UpsertWeight": "consumerPostWeight", "DeleteWorkoutButton": "consumerDeleteWorkoutButton",
 		"DeleteWorkout": "consumerDeleteWorkout", "DeleteWeight": "consumerDeleteWeight",

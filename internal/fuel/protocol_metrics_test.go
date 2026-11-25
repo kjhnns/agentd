@@ -3,6 +3,7 @@ package fuel
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -77,7 +78,7 @@ func TestProtocolStoredMetrics(t *testing.T) {
 			if action != "add" {
 				h.clk.Add(4 * time.Hour)
 				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-					duplicate := turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}
+					duplicate := turnproto.DuplicateEvidence{}
 					if action == "plan" {
 						p := c.Plans.Items[0]
 						return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: p.ID, Version: p.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: duplicate}}}
@@ -85,7 +86,7 @@ func TestProtocolStoredMetrics(t *testing.T) {
 					target := executorTarget(t, c, food.Item)
 					switch action {
 					case "relog":
-						return []turnproto.Operation{{OpID: "repeat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "item", Key: target.ItemID, Version: target.Version, SelectorID: &target.SelectorID}, Scale: 0.5, When: turnproto.When{Date: c.Turn.Date}, Duplicate: duplicate}}}
+						return []turnproto.Operation{{OpID: "repeat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "item", Key: target.ItemID, Version: target.Version}, Scale: 0.5, When: turnproto.When{Date: c.Turn.Date}, Duplicate: duplicate}}}
 					case "undo":
 						return []turnproto.Operation{{OpID: "remove", Kind: turnproto.RemoveKind, Payload: turnproto.Remove{Target: target}}}
 					case "move":
@@ -214,7 +215,7 @@ func TestProtocolMetricFixSequence(t *testing.T) {
 					e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
 						return []turnproto.Operation{executorFix(c, executorTarget(t, c, "Nuts"), "share", step.share, nil)}
 					}, &calls)
-					result := executorRun(t, e, executorRequest(h, "sequence-"+step.id, "correct Nuts"))
+					result := executorRun(t, e, executorRequest(h, "sequence-"+step.id, fmt.Sprintf("correct Nuts %g", step.share)))
 					got := result.Receipt.Changes[0].After
 					if math.Abs(*got.Custom["x_nuts"]-*food.Custom["x_nuts"]*step.share) > 1e-16 {
 						t.Fatal("fix did not use original metric base")
@@ -329,7 +330,7 @@ func TestProtocolCustomOnlyFix(t *testing.T) {
 				if form == "count_delta" {
 					text = "more Nuts"
 				}
-				req := executorRequest(h, "custom-only-"+step, text)
+				req := executorRequest(h, "custom-only-"+step, text+" "+step)
 				req.Context.SelectedItemIDs = []string{first.Receipt.Changes[0].ItemID}
 				result := executorRun(t, e, req)
 				share := .5

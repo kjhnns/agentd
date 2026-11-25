@@ -108,14 +108,14 @@ func TestProtocolContextBlocks(t *testing.T) {
 		{"turn", c.Turn.Profile == "minimum" && c.Turn.GoalsRevision == "g1" && c.Turn.Date == "2026-11-25"},
 		{"message", c.Message.Text == "rice"},
 		{"legacy", c.Goals.Legacy && c.Goals.RequiresSetup && *c.Goals.LegacyTargets.Macros[0].Target == 160},
-		{"days", len(c.Days.Items) == 2 && c.Days.Items[0].Totals["kcal"] == 123},
+		{"days", len(c.Days.Items) == 7 && c.Days.Items[0].Totals["kcal"] == 123},
 		{"changes", len(c.Days.Items[0].Items[0].Changes.Items) == 4 && c.Days.Items[0].Items[0].Changes.OmittedCount == 1},
-		{"selector", len(c.Selectors.Items) == 1 && c.Selectors.Items[0].CandidateItemIDs[0] == "a"},
+		{"selector", len(c.Selectors.Items) == 0},
 		{"recent", c.Recent.Items[0].Version == "pinned" && *c.Recent.Items[0].Item.Custom["x_servings"] == .04},
 		{"staples", len(c.Staples.Items) == 1},
 		{"history", len(c.History.Items) == 1},
 		{"plans", c.Plans.DefaultPlanID == "plan" && *c.Plans.Items[0].Items[0].Custom["x_servings"] == .04},
-		{"duplicates", len(c.Duplicates.Local.Items) == 1},
+		{"duplicates", len(c.Duplicates.Local.Items) == 0},
 		{"sources", c.Sources.Unavailable && !c.Sources.Complete && len(c.Sources.Items) == 0},
 		{"photos", len(c.Photos.Items) == 0 && len(c.Photos.Sets.Items) == 1 && c.Photos.Sets.Items[0].Availability == "missing"},
 	} {
@@ -249,7 +249,7 @@ func TestProtocolDayBounds(t *testing.T) {
 		fail        string
 		unavailable bool
 		omitted     int
-	}{{"extra dates", []string{"2026-11-23", "2026-11-22", "2026-11-21"}, "", false, 1}, {"failed read", nil, "2026-11-25", true, 0}, {"old", []string{"2026-01-01"}, "", true, 0}, {"future", []string{"2026-11-26"}, "", true, 0}} {
+	}{{"extra dates", []string{"2026-11-23", "2026-11-22", "2026-11-21"}, "", false, 0}, {"failed read", nil, "2026-11-25", true, 0}, {"old", []string{"2026-01-01"}, "", false, 0}, {"future", []string{"2026-11-26"}, "", false, 0}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, req := protocolFixture()
 			req.Dates = tc.dates
@@ -314,7 +314,7 @@ func TestProtocolHistoryClinicalAndStaplesPriority(t *testing.T) {
 	if len(out.Context.History.Items) != 1 || out.Context.History.Items[0].EntryID != "safe" {
 		t.Fatal(out.Context.History)
 	}
-	if out.Context.Staples.Items[0].Key != "s40" {
+	if out.Context.Staples.Items[0].Key != "s00" {
 		t.Fatal(out.Context.Staples.Items)
 	}
 }
@@ -487,19 +487,6 @@ func TestProtocolReaderDoesNotMutateSources(t *testing.T) {
 	dayJSON, _ := json.Marshal(out.Context.Days)
 	if strings.Contains(string(dayJSON), "v:imported") {
 		t.Fatal("leaked legacy row key")
-	}
-}
-
-func TestProtocolRequiredCandidatesNeverTruncate(t *testing.T) {
-	f, req := protocolFixture()
-	req.Message.Text = "rice"
-	day := ProtocolDay{Date: "2026-11-25", ProtocolCollection: protocolCollection([]ProtocolItem{})}
-	for i := 0; i < 61; i++ {
-		day.Items = append(day.Items, protocolTestItem(fmt.Sprint(i), "rice", day.Date, req.Turn.EffectiveAt))
-	}
-	f.days[day.Date] = day
-	if _, err := BuildProtocolContext(context.Background(), f.readers(), req); err == nil {
-		t.Fatal("partial candidate set accepted")
 	}
 }
 

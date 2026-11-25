@@ -36,6 +36,7 @@ type DaemonConfig struct {
 
 	ConsumerEnabled     bool
 	TurnProtocolEnabled bool
+	ProtocolDebugDir    string
 	// TurnProtocolOptimized turns on the provider profile of round 14: a
 	// stable request prefix, a smaller context for a plain log, short names.
 	TurnProtocolOptimized bool
@@ -255,7 +256,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			"variables_key": &c.VariablesKey, "food_log_var": &c.FoodLogVar, "body_var": &c.BodyVar,
 			"bp_var": &c.BPVar, "symptom_var": &c.SymptomVar,
 			"model_provider": &c.ModelProvider, "model": &c.Model, "model_key": &c.ModelKey,
-			"model_effort": &c.ModelEffort, "protocol_effort_text": &c.ProtocolEffortText, "protocol_effort_photo": &c.ProtocolEffortPhoto, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
+			"model_effort": &c.ModelEffort, "protocol_debug_dir": &c.ProtocolDebugDir, "protocol_effort_text": &c.ProtocolEffortText, "protocol_effort_photo": &c.ProtocolEffortPhoto, "model_chat": &c.ModelChat, "model_chat_effort": &c.ModelChatEffort,
 			"model_base_url": &c.ModelBaseURL, "codex_bin": &c.CodexBin, "codex_home": &c.CodexHome,
 			"log_budget": &c.LogBudget, "model_timeout": &c.ModelTimeout,
 			"whisper_key":   &c.WhisperKey,

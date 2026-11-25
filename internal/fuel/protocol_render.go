@@ -59,7 +59,7 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		blocks = append(blocks, textBlock(line))
 	}
 	if receipt.Clinical {
-		blocks = append(blocks, textBlock(clinicalLine))
+		blocks = append(blocks, textBlock("For medical questions, please contact a clinician."))
 		if !protocolHasIntakeChanges(receipt) && len(receipt.Spreads) == 0 {
 			blocks = append(blocks, textBlock(chatClinicalNoLog))
 		}
@@ -77,9 +77,6 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 				if receipt.Turn.Provider != "" && receipt.Turn.Model != "" {
 					line += " This turn uses " + protocolReplyLabel(receipt.Turn.Provider) + " model " + protocolReplyLabel(receipt.Turn.Model) + "."
 				}
-				if normName(receipt.Entry.UserText) == "are you opus?" && !strings.Contains(strings.ToLower(receipt.Turn.Model), "opus") && receipt.Turn.Model != "" {
-					line += " The reported model is not Opus."
-				}
 				blocks = append(blocks, textBlock(line))
 			case "no_food":
 				blocks = append(blocks, textBlock(noFoodText))
@@ -90,44 +87,21 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 	}
 	for _, plan := range receipt.Plans {
-		if compact {
-			if protocolMenuQuestion(receipt) {
-				names := []string{}
-				for _, food := range plan.Items {
-					names = append(names, protocolPlainLabel(food.Item))
-				}
-				blocks = append(blocks, textBlock("Consider "+protocolNaturalList(names)+". "+r.menuReason()))
-			} else {
-				blocks = append(blocks, textBlock(protocolPlanSentence(plan)))
-			}
+		if plan.Consumable {
+			blocks = append(blocks, textBlock(protocolPlanSentence(plan)))
 			continue
 		}
-		if protocolMenuQuestion(receipt) {
-			names := []string{}
-			for _, food := range plan.Items {
-				names = append(names, protocolReplyLabel(food.Item))
+		for _, food := range plan.Items {
+			blocks = append(blocks, textBlock(protocolFoodValues(food)))
+		}
+		if len(plan.Items) > 0 {
+			best := plan.Items[0]
+			for _, food := range plan.Items[1:] {
+				if food.ProteinG > best.ProteinG {
+					best = food
+				}
 			}
-			blocks = append(blocks, textBlock("Consider "+protocolNaturalList(names)+". "+r.menuReason()))
-		}
-		for _, f := range plan.Items {
-			blocks = append(blocks, textBlock(protocolFoodValues(f)))
-		}
-		var kcal, protein float64
-		for _, f := range plan.Items {
-			kcal += f.Kcal
-			protein += f.ProteinG
-		}
-		blocks = append(blocks, textBlock("Planned "+protocolReplyLabel(plan.Label)+": about "+protocolReplyNumber(kcal)+" kcal and "+protocolReplyNumber(protein)+" g protein in total."))
-		for _, key := range []string{"carbs_g", "net_carbs_g", "fat_g", "sat_fat_g", "fiber_g", "sugar_g"} {
-			label, unit, _ := r.metric(key)
-			line := protocolReplyLabel(label) + ": " + protocolReplyNumber(plan.Totals.Values[key]) + " " + unit
-			if unknown := plan.Totals.Unknown[key]; unknown > 0 {
-				line += fmt.Sprintf("; %d items unknown", unknown)
-			}
-			blocks = append(blocks, textBlock(line+"."))
-		}
-		for _, line := range r.planBudgets(plan) {
-			blocks = append(blocks, textBlock(line))
+			blocks = append(blocks, textBlock(protocolPlainLabel(best.Item)+" provides the most protein in these portions."))
 		}
 	}
 	if len(blocks) == 0 {
@@ -442,11 +416,12 @@ func protocolMenuQuestion(r ProtocolReceipt) bool {
 	if len(r.Entry.PhotoIDs) == 0 || protocolHasIntakeChanges(r) {
 		return false
 	}
-	return protocolMenuText(r.Entry.UserText)
-}
-func protocolMenuText(text string) bool {
-	text = strings.ToLower(text)
-	return strings.Contains(text, "what should i order") || strings.Contains(text, "what to order") || strings.Contains(text, "menu") && strings.Contains(text, "?")
+	for _, p := range r.Plans {
+		if !p.Consumable {
+			return true
+		}
+	}
+	return false
 }
 func (r *protocolReplyRenderer) menuFallback() string {
 	reason := r.menuReason()

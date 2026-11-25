@@ -181,7 +181,10 @@ func (r *protocolReplyRenderer) source(kind, key string) (ProtocolTotals, *goals
 		d, ok := r.receipt.Days[key]
 		return d.After, d.Goals, ok
 	case "week":
-		d, ok := r.current.Weeks[key]
+		d, ok := r.receipt.Weeks[key]
+		if !ok {
+			d, ok = r.current.Weeks[key]
+		}
 		return d.After, d.Goals, ok
 	case "plan":
 		p, ok := r.plan(key)
@@ -318,6 +321,10 @@ func (r *protocolReplyRenderer) question(template string) string {
 		if reason == "item" {
 			labels := []string{}
 			for _, choice := range ask.Choices {
+				if label := r.receipt.ChoiceLabels[choice.ItemID]; label != "" {
+					labels = append(labels, label)
+					continue
+				}
 				// Never render the model's choice label as a factual candidate.
 				f, _, ok := r.food(turnproto.ClaimRef{Kind: "item", Key: choice.ItemID})
 				if !ok {
