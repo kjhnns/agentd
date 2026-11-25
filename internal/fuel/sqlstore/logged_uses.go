@@ -53,17 +53,50 @@ func (s *Store) LoggedUses(ctx context.Context, sinceDate string) ([]LoggedUse, 
 	if !validDate(sinceDate) {
 		return nil, errors.New("sqlstore: invalid logged uses date")
 	}
+	input, err := s.loggedRows(ctx, sinceDate, false)
+	if err != nil {
+		return nil, err
+	}
+	groups, aliases := loggedGroups(input)
+	out := []LoggedUse{}
+	for _, g := range groups {
+		r := g.original
+		if r == nil || r.date < sinceDate || g.undone {
+			continue
+		}
+		d := r.data
+		if from, date := loggedString(d, "moved_from"), loggedString(d, "moved_from_date"); from != "" && date != "" {
+			if src := aliases[date+"\x00"+from]; src != nil && !src.undone {
+				continue
+			}
+		}
+		u := loggedUse(g)
+		if u.Name != "" {
+			out = append(out, u)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].EatenAt.Equal(out[j].EatenAt) {
+			return out[i].EatenAt.After(out[j].EatenAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (s *Store) loggedRows(ctx context.Context, sinceDate string, includeDeleted bool) ([]*loggedRow, error) {
 	rows, err := s.db.QueryContext(ctx, `WITH food AS (
- SELECT id,record_date,created_at,seq,raw AS data,remote_id FROM local_values WHERE food=1 AND deleted=0
+ SELECT id,record_date,created_at,seq,raw AS data,remote_id FROM local_values WHERE food=1 AND (deleted=0 OR ?2)
  UNION ALL
  SELECT id,record_date,created_at,local_seq,data,variables_value_id FROM food_rows f
  WHERE NOT EXISTS (SELECT 1 FROM local_values v WHERE v.id=f.id)
+ ), aliases AS (
+ SELECT local_id,json_group_array(remote_id) AS ids FROM local_aliases GROUP BY local_id
  )
- SELECT id,record_date,created_at,data,coalesce(remote_id,''),
- (SELECT json_group_array(remote_id) FROM local_aliases a WHERE a.local_id=food.id)
- FROM food WHERE record_date>=?1 OR record_date IN (
+ SELECT food.id,record_date,created_at,data,coalesce(remote_id,''),coalesce(aliases.ids,'[]')
+ FROM food LEFT JOIN aliases ON aliases.local_id=food.id WHERE record_date>=?1 OR record_date IN (
  SELECT json_extract(data,'$.moved_from_date') FROM food WHERE record_date>=?1
- ) ORDER BY record_date,seq,id`, sinceDate)
+ ) ORDER BY record_date,seq,food.id`, sinceDate, includeDeleted)
 	if err != nil {
 		return nil, err
 	}
@@ -93,31 +126,33 @@ func (s *Store) LoggedUses(ctx context.Context, sinceDate string) ([]LoggedUse, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	groups, aliases := loggedGroups(input)
-	out := []LoggedUse{}
+	return input, nil
+}
+
+// HasLoggedButtonKey recognizes retained item keys from any date and prior amount.
+// Undo and tombstones do not erase an item's historical ownership.
+func (s *Store) HasLoggedButtonKey(ctx context.Context, key string) (bool, error) {
+	if err := s.requireConsumerSchema(ctx); err != nil {
+		return false, err
+	}
+	rows, err := s.loggedRows(ctx, "0001-01-01", true)
+	if err != nil {
+		return false, err
+	}
+	groups, _ := loggedGroups(rows)
 	for _, g := range groups {
-		r := g.original
-		if r == nil || r.date < sinceDate || g.undone {
-			continue
-		}
-		d := r.data
-		if from, date := loggedString(d, "moved_from"), loggedString(d, "moved_from_date"); from != "" && date != "" {
-			if src := aliases[date+"\x00"+from]; src != nil && !src.undone {
-				continue
+		for i, row := range g.rows {
+			if reason := loggedString(row.data, "reason"); reason == "undo" || reason == "compensation" {
+				break
+			}
+			prior := &loggedGroup{original: g.original, rows: g.rows[:i+1]}
+			u := loggedUse(prior)
+			if u.Name != "" && u.Key == key {
+				return true, nil
 			}
 		}
-		u := loggedUse(g)
-		if u.Name != "" {
-			out = append(out, u)
-		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if !out[i].EatenAt.Equal(out[j].EatenAt) {
-			return out[i].EatenAt.After(out[j].EatenAt)
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out, nil
+	return false, nil
 }
 
 func loggedString(d map[string]any, key string) string {

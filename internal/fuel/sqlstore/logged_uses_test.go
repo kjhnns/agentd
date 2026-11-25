@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -320,6 +321,103 @@ func TestLoggedUsesFilteringAndOrdering(t *testing.T) {
 			uses, err := s.LoggedUses(context.Background(), "2026-11-08")
 			if err != nil || len(uses) != 3 || uses[0].ID != "newest" || uses[1].ID != "a" || uses[2].ID != "b" {
 				t.Fatalf("uses = %+v, %v", uses, err)
+			}
+		})
+	}
+}
+
+func loggedUsesLargeFixture(tb testing.TB) *Store {
+	tb.Helper()
+	s, err := Open(filepath.Join(tb.TempDir(), "fuel.sqlite"), WithConsumerSchema())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { s.Close() })
+	tx, err := s.db.Begin()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tx.Rollback()
+	values, err := tx.Prepare(`INSERT INTO local_values(id,variable,record_date,created_at,own,food,raw) VALUES(?,'Food','2026-11-08',?,1,1,?)`)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer values.Close()
+	aliases, err := tx.Prepare(`INSERT INTO local_aliases(remote_id,local_id) VALUES(?,?)`)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer aliases.Close()
+	for i := 0; i < 15000; i++ {
+		id := fmt.Sprintf("item-%05d", i)
+		v := loggedFixture(id, "2026-11-08", nil)
+		if _, err := values.Exec(id, stamp(v.At), v.Raw); err != nil {
+			tb.Fatal(err)
+		}
+		if _, err := aliases.Exec("remote-"+id, id); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatal(err)
+	}
+	return s
+}
+
+func checkLoggedUsesLarge(tb testing.TB, s *Store) {
+	tb.Helper()
+	start := time.Now()
+	rows, err := s.LoggedUses(context.Background(), "2026-11-08")
+	elapsed := time.Since(start)
+	if err != nil || len(rows) != 15000 {
+		tb.Fatalf("large query: %d rows, %v", len(rows), err)
+	}
+	// This bound allows slow CI but catches a full alias scan for every row.
+	if elapsed > 5*time.Second {
+		tb.Fatalf("15000-row query took %s; limit is 5s", elapsed)
+	}
+}
+
+func TestLoggedUses15000Rows(t *testing.T) {
+	checkLoggedUsesLarge(t, loggedUsesLargeFixture(t))
+}
+
+func BenchmarkLoggedUses15000Rows(b *testing.B) {
+	s := loggedUsesLargeFixture(b)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		checkLoggedUsesLarge(b, s)
+	}
+}
+
+func TestHasLoggedButtonKeyHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		corrections   []LocalValue
+		portion       float64
+		deleted, want bool
+	}{
+		{name: "original", portion: 100, want: true},
+		{name: "unknown portion", portion: 200},
+		{name: "undone", corrections: []LocalValue{loggedCorrection("undo", "a", "2020-01-01", -100, map[string]any{"reason": "undo"})}, portion: 100, want: true},
+		{name: "tombstone", portion: 100, deleted: true, want: true},
+		{name: "previous amount", corrections: []LocalValue{loggedCorrection("half", "a", "2020-01-01", -50, map[string]any{"share_after": 0.5})}, portion: 100, want: true},
+		{name: "effective amount", corrections: []LocalValue{loggedCorrection("half", "a", "2020-01-01", -50, map[string]any{"share_after": 0.5})}, portion: 50, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := turnStore(t)
+			values := append([]LocalValue{loggedFixture("a", "2020-01-01", nil)}, tc.corrections...)
+			if err := s.CommitLocal(context.Background(), nil, values, false); err != nil {
+				t.Fatal(err)
+			}
+			if tc.deleted {
+				if _, err := s.db.Exec(`UPDATE local_values SET deleted=1 WHERE id='a'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := s.HasLoggedButtonKey(context.Background(), loggedRecentKey("food", "Rice", &tc.portion, nil))
+			if err != nil || got != tc.want {
+				t.Fatalf("history key: %v %v; want %v", got, err, tc.want)
 			}
 		})
 	}

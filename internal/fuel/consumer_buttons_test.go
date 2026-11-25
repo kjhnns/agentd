@@ -101,8 +101,16 @@ func TestC7ButtonRankingEffectiveUses(t *testing.T) {
 		t.Fatal("preferences changed logged data")
 	}
 }
+func c7SeedButton(t *testing.T, h *harness, name string) string {
+	t.Helper()
+	h.model.fn = func(ModelInput) string { return oneItem(name, 100, 100, 10, false) }
+	localCheck(t, h.logText("button-"+name, name))
+	return recentKey("food", name, f64(100), nil)
+}
+
 func TestC7ButtonPreferencePatch(t *testing.T) {
 	h := newConsumerHarness(t)
+	key := c7SeedButton(t, h, "Rice")
 	tests := []struct {
 		body         string
 		pin          any
@@ -118,7 +126,7 @@ func TestC7ButtonPreferencePatch(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.body, func(t *testing.T) {
-			out := decode[map[string]any](t, c7Request(t, h, "PUT", "/fuel/buttons/key", tc.body, 200))
+			out := decode[map[string]any](t, c7Request(t, h, "PUT", "/fuel/buttons/"+key, tc.body, 200))
 			if out["pin_rank"] != tc.pin || out["hidden"] != tc.hidden || out["label"] != tc.label || out["scale"] != tc.scale {
 				t.Fatalf("patch: %v", out)
 			}
@@ -127,7 +135,7 @@ func TestC7ButtonPreferencePatch(t *testing.T) {
 	h.restart()
 	h.svc.Stop()
 	out := c7Buttons(t, h, "")
-	if len(out.Pinned) != 1 || out.Pinned[0].Key != "key" {
+	if len(out.Pinned) != 1 || out.Pinned[0].Key != key {
 		t.Fatalf("preferences after restart: %+v", out)
 	}
 }
@@ -138,7 +146,9 @@ func TestC7ButtonLimitsAndWorkouts(t *testing.T) {
 		t.Fatalf("null arrays: %+v", empty)
 	}
 	for i := 0; i < 41; i++ {
-		c7Request(t, h, "PUT", fmt.Sprintf("/fuel/buttons/key%02d", i), fmt.Sprintf(`{"pin_rank":%d}`, i), 200)
+		h.clk.Add(3 * time.Minute)
+		key := c7SeedButton(t, h, fmt.Sprintf("Food%c%c", 'a'+i/26, 'a'+i%26))
+		c7Request(t, h, "PUT", "/fuel/buttons/"+key, fmt.Sprintf(`{"pin_rank":%d}`, i), 200)
 	}
 	for _, tc := range []struct {
 		query string
@@ -209,6 +219,66 @@ func TestC7WorkoutButtonPins(t *testing.T) {
 			out := c7Buttons(t, h, "")
 			if len(out.Workouts) != 2 || out.Workouts[0].ID != tc.firstID {
 				t.Fatalf("workout pin order: %+v", out)
+			}
+		})
+	}
+}
+
+func TestC7ButtonOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name                                      string
+		age                                       int
+		undo, existing, workout, deleted, foreign bool
+		want                                      int
+	}{
+		{name: "unknown", want: 422},
+		{name: "other account", foreign: true, want: 422},
+		{name: "current item", age: 1, want: 200},
+		{name: "outside score window", age: 61, want: 200},
+		{name: "outside listing window", age: 500, want: 200},
+		{name: "undone item", age: 1, undo: true, want: 200},
+		{name: "existing preference ages out", age: 1, existing: true, want: 200},
+		{name: "workout", workout: true, want: 200},
+		{name: "deleted workout", workout: true, deleted: true, want: 422},
+		{name: "existing deleted workout preference", workout: true, existing: true, deleted: true, want: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHarness(t)
+			key := "ffffffffffffffff"
+			if tc.age > 0 || tc.foreign {
+				owner := h
+				if tc.foreign {
+					owner = newConsumerHarness(t)
+				}
+				now := owner.clk.Now()
+				owner.clk.Add(-time.Duration(tc.age) * 24 * time.Hour)
+				key = c7SeedButton(t, owner, "Rice")
+				if tc.undo {
+					items := owner.day("").Items
+					localCheck(t, owner.mutate("undo", "undo-button", items[0]["item_id"].(string), nil))
+				}
+				owner.clk.Add(now.Sub(owner.clk.Now()))
+			}
+			var id string
+			if tc.workout {
+				b := decode[consumerWorkoutButtonView](t, c7Request(t, h, "POST", "/fuel/workout-buttons", `{"label":"Run","kcal":1,"minutes":1}`, 200))
+				id, key = b.ID, "workout:"+b.ID
+			}
+			if tc.existing {
+				c7Request(t, h, "PUT", "/fuel/buttons/"+key, `{"pin_rank":0}`, 200)
+			}
+			if tc.deleted {
+				c7Request(t, h, "DELETE", "/fuel/workout-buttons/"+id, "", 200)
+			}
+			if tc.existing {
+				h.clk.Add(501 * 24 * time.Hour)
+			}
+			c7Request(t, h, "PUT", "/fuel/buttons/"+key, `{"label":"Saved","pin_rank":0}`, tc.want)
+			if tc.existing && !tc.workout {
+				out := c7Buttons(t, h, "")
+				if len(out.Pinned) != 1 || out.Pinned[0].Key != key {
+					t.Fatalf("expired preference lost: %+v", out)
+				}
 			}
 		})
 	}

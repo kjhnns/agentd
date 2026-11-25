@@ -160,9 +160,11 @@ func (s *Service) consumerPutButton(r *http.Request, db *sqlstore.Store, raw []b
 		return nil, err
 	}
 	p := sqlstore.ButtonPreference{Key: key}
+	existing := false
 	for _, old := range prefs {
 		if old.Key == key {
 			p = old
+			existing = true
 			break
 		}
 	}
@@ -188,6 +190,26 @@ func (s *Service) consumerPutButton(r *http.Request, db *sqlstore.Store, raw []b
 	}
 	if p.Scale != nil && *p.Scale <= 0 {
 		return nil, consumerInvalid("scale", "must be positive")
+	}
+	if !existing {
+		known := false
+		if strings.HasPrefix(key, "workout:") {
+			buttons, err := db.ListWorkoutButtons(r.Context())
+			if err != nil {
+				return nil, err
+			}
+			for _, b := range buttons {
+				known = known || key == "workout:"+b.ID
+			}
+		} else {
+			known, err = db.HasLoggedButtonKey(r.Context(), key)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !known {
+			return nil, consumerInvalid("key", "must belong to a logged item or an existing workout button")
+		}
 	}
 	p.UpdatedAt = s.o.Now()
 	if err := db.UpsertButton(r.Context(), p); err != nil {
