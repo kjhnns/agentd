@@ -11,18 +11,24 @@ food_log_var   = "Food log"                    # json variable NAMES, resolved a
 body_var       = "Body composition"
 model_provider = "openai"
 model          = "gpt-5.1"
-model_key      = "env:OPENAI_API_KEY"          # pass openai/api-key (also used for Whisper)
+model_key      = "env:OPENAI_API_KEY"          # pass openai/api-key
+# whisper_key = "env:OPENAI_WHISPER_KEY"       # separate OpenAI transcription credential
+# Empty whisper_key falls back to model_key only with provider openai and an empty base URL.
+# Otherwise an empty whisper_key disables voice; model_key never goes to OpenAI transcription.
 # model_base_url = ""                          # empty uses OpenAI; https or http on loopback only
 # model_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 # Base URLs cannot contain credentials, a query or a fragment.
 # HTTP accepts localhost or a literal loopback IP, without DNS lookup.
 # Codex uses a ChatGPT login instead of model_key (consumer contract C5).
 # model_provider = "codex"
+# codex_experimental = false                  # must be true to attempt Codex startup
+# Startup also requires a version verified by TestCodexToolInventory (build tag integration).
+# The verified list is currently empty, so Codex cannot start even with the opt-in.
 # codex_bin = "codex"                          # default executable, resolved through PATH
 # codex_home = "/absolute/path/to/codex-home"  # required for codex; contains the ChatGPT login
 # Codex uses model, model_effort and the optional model_chat/model_chat_effort.
 # Empty effort uses the CLI default. model_timeout limits each process group.
-# model_key is optional for codex but remains necessary for Whisper audio.
+# model_key is optional for codex. Set whisper_key to enable Whisper audio.
 # model_effort = ""                            # optional reasoning_effort
 # model_chat  = ""                            # optional: a second model for non-log turns (correct, undo, move, question)
 # model_chat_effort = ""

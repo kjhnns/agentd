@@ -145,6 +145,9 @@ func newBot(cfg fuel.DaemonConfig, svc *fuel.Service) (*fuel.TelegramBot, error)
 }
 
 func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
+	if err := cfg.ValidateCodex(context.Background()); err != nil {
+		return nil, err
+	}
 	modelKey := fuel.ResolveSecret(cfg.ModelKey)
 	varsKey := fuel.ResolveSecret(cfg.VariablesKey)
 	switch {
@@ -212,6 +215,10 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 	if cfg.ModelProvider == "codex" {
 		model = &fuel.Codex{Bin: cfg.CodexBin, Home: cfg.CodexHome, Model: cfg.Model, Effort: cfg.ModelEffort}
 	}
+	var asr media.Transcriber
+	if key := cfg.ResolvedWhisperKey(); key != "" {
+		asr = media.NewWhisper(key, cfg.WhisperModel, "")
+	}
 	return fuel.New(fuel.Options{
 		Recal:           recal,
 		Question:        question,
@@ -226,7 +233,7 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 		Model:           model,
 		LogBudget:       logBudget,
 		ModelTimeout:    modelTimeout,
-		ASR:             media.NewWhisper(modelKey, cfg.WhisperModel, ""),
+		ASR:             asr,
 		TargetsFile:     cfg.TargetsFile,
 		StaplesFile:     cfg.StaplesFile,
 		StateDir:        cfg.StateDir,

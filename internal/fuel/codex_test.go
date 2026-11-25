@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kjhnns/agentd/internal/media"
 )
 
 func fakeCodex(t *testing.T, body string) (string, string) {
@@ -117,6 +119,7 @@ func TestCodexInvocation(t *testing.T) {
 		defaultBin   bool
 	}{
 		{name: "default_binary_and_effort", defaultBin: true},
+		{name: "one_photo", images: [][]byte{[]byte("first")}},
 		{name: "photos", effort: "low", images: [][]byte{[]byte("first"), []byte("second")}},
 		{name: "stored_photos", effort: "high", images: [][]byte{[]byte("new")}, refs: [][]byte{[]byte("stored")}},
 		{name: "stored_only", refs: [][]byte{[]byte("stored")}},
@@ -159,7 +162,7 @@ in_app_local_automation code_mode_host goals sleep_tool worktrees workspace_depe
 					t.Fatalf("photo %d: %q", i, got)
 				}
 			}
-			want = append(want, "-")
+			want = append(want, "--", "-")
 			got := strings.Split(strings.TrimSuffix(string(codexTestRead(t, filepath.Join(home, "args"))), "\x00"), "\x00")
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("args\ngot  %q\nwant %q", got, want)
@@ -283,8 +286,8 @@ func TestCodexProviderConfig(t *testing.T) {
 	}{
 		{"default", "", true},
 		{"openai", `model_provider = "openai"`, true},
-		{"codex", "model_provider = \"codex\"\ncodex_home = \"/srv/codex\"", true},
-		{"all_keys", "model_provider = \"codex\"\ncodex_home = \"/srv/codex\"\ncodex_bin = \"/opt/codex\"\nmodel = \"test-model\"\nmodel_effort = \"low\"", true},
+		{"codex", "codex_experimental = true\nmodel_provider = \"codex\"\ncodex_home = \"/srv/codex\"", true},
+		{"all_keys", "codex_experimental = true\nmodel_provider = \"codex\"\ncodex_home = \"/srv/codex\"\ncodex_bin = \"/opt/codex\"\nmodel = \"test-model\"\nmodel_effort = \"low\"", true},
 		{"missing_home", `model_provider = "codex"`, false},
 		{"empty_home", "model_provider = \"codex\"\ncodex_home = \"\"", false},
 		{"relative_home", "model_provider = \"codex\"\ncodex_home = \"relative\"", false},
@@ -296,14 +299,18 @@ func TestCodexProviderConfig(t *testing.T) {
 		{"case_sensitive", `model_provider = "CODEX"`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := ParseDaemonConfig([]byte(tc.config))
+			config := tc.config
+			if strings.Contains(config, `model_provider = "codex"`) && !tc.valid {
+				config += "\ncodex_experimental = true"
+			}
+			c, err := ParseDaemonConfig([]byte(config))
 			if (err == nil) != tc.valid {
 				t.Fatalf("config: %v", err)
 			}
-			if tc.name == "default" && (c.ModelProvider != "openai" || c.Model != "gpt-5.1" || c.ModelBaseURL != "" || c.CodexBin != "codex" || c.CodexHome != "" || c.ModelEffort != "") {
+			if tc.name == "default" && (c.ModelProvider != "openai" || c.Model != "gpt-5.1" || c.ModelBaseURL != "" || c.CodexBin != "codex" || c.CodexHome != "" || c.ModelEffort != "" || c.WhisperKey != "" || c.CodexExperimental) {
 				t.Fatalf("defaults: %+v", c)
 			}
-			if tc.name == "all_keys" && (c.CodexBin != "/opt/codex" || c.CodexHome != "/srv/codex" || c.Model != "test-model" || c.ModelEffort != "low") {
+			if tc.name == "all_keys" && (c.CodexBin != "/opt/codex" || c.CodexHome != "/srv/codex" || c.Model != "test-model" || c.ModelEffort != "low" || !c.CodexExperimental) {
 				t.Fatalf("keys: %+v", c)
 			}
 		})
@@ -311,6 +318,152 @@ func TestCodexProviderConfig(t *testing.T) {
 }
 
 type codexTestTransport func(*http.Request) (*http.Response, error)
+
+func TestCodexExperimentalConfig(t *testing.T) {
+	for _, tc := range []struct {
+		setting string
+		valid   bool
+	}{
+		{"", false},
+		{"codex_experimental = false", false},
+		{"codex_experimental = true", true},
+		{`codex_experimental = "true"`, false},
+		{"codex_experimental = PRIVATE", false},
+	} {
+		t.Run(tc.setting, func(t *testing.T) {
+			_, err := ParseDaemonConfig([]byte("model_provider = \"codex\"\ncodex_home = \"/srv/codex\"\n" + tc.setting))
+			if (err == nil) != tc.valid || (err != nil && strings.Contains(err.Error(), "PRIVATE")) {
+				t.Fatalf("config: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, output string
+		verified     []string
+		valid        bool
+	}{
+		{"production_list_empty", "codex-cli 0.158.0\n", codexVerifiedVersions, false},
+		{"verified", "codex-cli 0.158.0\n", []string{"0.158.0"}, true},
+		{"different", "codex-cli 0.159.0\n", []string{"0.158.0"}, false},
+		{"suffix", "codex-cli 0.158.0-dev\n", []string{"0.158.0"}, false},
+		{"bare", "0.158.0", []string{"0.158.0"}, false},
+		{"extra_line", "codex-cli 0.158.0\nother", []string{"0.158.0"}, false},
+		{"empty", "", []string{"0.158.0"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkCodexVersion(tc.output, tc.verified)
+			if (err == nil) != tc.valid || (err != nil && !strings.Contains(err.Error(), "TestCodexToolInventory")) {
+				t.Fatalf("version: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateCodex(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, body, want string
+		optIn, runs, canceled      bool
+	}{
+		{name: "default", provider: "openai"},
+		{name: "unused_opt_in", provider: "openai", optIn: true},
+		{name: "no_opt_in", provider: "codex", want: "codex_experimental = true"},
+		{name: "unverified", provider: "codex", optIn: true, runs: true, body: "printf 'codex-cli 0.158.0\\n'", want: "unverified version"},
+		{name: "failed", provider: "codex", optIn: true, runs: true, body: "exit 7", want: "--version failed"},
+		{name: "empty", provider: "codex", optIn: true, runs: true, want: "unverified version"},
+		{name: "canceled", provider: "codex", optIn: true, canceled: true, want: "--version failed"},
+		{name: "missing_binary", provider: "codex", optIn: true, want: "--version failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			bin := filepath.Join(t.TempDir(), "codex")
+			if tc.name != "missing_binary" {
+				script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/args\"\n" + tc.body + "\n"
+				if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := DefaultDaemonConfig()
+			c.ModelProvider, c.CodexBin, c.CodexHome, c.CodexExperimental = tc.provider, bin, home, tc.optIn
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			err := c.ValidateCodex(ctx)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+			args, readErr := os.ReadFile(filepath.Join(home, "args"))
+			if tc.runs {
+				if readErr != nil || string(args) != "--version\n" {
+					t.Fatalf("args %q: %v", args, readErr)
+				}
+			} else if !errors.Is(readErr, os.ErrNotExist) {
+				t.Fatalf("unexpected binary invocation: %q, %v", args, readErr)
+			}
+		})
+	}
+}
+
+func TestWhisperKeyConfig(t *testing.T) {
+	t.Setenv("FUEL_TEST_WHISPER", "whisper-secret")
+	t.Setenv("FUEL_TEST_MODEL", "model-secret")
+	t.Setenv("FUEL_TEST_EMPTY", "")
+	for _, provider := range []string{"openai", "codex"} {
+		for _, base := range []string{"", "https://api.openai.com/v1", "https://example.com/v1"} {
+			for _, modelKey := range []string{"", "model-secret", "env:FUEL_TEST_MODEL", "env:FUEL_TEST_EMPTY"} {
+				for _, whisperKey := range []string{"", "whisper-secret", "env:FUEL_TEST_WHISPER", "env:FUEL_TEST_EMPTY"} {
+					t.Run(fmt.Sprintf("%s/%s/%s/%s", provider, base, modelKey, whisperKey), func(t *testing.T) {
+						raw := fmt.Sprintf("model_provider = %q\nmodel_base_url = %q\nmodel_key = %q\nwhisper_key = %q\ncodex_home = \"/srv/codex\"\ncodex_experimental = true\n", provider, base, modelKey, whisperKey)
+						c, err := ParseDaemonConfig([]byte(raw))
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := ""
+						if whisperKey == "whisper-secret" || whisperKey == "env:FUEL_TEST_WHISPER" {
+							want = "whisper-secret"
+						} else if provider == "openai" && base == "" && (modelKey == "model-secret" || modelKey == "env:FUEL_TEST_MODEL") {
+							want = "model-secret"
+						}
+						key := c.ResolvedWhisperKey()
+						if key != want {
+							t.Fatalf("key %q, want %q", key, want)
+						}
+						calls := 0
+						var asr media.Transcriber
+						if key != "" {
+							w := media.NewWhisper(key, c.WhisperModel, "")
+							w.Client = &http.Client{Transport: codexTestTransport(func(r *http.Request) (*http.Response, error) {
+								calls++
+								if r.URL.String() != "https://api.openai.com/v1/audio/transcriptions" || r.Header.Get("Authorization") != "Bearer "+want {
+									t.Fatalf("unexpected transcription destination or credential")
+								}
+								return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"text":"two eggs","duration":1}`))}, nil
+							})}
+							asr = w
+						}
+						s := &Service{o: Options{ASR: asr, StateDir: t.TempDir(), ASRTimeout: time.Second}}
+						text, apiErr := s.transcribe(context.Background(), []byte("audio"), ".wav")
+						if want == "" {
+							if calls != 0 || apiErr == nil || !strings.Contains(fmt.Sprint(apiErr), "voice transcription is not configured") {
+								t.Fatalf("disabled voice: calls=%d error=%v", calls, apiErr)
+							}
+						} else if calls != 1 || apiErr != nil || text != "two eggs" {
+							t.Fatalf("voice: calls=%d text=%q error=%v", calls, text, apiErr)
+						}
+					})
+				}
+			}
+		}
+	}
+}
 
 func (f codexTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
