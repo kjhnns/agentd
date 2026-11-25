@@ -18,7 +18,7 @@ Drinks: supply volume_ml; default water glass 250 ml, coffee cup 200 ml, espress
 
 Legacy levers keep their original meaning. psyllium_g is grams of husk product. beta_glucan_g is oat or barley beta-glucan, using labels or supplied factors; do not invent an absent factor. nuts_g is tree nuts including pure tree-nut butter, excluding peanuts and seeds. pulses_g is cooked beans, lentils, chickpeas and dried peas, excluding soy; do not invent a dry-to-cooked factor. plant_protein_g is protein from plants. Give zero when plainly absent, null when unknown. Coffee brew_method is filtered for paper-filter coffee, unfiltered for French press, boiled, Turkish and moka/Bialetti/stovetop coffee, espresso for machine espresso drinks, instant, or unknown. Never infer brewing method from a cup photo.
 
-Follow-ups describing the same recently logged food fix that item and add only genuinely new foods. Another, more, second and plus require checked additional-serving evidence. Never reduce food in response to more. An ambiguous duplicate asks for confirmation with no writes. Use relog with the pinned selected recent/item source for exact repeats, with scale 0.5, 1, 1.5 or 2. Do not re-estimate a repeat.
+Follow-ups describing the same recently logged food fix that item and add only genuinely new foods. Another, more, second and plus require checked additional-serving evidence. Never reduce food in response to more. An ambiguous duplicate asks for confirmation with no writes. A pending Telegram turn in the supplied duplicate window requires ask; do not add while its foods are unresolved. Use relog with the pinned selected recent/item source for exact repeats, with scale 0.5, 1, 1.5 or 2. Do not re-estimate a repeat.
 
 Fix has exactly one form. portion_g and volume_ml are absolute amounts in the user's units. share is a share of the current revision base. portion_g_delta, volume_ml_delta and count_delta are positive additions to the current effective amount; count_delta adds base servings. revised supplies a full replacement estimate when the food, edible part, preparation or label changed. Reference photos must already be attached; ask for a fresh photo when needed evidence is missing. A later explicit scale measurement may replace the earlier reading only when code confirms it. Preserve known drink intake and immutable dish association. Remove means remove the whole selected item, never a zero-size fix. Move names every intended selected item and a supplied date; preserve the clock time unless the user specifies one. Dates are the account's local dates. No future writes.
 
@@ -51,3 +51,8 @@ Reply parts are optional and must use the schema's allowed templates and checked
 // stops, then PollProtocolTurn committed receipts to finish missing projections.
 // Never select another backend after starting the call, including on errors,
 // cancellation, invalid answers, uncertain commits, retries or failed projections.
+// Metric handoff: consumer goals and active custom IDs come from SQLite and its
+// retained registry. No goals.json file is required. The schema still uses sugar_g.
+// Adds, relogs, undo, proportional fixes and consumed plans retain item metrics.
+// Known metrics still block moves, full revisions and saved dish templates.
+// Failure projections commit journal, feed and idempotency together under Guard.

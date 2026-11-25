@@ -384,8 +384,9 @@ func TestProtocolNewestEntryGroupAuthorization(t *testing.T) {
 					t.Fatalf("selectors %+v: %v", sels, err)
 				}
 				_, req := protocolFixture()
-				c := ProtocolContext{Turn: req.Turn, Message: ProtocolMessage{Text: text}, Selectors: sels}
-				v, err := (&ProtocolExecutor{}).validationContext(context.Background(), ProtocolContextResult{Context: c})
+				_, executor := executorHarness(t)
+				c := ProtocolContext{Turn: req.Turn, Message: ProtocolMessage{Text: text}, Selectors: sels, Days: protocolCollection([]ProtocolDay{{Date: "2026-11-25", ProtocolCollection: protocolCollection(items)}})}
+				v, err := executor.validationContext(context.Background(), ProtocolContextResult{Context: c})
 				if err != nil {
 					t.Fatal(err)
 				}

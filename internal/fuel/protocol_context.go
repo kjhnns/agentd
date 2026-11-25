@@ -842,11 +842,6 @@ func (r *ProtocolServiceReader) protocolRows(ctx context.Context, date string) (
 		}
 		rows = filtered
 	}
-	for _, row := range rows {
-		if row.Data["custom"] != nil || row.Data["sugar_g"] != nil {
-			return nil, errors.New("protocol: consumer metric rows require an authoritative metric reader")
-		}
-	}
 	return rows, nil
 }
 
@@ -880,6 +875,14 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 		}
 		bm, bp, bv := groupBase(g)
 		it := ProtocolItem{SpreadItem: d.SpreadItem, ItemID: d.RowKey, RowKey: d.RowKey, RecordDate: date, EatenAt: d.EatenAt, CreatedAt: g.orig.CreatedAt, Name: d.Item, Kind: d.Kind, Effective: ProtocolAmount{PortionG: d.PortionG, VolumeML: d.VolumeML, UnitCount: d.UnitCount}, Base: ProtocolAmount{PortionG: bp, VolumeML: bv, UnitCount: spreadItemFromGroup(g).UnitCount}, Nutrients: protocolNutrients(d.Macros), BaseNutrients: protocolNutrients(bm), Custom: map[string]*float64{}, BaseCustom: map[string]*float64{}, Levers: d.Levers, Source: d.Source, PhotoIDs: []string{}, Aliases: []string{}}
+		metrics, baseMetrics := itemMetricsForGroup(g), protocolBaseItemMetrics(g)
+		it.Nutrients["sugar_g"], it.BaseNutrients["sugar_g"] = metrics.SugarG, baseMetrics.SugarG
+		for id, value := range metrics.Custom {
+			it.Custom[id] = value
+		}
+		for id, value := range baseMetrics.Custom {
+			it.BaseCustom[id] = value
+		}
 		if d.EntryID != nil {
 			it.EntryID = *d.EntryID
 		}
@@ -930,9 +933,37 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 		day.Totals[key] = float64(totals.Sum[k]) / 10
 		day.Unknown[key] = totals.Unknown[k]
 	}
-	day.Unknown["sugar_g"] = len(day.Items)
+	metricIDs := itemMetricIDs(rows)
+	if s.o.Consumer && s.local != nil {
+		definitions, err := s.local.db.ListMetricDefinitions(ctx)
+		if err != nil {
+			return ProtocolDay{}, err
+		}
+		for _, definition := range definitions {
+			if !protocolContains(metricIDs, definition.ID) {
+				metricIDs = append(metricIDs, definition.ID)
+			}
+		}
+	}
+	for id, total := range itemMetricTotals(rows, metricIDs...) {
+		day.Totals[id], day.Unknown[id] = total.Consumed, total.UnknownItems
+	}
 	return day, nil
 }
+
+// protocolBaseItemMetrics excludes proportional corrections from the revision base.
+func protocolBaseItemMetrics(g *group) ItemMetrics {
+	base := *g
+	base.rows = nil
+	for _, row := range g.rows {
+		reason, _ := row.Data["reason"].(string)
+		if !isCorrection(row) || reason == "revise" || reason == "recalibrate" || reason == revertKind {
+			base.rows = append(base.rows, row)
+		}
+	}
+	return itemMetricsForGroup(&base)
+}
+
 func protocolAlias(aliases []string, name string) bool {
 	for _, a := range aliases {
 		if normName(a) == normName(name) {
@@ -1105,7 +1136,9 @@ func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) 
 			return out, e
 		}
 		for _, metric := range doc.Metrics {
-			day.Unknown[metric.ID] = len(day.Items)
+			if _, present := day.Unknown[metric.ID]; !present {
+				day.Unknown[metric.ID] = len(day.Items)
+			}
 		}
 		for k, v := range day.Totals {
 			sums[k] += v

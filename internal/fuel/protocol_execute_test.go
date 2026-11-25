@@ -570,7 +570,7 @@ func TestProtocolExecutorOptionalReplyAndUnsupportedStorage(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc == "sugar" {
-				if result.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 0 {
+				if result.State != sqlstore.TurnCommitted || len(h.svc.journal.Ops()) != 1 || result.Receipt.Changes[0].After.SugarG == nil || *result.Receipt.Changes[0].After.SugarG != 1 {
 					t.Fatal("lost sugar")
 				}
 				return
@@ -804,8 +804,11 @@ func TestProtocolLegacyStorageBoundary(t *testing.T) {
 		{"zero_sugar", turnproto.Food{Nutrients: turnproto.Nutrients{SugarG: protocolFloat(0)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if (protocolRejectUnstoredMetrics(tc.food) == nil) != tc.ok {
-				t.Fatal("storage boundary")
+			for _, operation := range []string{"add", "relog", "undo", "plan", "share", "portion_g", "volume_ml", "save_dishes", "move", "revised", "recalibrate"} {
+				want := tc.ok || !protocolOneOf(operation, "save_dishes", "move", "revised", "recalibrate")
+				if (protocolRejectUnstoredMetrics(tc.food, operation) == nil) != want {
+					t.Fatalf("storage boundary for %s", operation)
+				}
 			}
 		})
 	}
@@ -1344,25 +1347,57 @@ func TestProtocolExecutorNewestGroupEntryBoundary(t *testing.T) {
 }
 
 func TestProtocolExecutorPendingTelegramReader(t *testing.T) {
-	for _, caption := range []string{"", "rice with vegetables"} {
-		t.Run(caption, func(t *testing.T) {
-			h, e := executorHarness(t)
-			entry := Entry{ID: "en_telegram_pending", ClientID: "tg-chat-message", Date: h.svc.today(), CreatedAt: h.clk.Now(), EatenAt: h.clk.Now(), UserText: caption, Via: ViaTelegram, Chat: chatAgent, Agent: agentPending, Intent: "log"}
-			if err := h.svc.journal.Append(journalRec{T: "txn", Entry: &entry}); err != nil {
-				t.Fatal(err)
-			}
-			calls := 0
-			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
-				if len(c.Duplicates.Telegram.Items) != 1 || c.Duplicates.Telegram.Items[0].Outcome != StatusPending {
-					t.Fatalf("reader %+v", c.Duplicates.Telegram)
+	for _, tc := range []struct {
+		name    string
+		offset  time.Duration
+		ask     bool
+		pending bool
+	}{
+		{"pending_add", 0, false, true},
+		{"pending_ask", 0, true, true},
+		{"window_start", -3 * time.Hour, false, true},
+		{"window_end", 3 * time.Hour, false, true},
+		{"before_window", -3*time.Hour - time.Second, false, false},
+		{"after_window", 3*time.Hour + time.Second, false, false},
+	} {
+		for _, caption := range []string{"", "rice with vegetables"} {
+			t.Run(tc.name+"/"+caption, func(t *testing.T) {
+				h, e := executorHarness(t)
+				entry := Entry{ID: "en_telegram_pending", ClientID: "tg-chat-message", Date: h.svc.today(), CreatedAt: h.clk.Now(), EatenAt: h.clk.Now().Add(tc.offset), UserText: caption, Via: ViaTelegram, Chat: chatAgent, Agent: agentPending, Intent: "log"}
+				if err := h.svc.journal.Append(journalRec{T: "txn", Entry: &entry}); err != nil {
+					t.Fatal(err)
 				}
-				return []turnproto.Operation{executorAdd(c, executorFood("Rice"), "add")}
-			}, &calls)
-			out, err := e.Execute(context.Background(), executorRequest(h, "telegram-duplicate", "rice"))
-			if err != nil || out.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 0 {
-				t.Fatalf("pending duplicate %+v %v", out, err)
-			}
-		})
+				calls := 0
+				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+					if tc.pending {
+						if len(c.Duplicates.Telegram.Items) != 1 || c.Duplicates.Telegram.Items[0].Outcome != "pending" || c.Duplicates.Telegram.Items[0].State != StatusPending {
+							t.Fatalf("reader %+v", c.Duplicates.Telegram)
+						}
+					} else if len(c.Duplicates.Telegram.Items) != 0 {
+						t.Fatal("out-of-window turn retained")
+					}
+					if tc.ask {
+						return []turnproto.Operation{{OpID: "ask", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "clarify", Choices: []turnproto.Choice{}, Missing: []string{"duplicate"}}}}
+					}
+					return []turnproto.Operation{executorAdd(c, executorFood("Rice"), "add")}
+				}, &calls)
+				out, err := e.Execute(context.Background(), executorRequest(h, "telegram-duplicate", "rice"))
+				refused := tc.pending && !tc.ask
+				if err != nil || (out.State == sqlstore.TurnFailed) != refused || calls != 1 {
+					t.Fatalf("pending duplicate %+v %v", out, err)
+				}
+				if refused && out.Failure.Code != "invalid_operations" {
+					t.Fatal("add was not refused by validation")
+				}
+				want := 1
+				if refused || tc.ask {
+					want = 0
+				}
+				if len(h.svc.journal.Ops()) != want {
+					t.Fatal("wrong food writes")
+				}
+			})
+		}
 	}
 }
 

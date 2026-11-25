@@ -415,7 +415,7 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 	return out, nil
 }
 
-// Failed turns have no receipt. These keyed projections resume after each write.
+// Failed turns have no receipt. Their projections commit together under the guard.
 func (e *ProtocolExecutor) projectProtocolFailure(ctx context.Context, out *ProtocolTurnResponse) error {
 	return e.guarded(ctx, func() error {
 		s := e.Service
@@ -433,17 +433,40 @@ func (e *ProtocolExecutor) projectProtocolFailure(ctx context.Context, out *Prot
 			out.LogJSON = append(json.RawMessage(nil), old.Response...)
 			return json.Unmarshal(out.LogJSON, &out.Log)
 		}
-		if _, ok := s.journal.Entry(t.ID); !ok {
+		unlock := e.lockProtocolMemory()
+		defer unlock()
+		events := []sqlstore.LocalEvent{}
+		add := func(stream string, value any) error {
+			raw, err := json.Marshal(value)
+			if err == nil {
+				events = append(events, sqlstore.LocalEvent{Stream: stream, Data: raw})
+			}
+			return err
+		}
+		if _, ok := s.journal.entries[t.ID]; !ok {
 			entry := Entry{ID: t.ID, ClientID: t.ClientID, ReqHash: t.RequestHash, Date: out.Log.Snapshot.Date, CreatedAt: t.AcceptedAt, Intent: "question", PhotoIDs: out.Log.PhotoIDs, ItemIDs: []string{}, Chat: protocolChat, Failed: true}
-			if err := s.journal.AppendCtx(ctx, journalRec{T: "txn", At: t.UpdatedAt, Entry: &entry}); err != nil {
+			if err := add("journal", journalRec{T: "txn", At: t.UpdatedAt, Entry: &entry}); err != nil {
 				return err
 			}
 		}
-		if _, err := s.feed.Append(FeedItem{Role: "fuel", At: t.UpdatedAt, EntryID: &t.ID, Key: "r:" + t.ID, PhotoIDs: []string{}, Blocks: out.Log.Blocks}); err != nil {
+		key := "r:" + t.ID
+		if !s.feed.keys[key] {
+			seq := int64(1)
+			if n := len(s.feed.items); n > 0 {
+				seq = s.feed.items[n-1].Seq + 1
+			}
+			if err := add("feed", FeedItem{Seq: seq, ID: fmt.Sprintf("f%d", seq), Role: "fuel", At: t.UpdatedAt, EntryID: &t.ID, Key: key, PhotoIDs: []string{}, Blocks: out.Log.Blocks}); err != nil {
+				return err
+			}
+		}
+		if err := add("idem", rec); err != nil {
 			return err
 		}
-		if err := s.idem.Put(rec); err != nil {
+		if err := s.local.db.CommitLocal(ctx, events, nil, false); err != nil {
 			return err
+		}
+		for _, event := range events {
+			e.publishProtocolEvent(event)
 		}
 		return nil
 	})
