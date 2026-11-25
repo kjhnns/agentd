@@ -67,6 +67,17 @@ type ProtocolGoalsReader interface {
 type ProtocolTelegramReader interface {
 	ProtocolTelegram(context.Context, time.Time) (ProtocolCollection[ProtocolTelegramTurn], error)
 }
+
+// ProtocolPendingTelegramReader reads accepted food jobs before journal creation.
+// Return an account-scoped immutable copy, including running and retrying jobs.
+// EntryID is a stable job identity until a journal entry exists.
+// Supply message time, effective time, account-local date and caption or transcript.
+// State preserves the job state; the context exposes its outcome as pending.
+// Exclude work_done, terminal and non-food jobs. Do not filter by retry_at.
+type ProtocolPendingTelegramReader interface {
+	ProtocolPendingTelegram(context.Context, string) (ProtocolCollection[ProtocolTelegramTurn], error)
+}
+
 type ProtocolPhotoReader interface {
 	ProtocolPhotoSet(context.Context, string) ([]string, error)
 	ProtocolPhoto(context.Context, string) ([]byte, error)
@@ -778,9 +789,11 @@ func protocolBuildPlans(ctx context.Context, r ProtocolPlanReader, selected stri
 // ProtocolServiceReader reads account data without refreshing caches or persisting projections.
 // Readers captures a private database copy before building any context block.
 type ProtocolServiceReader struct {
-	Service *Service
-	Plans   ProtocolPlanReader
-	frozen  bool
+	Service         *Service
+	Plans           ProtocolPlanReader
+	PendingTelegram ProtocolPendingTelegramReader
+	frozen          bool
+	pendingTelegram *ProtocolCollection[ProtocolTelegramTurn]
 }
 
 func (r *ProtocolServiceReader) Readers() ProtocolReaders {
@@ -1162,6 +1175,11 @@ func (r *ProtocolServiceReader) ProtocolHistory(ctx context.Context, at time.Tim
 // protocolSnapshot replays all SQL projections from one online database copy.
 func (r *ProtocolServiceReader) protocolSnapshot(ctx context.Context, requested ProtocolReaders) (ProtocolReaders, func(), error) {
 	s := r.Service
+	// Read jobs before copying entries so a completing job cannot fall between reads.
+	pending, err := r.protocolPendingTelegram(ctx)
+	if err != nil {
+		return ProtocolReaders{}, nil, err
+	}
 	if s.local == nil {
 		return ProtocolReaders{}, nil, errors.New("protocol: a consistent context requires the local account store")
 	}
@@ -1263,7 +1281,7 @@ func (r *ProtocolServiceReader) protocolSnapshot(ctx context.Context, requested 
 			return fail(err)
 		}
 	}
-	frozen := &ProtocolServiceReader{Service: view, frozen: true}
+	frozen := &ProtocolServiceReader{Service: view, frozen: true, pendingTelegram: &pending}
 	if r.Plans != nil {
 		switch r.Plans.(type) {
 		case ProtocolPlanStore, *ProtocolPlanStore:

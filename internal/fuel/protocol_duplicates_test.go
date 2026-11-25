@@ -1,10 +1,15 @@
 package fuel
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 func TestProtocolDuplicateRules(t *testing.T) {
@@ -108,6 +113,168 @@ func TestProtocolWriteSummaryOrder(t *testing.T) {
 				if got := protocolWriteSummary(&Service{journal: j}, e); got != "original a; original b" {
 					t.Fatal(got)
 				}
+			}
+		})
+	}
+}
+
+type protocolPendingTelegramFake struct {
+	turns   ProtocolCollection[ProtocolTelegramTurn]
+	account string
+	calls   int
+	err     error
+}
+
+func (f *protocolPendingTelegramFake) ProtocolPendingTelegram(_ context.Context, account string) (ProtocolCollection[ProtocolTelegramTurn], error) {
+	f.account = account
+	f.calls++
+	return f.turns, f.err
+}
+
+func TestProtocolPendingTelegramReaderAndValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, via string
+		delta            time.Duration
+		journal          bool
+		want             bool
+	}{
+		{"accepted caption", "accepted", "app", 0, false, true},
+		{"running caption", "running", "web", 0, false, true},
+		{"retry caption", "retry", "app", 0, false, true},
+		{"journal pending caption", StatusPending, "app", 0, true, true},
+		{"minus three hours", "accepted", "app", -3 * time.Hour, false, true},
+		{"plus three hours", "accepted", "app", 3 * time.Hour, false, true},
+		{"too old", "accepted", "app", -3*time.Hour - time.Nanosecond, false, false},
+		{"too new", "accepted", "app", 3*time.Hour + time.Nanosecond, false, false},
+		{"telegram input", "accepted", ViaTelegram, 0, false, false},
+		{"finished journal", StatusDone, "app", 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLocalHarness(t)
+			at := time.Date(2026, 11, 25, 0, 30, 0, 0, time.UTC)
+			when := at.Add(tc.delta)
+			pending := &protocolPendingTelegramFake{turns: protocolCollection([]ProtocolTelegramTurn{})}
+			if tc.journal {
+				e := Entry{ID: "tg_entry", Via: ViaTelegram, Date: when.Format("2006-01-02"), CreatedAt: when, EatenAt: when, UserText: "rice"}
+				if tc.state == StatusPending {
+					e.Agent = agentPending
+				}
+				h.svc.journal.apply(journalRec{T: "txn", Entry: &e})
+			} else {
+				pending.turns.Items = append(pending.turns.Items, ProtocolTelegramTurn{EntryID: "tg_job_1", MessageTime: when, EffectiveAt: when, Text: "rice", State: tc.state})
+			}
+			h.svc.o.AccountID = "ac_test"
+			r := &ProtocolServiceReader{Service: h.svc, PendingTelegram: pending}
+			telegram, err := r.ProtocolTelegram(context.Background(), at)
+			if err != nil || pending.account != "ac_test" {
+				t.Fatalf("read: %+v %v account=%q", telegram, err, pending.account)
+			}
+			turn := ProtocolTurn{ContextID: "context", Date: "2026-11-25", ReceivedAt: at, EffectiveAt: at, Via: tc.via, TZ: "UTC", Mode: "auto"}
+			dups, err := BuildProtocolDuplicates(nil, telegram, "rice", turn, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want {
+				if len(dups.Telegram.Items) != 1 {
+					t.Fatalf("missing pending turn: %+v", dups)
+				}
+				tg := dups.Telegram.Items[0]
+				if tg.Outcome != "pending" || tg.State != tc.state || tg.Text != "rice" {
+					t.Fatalf("lost pending state: %+v", tg)
+				}
+			}
+			c := ProtocolContext{Turn: turn, Message: ProtocolMessage{Text: "rice"}, Duplicates: dups}
+			v, err := (&ProtocolExecutor{}).validationContext(context.Background(), ProtocolContextResult{Context: c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.Dates[turn.Date] = turnproto.DateContext{}
+			a := turnproto.Answer{Schema: turnproto.AnswerSchema, ContextID: v.ID, Operations: []turnproto.Operation{executorAdd(c, executorFood("rice"), "add")}, Reply: json.RawMessage(`{"parts":[],"widgets":[]}`)}
+			n, issues := turnproto.Validate(a, v)
+			if tc.want {
+				if n != nil || len(issues) == 0 || issues[0].Code != "duplicate" {
+					t.Fatalf("pending allowed an addition or wrong refusal: %+v", issues)
+				}
+			} else if n == nil {
+				t.Fatalf("control addition refused: %+v", issues)
+			}
+		})
+	}
+}
+
+func TestProtocolPendingTelegramAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		missing     bool
+		unavailable bool
+		omitted     int
+		err         error
+	}{
+		{name: "complete"}, {name: "missing", missing: true},
+		{name: "unavailable", unavailable: true}, {name: "omitted", omitted: 1},
+		{name: "read error", err: errors.New("jobs unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{o: Options{AccountID: "ac_test"}, journal: newJournalState(), feed: &Feed{}}
+			pending := &protocolPendingTelegramFake{turns: ProtocolCollection[ProtocolTelegramTurn]{Items: []ProtocolTelegramTurn{}, Complete: tc.omitted == 0, OmittedCount: tc.omitted, Unavailable: tc.unavailable}, err: tc.err}
+			r := &ProtocolServiceReader{Service: s, PendingTelegram: pending}
+			if tc.missing {
+				r.PendingTelegram = nil
+			}
+			tg, err := r.ProtocolTelegram(context.Background(), time.Now())
+			if tc.err != nil {
+				if !errors.Is(err, tc.err) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			dups, err := BuildProtocolDuplicates(nil, tg, "rice", ProtocolTurn{Via: "app"}, true)
+			if err != nil || dups.AdditionsBlocked != (tc.missing || tc.unavailable || tc.omitted > 0) || dups.OmittedCount != tc.omitted {
+				t.Fatalf("availability: %+v %v", dups, err)
+			}
+		})
+	}
+}
+
+func TestProtocolPendingTelegramSnapshot(t *testing.T) {
+	for _, state := range []string{"accepted", "retry"} {
+		t.Run(state, func(t *testing.T) {
+			h := newLocalHarness(t)
+			at := h.clk.Now()
+			pending := &protocolPendingTelegramFake{turns: protocolCollection([]ProtocolTelegramTurn{{EntryID: "tg_job_1", MessageTime: at, Text: "rice", State: state}})}
+			r := &ProtocolServiceReader{Service: h.svc, PendingTelegram: pending}
+			frozen, close, err := r.protocolSnapshot(context.Background(), r.Readers())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer close()
+			pending.turns.Items[0].Text = "changed"
+			pending.turns.Items = nil
+			for i := 0; i < 2; i++ {
+				got, err := frozen.Telegram.ProtocolTelegram(context.Background(), at)
+				if err != nil || len(got.Items) != 1 || got.Items[0].Text != "rice" || got.Items[0].Outcome != "pending" || pending.calls != 1 {
+					t.Fatalf("unstable jobs: %+v %v calls=%d", got, err, pending.calls)
+				}
+				got.Items[0].Text = "also changed"
+			}
+		})
+	}
+}
+
+func TestProtocolDuplicatePendingOutcomes(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, outcome := range []string{"pending", StatusPending} {
+		t.Run(outcome, func(t *testing.T) {
+			tg := ProtocolTelegramTurn{EntryID: "tg", Text: "rice", Outcome: outcome, EffectiveAt: at}
+			got, err := BuildProtocolDuplicates(nil, protocolCollection([]ProtocolTelegramTurn{tg}), "rice", ProtocolTurn{EffectiveAt: at, Via: "app"}, true)
+			if err != nil || len(got.Telegram.Items) != 1 || got.Telegram.Items[0].Outcome != "pending" {
+				t.Fatalf("pending normalization: %+v %v", got, err)
+			}
+			if outcome == StatusPending && got.Telegram.Items[0].State != outcome {
+				t.Fatal("lost original state")
 			}
 		})
 	}
