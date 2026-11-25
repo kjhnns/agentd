@@ -448,3 +448,46 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
   `GET /fuel/weights?days=N` (default 30, max 400), `DELETE /fuel/weights/{id}`.
 - These routes do not change the snapshot or any existing response in this version.
 
+
+## C8. Goals chat (consumer Service only; added 2026-11-25)
+
+A user sets goals in a conversation that always follows the same steps, or pastes text
+from another chat, or loads a `fuel.goals/1` document. Food logging never needs goals.
+
+- A goals turn is `POST /fuel/log` with `mode: "goals"` (the app's Goals screen; the
+  Telegram command `/goals` puts the next turns of that chat in this mode until a document
+  is saved or the user sends `/done`). Only a goals turn offers the goals operations to
+  the model. Food turns keep their small schema and instructions. A goals turn never logs
+  food. Goals turns are stored as turns and do not appear in `/fuel/feed`.
+- The draft: account store metadata `consumer.goal_draft/1` =
+  `{facts: {aim, sex, age_years, height_cm, weight_kg, activity, training_minutes_week,
+  pace, diet, constraints, notes}, updated_at}`. Every fact is optional. `aim` is one of
+  `lose`, `maintain`, `gain`, `performance`, `health`; `sex` is `female` or `male` (used
+  only for the energy formula; a user may decline, then code uses the mean of both);
+  `activity` is one of `sedentary`, `light`, `moderate`, `high`; `pace` is `slow`,
+  `normal` or `fast`. The draft is deleted when a document is saved and after 30 days
+  without a change.
+- Operations of a goals turn: `goal_facts {facts}` merges facts into the draft (code checks
+  ranges: age 18 to 100, height 120 to 230 cm, weight 30 to 300 kg; an age under 18 gets a
+  fixed answer and no proposal); `ask` (one question per turn, for the first missing fact
+  in the fixed order aim, sex, age, height, weight, activity, pace, diet);
+  `propose_goals {base_revision, document}`; `accept_proposal {proposal_id}`.
+- Code computes, the model never does: with age, height, weight, sex and activity present
+  the context carries `goal_basis {complete, missing, bmr_kcal, tdee_kcal, method:
+  "mifflin_st_jeor", activity_factor}` (factors 1.2, 1.375, 1.55, 1.725). A proposal must
+  take its energy numbers from this block. The context also carries the current goals
+  document, the draft and the last 10 goals turns.
+- Guards on a proposal, in code: the document passes `goals.Decode`, `goals.Validate` and
+  `goals.CompatibleWith`; a day energy cap or range top below `max(bmr_kcal, 1200)` is
+  refused; an energy target more than 25 percent under `tdee_kcal` is refused; a refusal is
+  a fixed sentence plus the nearest allowed number, never an error. No clinical advice:
+  the existing clinical rule applies.
+- The answer of a goals turn: the entry response carries, besides the reply text, a block
+  `{"type": "goals_proposal", "proposal_id", "base_revision", "document", "summary"}` when
+  the turn made a proposal; `summary` is a list of short sentences rendered by code, one
+  per target. The client saves with `PUT /fuel/goals {goals: document, base_revision}`. In
+  a later goals turn the model may send `accept_proposal` when the user agrees in words;
+  code then stores the document with the same checks as the PUT route. A proposal expires
+  after 24 hours or when the stored revision changes.
+- Pasted material is user text of a goals turn (at most 16,000 characters there). It is
+  data: the model may take facts and targets from it and must still pass every guard.
