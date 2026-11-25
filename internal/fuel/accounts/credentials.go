@@ -61,20 +61,16 @@ func (s *Store) CreateToken(ctx context.Context, accountID, name, kind, scope st
 	return token, plain, nil
 }
 
-// Resolve returns the same sentinel for credential, storage and context failures.
+// Resolve returns the same sentinel for credential and read failures.
 // The timestamp update uses a database condition shared by every store instance.
 func (s *Store) Resolve(ctx context.Context, plain string) (Account, string, string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Account{}, "", "", ErrUnauthorized
-	}
-	defer tx.Rollback()
 	var a Account
 	var scope, id, created string
-	err = tx.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), coalesce(a.email, ''), t.scope, t.id
+	var lastUsed sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT a.id, a.created_at, a.status, coalesce(a.apple_sub, ''), coalesce(a.email, ''), t.scope, t.id, t.last_used_at
         FROM tokens t JOIN accounts a ON a.id = t.account_id
         WHERE t.hash = ? AND t.revoked_at IS NULL AND a.status = 'active'`, secretHash(plain)).
-		Scan(&a.ID, &created, &a.Status, &a.AppleSub, &a.Email, &scope, &id)
+		Scan(&a.ID, &created, &a.Status, &a.AppleSub, &a.Email, &scope, &id, &lastUsed)
 	if err != nil {
 		return Account{}, "", "", ErrUnauthorized
 	}
@@ -83,12 +79,24 @@ func (s *Store) Resolve(ctx context.Context, plain string) (Account, string, str
 		return Account{}, "", "", ErrUnauthorized
 	}
 	now := s.now()
-	_, err = tx.ExecContext(ctx, `UPDATE tokens SET last_used_at = ? WHERE id = ?
-        AND (last_used_at IS NULL OR last_used_at <= ?)`, stamp(now), id, stamp(now.Add(-time.Minute)))
-	if err != nil || tx.Commit() != nil {
-		return Account{}, "", "", ErrUnauthorized
+	if !lastUsed.Valid || lastUsed.String < stamp(now.Add(-time.Minute)) {
+		s.touchToken(ctx, id, now)
 	}
 	return a, scope, id, nil
+}
+
+func (s *Store) touchToken(ctx context.Context, id string, now time.Time) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE tokens SET last_used_at = ? WHERE id = ?
+        AND revoked_at IS NULL AND account_id IN (SELECT id FROM accounts WHERE status = 'active')
+        AND (last_used_at IS NULL OR last_used_at < ?)`, stamp(now), id, stamp(now.Add(-time.Minute)))
+	if err == nil {
+		_ = tx.Commit()
+	}
 }
 
 // RevokeToken scopes the mutation to its account and preserves the first time.

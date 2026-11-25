@@ -20,6 +20,13 @@ type AppleRevoker interface {
 	Revoke(context.Context, string) error
 }
 
+// SubjectAppleRevoker checks the verified subject before revoking any token.
+// Deletion refuses clients that only implement the older AppleRevoker interface.
+type SubjectAppleRevoker interface {
+	AppleRevoker
+	RevokeForSubject(context.Context, string, string) error
+}
+
 // Delete revokes credentials and removes links and unused codes atomically.
 // Apple identities also get a revocation obligation. The caller removes files.
 // Deleted identities remain bound so sign-in cannot resurrect an account.
@@ -94,7 +101,9 @@ func (s *Store) RetryAppleRevocation(ctx context.Context, id int64, freshCode st
 
 func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, client AppleRevoker) (error, error) {
 	var done sql.NullString
-	if err := s.db.QueryRowContext(ctx, "SELECT done_at FROM apple_revocations WHERE id = ?", id).Scan(&done); err != nil {
+	var sub string
+	if err := s.db.QueryRowContext(ctx, `SELECT r.done_at, coalesce(a.apple_sub, '')
+        FROM apple_revocations r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?`, id).Scan(&done, &sub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = ErrNotFound
 		}
@@ -104,10 +113,11 @@ func (s *Store) tryAppleRevocation(ctx context.Context, id int64, code string, c
 		return nil, nil
 	}
 	var remoteErr error
-	if client == nil || code == "" {
+	verifiedClient, ok := client.(SubjectAppleRevoker)
+	if !ok || code == "" || sub == "" {
 		remoteErr = ErrInvalid
 	} else {
-		remoteErr = client.Revoke(ctx, code)
+		remoteErr = verifiedClient.RevokeForSubject(ctx, code, sub)
 	}
 	var completed any
 	lastError := ""
