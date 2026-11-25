@@ -31,7 +31,7 @@ func TestBasisHandComputed(t *testing.T) {
 			}
 		})
 	}
-	order := []string{"aim", "sex", "age_years", "height_cm", "weight_kg", "activity", "pace", "diet"}
+	order := []string{"aim"}
 	if got := Basis(Facts{}); got.Complete || !reflect.DeepEqual(got.Missing, order) {
 		t.Fatal(got)
 	}
@@ -47,7 +47,11 @@ func TestBasisHandComputed(t *testing.T) {
 			cp := f
 			tc.clear(&cp)
 			b := Basis(cp)
-			if b.Complete != tc.complete || !reflect.DeepEqual(b.Missing, []string{tc.name}) {
+			want := []string{tc.name}
+			if tc.name == "pace" || tc.name == "diet" {
+				want = []string{}
+			}
+			if b.Complete != tc.complete || !reflect.DeepEqual(b.Missing, want) {
 				t.Fatal(b)
 			}
 		})

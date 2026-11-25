@@ -51,6 +51,7 @@ func Validate(a Answer, c Context) (*Normalized, []Issue) {
 		canonicalItems[it.ID] = it
 	}
 	c = clone(c)
+	c.ProposedOperations = a.Operations
 	n := &Normalized{validated: true, operations: a.Operations, context: c, clinical: a.ClinicalTopic}
 	if errs := validateSequence(n); len(errs) > 0 {
 		return nil, errs
@@ -104,7 +105,7 @@ func selected(r ItemRef, c Context, group bool) (Item, error) {
 	if it.Version != r.Version {
 		return Item{}, issue("target.version", "stale", "item version changed")
 	}
-	if strings.TrimSpace(c.Message) == "" {
+	if strings.TrimSpace(c.Message) == "" && len(c.PhotoIDs) == 0 {
 		return Item{}, issue("target", "target_guard", "stored items need user text")
 	}
 	if err := checkTwin(it, r.Disambiguator, c); err != nil {
@@ -120,6 +121,7 @@ func validateSequence(n *Normalized) []Issue {
 	answeringAsks := 0
 	fail := func(op string, e error) []Issue { return []Issue{pathError(op, e)} }
 	for _, o := range n.operations {
+		c.CurrentOperationID = o.OpID
 		if seen[o.OpID] {
 			return fail(o.OpID, issue("op_id", "duplicate", "duplicate operation ID"))
 		}
@@ -136,6 +138,9 @@ func validateSequence(n *Normalized) []Issue {
 		}
 		if c.Mode == "later" && o.Kind != AskKind && o.Kind != SaveDishesKind {
 			return fail(o.OpID, issue("kind", "mode", "later allows save_dishes and ask only"))
+		}
+		if len(c.PhotoIDs) > 0 && (o.Kind == RemoveKind || o.Kind == MoveKind) {
+			return fail(o.OpID, issue("photo", "photo_mutation", "Please send the removal or move request as text without a photo."))
 		}
 		refs := []ItemRef{}
 		stage := 0
@@ -174,7 +179,18 @@ func validateSequence(n *Normalized) []Issue {
 			if p.Dish != nil && (!seen[p.Dish.SaveOpID] || p.Dish.SaveOpID == o.OpID) {
 				return fail(o.OpID, issue("dish", "reference", "dish reference must point backwards"))
 			}
+		case Pending:
+			return fail(o.OpID, issue("pending_id", "confirmation", "confirmation must be resolved by code"))
 		case Fix:
+			if len(c.PhotoIDs) > 0 {
+				current := false
+				for _, id := range p.Evidence.PhotoIDs {
+					current = current || contains(c.PhotoIDs, id)
+				}
+				if !current {
+					return fail(o.OpID, issue("evidence", "target_guard", "correction needs the current photo as evidence"))
+				}
+			}
 			refs = []ItemRef{p.Target}
 			stage = 1
 			if err := validateChange(p.Change); err != nil {
@@ -253,8 +269,8 @@ func validateSequence(n *Normalized) []Issue {
 
 		}
 	}
-	if mutationCount(n.operations, c) > 4 || len(stages) > c.Limits.MutationTargets {
-		return []Issue{issue("operations", "target_guard", "at most four stored items may change")}
+	if mutationCount(n.operations, c) > 12 || len(stages) > c.Limits.MutationTargets {
+		return []Issue{issue("operations", "target_guard", "at most twelve stored items may change; do this in steps")}
 	}
 	if c.Mode == "later" && saves == 0 {
 		if len(n.operations) != 1 {

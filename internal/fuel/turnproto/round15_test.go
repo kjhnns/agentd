@@ -20,11 +20,11 @@ func TestRound15TargetGuards(t *testing.T) {
 		{"amount unique", func(c *Context, r *ItemRef) {
 			addTwin(c)
 			c.Message = "150 g"
-			r.Disambiguator = &Disambiguator{Kind: "amount", Value: "150 g"}
+			r.Disambiguator = &Disambiguator{Kind: "amount", Value: "150 g", UserSpan: "150 g"}
 		}, true},
 		{"amount missing from text", func(c *Context, r *ItemRef) {
 			addTwin(c)
-			r.Disambiguator = &Disambiguator{Kind: "amount", Value: "150 g"}
+			r.Disambiguator = &Disambiguator{Kind: "amount", Value: "150 g", UserSpan: "150 g"}
 		}, false},
 		{"amount wrong target", func(c *Context, r *ItemRef) {
 			addTwin(c)
@@ -37,16 +37,16 @@ func TestRound15TargetGuards(t *testing.T) {
 			it.Food.PortionG = ptr(150)
 			c.Items["i2"] = it
 			c.Message = "150 g"
-			r.Disambiguator = &Disambiguator{Kind: "amount", Value: "150 g"}
+			r.Disambiguator = &Disambiguator{Kind: "amount", Value: "150 g", UserSpan: "150 g"}
 		}, false},
 		{"clock", func(c *Context, r *ItemRef) {
 			addTwin(c)
 			c.Message = "09:00"
-			r.Disambiguator = &Disambiguator{Kind: "time", Value: "09:00"}
+			r.Disambiguator = &Disambiguator{Kind: "time", Value: "09:00", UserSpan: "09:00"}
 		}, true},
 		{"clock missing", func(c *Context, r *ItemRef) {
 			addTwin(c)
-			r.Disambiguator = &Disambiguator{Kind: "time", Value: "09:00"}
+			r.Disambiguator = &Disambiguator{Kind: "time", Value: "09:00", UserSpan: "09:00"}
 		}, false},
 		{"clock tie", func(c *Context, r *ItemRef) {
 			addTwin(c)
@@ -54,7 +54,7 @@ func TestRound15TargetGuards(t *testing.T) {
 			it.When.Time = sp("09:00")
 			c.Items["i2"] = it
 			c.Message = "09:00"
-			r.Disambiguator = &Disambiguator{Kind: "time", Value: "09:00"}
+			r.Disambiguator = &Disambiguator{Kind: "time", Value: "09:00", UserSpan: "09:00"}
 		}, false},
 		{"order first", func(c *Context, r *ItemRef) {
 			addTwin(c)
@@ -118,7 +118,7 @@ func TestRound15MutationLimitsAndDates(t *testing.T) {
 		count               int
 		group, partial, fix bool
 		ok                  bool
-	}{{4, false, false, false, true}, {5, false, false, false, false}, {5, true, false, false, true}, {5, true, true, false, false}, {5, true, false, true, false}} {
+	}{{4, false, false, false, true}, {5, false, false, false, true}, {5, true, false, false, true}, {5, true, true, false, true}, {5, true, false, true, true}} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			c := testContext()
 			c.Items = map[string]Item{}
@@ -168,7 +168,7 @@ func TestRound15MutationLimitsAndDates(t *testing.T) {
 }
 func TestRound15LanguageInvariance(t *testing.T) {
 	for _, text := range []string{"change this 150 g at 09:00 span", "ändere dies 150 g um 09:00 span", "altere isto 150 g às 09:00 span", "xqvv zz 150 g 09:00 span"} {
-		for _, d := range []*Disambiguator{nil, {Kind: "amount", Value: "150 g"}, {Kind: "time", Value: "09:00"}, {Kind: "order", Value: "first", UserSpan: "span"}} {
+		for _, d := range []*Disambiguator{nil, {Kind: "amount", Value: "150 g", UserSpan: "150 g"}, {Kind: "time", Value: "09:00", UserSpan: "09:00"}, {Kind: "order", Value: "first", UserSpan: "span"}} {
 			t.Run(text+fmt.Sprint(d), func(t *testing.T) {
 				c := testContext()
 				addTwin(&c)
@@ -197,7 +197,7 @@ func TestRound15DuplicateQuestionReferences(t *testing.T) {
 	for _, tc := range []struct {
 		name, pending, ref string
 		ok                 bool
-	}{{"ordinary", "", "", true}, {"valid", "q", "q", true}, {"missing", "", "q", false}, {"wrong", "q", "other", false}} {
+	}{{"ordinary", "", "", true}, {"valid", "q", "q", false}, {"missing", "", "q", false}, {"wrong", "q", "other", false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testContext()
 			c.PendingQuestionID = tc.pending

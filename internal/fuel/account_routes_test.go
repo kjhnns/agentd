@@ -664,6 +664,10 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 				if strings.HasSuffix(path, "fix") {
 					body["share"] = 0.5
 				}
+			case "POST /fuel/turn/{turn_id}/revert":
+				class = "object"
+				path = strings.ReplaceAll(path, "{turn_id}", "{id}")
+				foreign, missing = a.entry, "en_nonexistent"
 			case "POST /fuel/move":
 				class = "object"
 				foreign, missing, key = a.item, "it_nonexistent", "item_id"
@@ -803,6 +807,10 @@ func TestC6EveryRegisteredRouteIsolation(t *testing.T) {
 						requireCode(t, request(control.workout), 200)
 					case "DELETE /fuel/weights/{id}":
 						requireCode(t, request(control.weight), 200)
+					case "POST /fuel/turn/{turn_id}/revert":
+						// This fixture creates legacy entries without protocol receipts.
+						// TestProtocolRound18AccountOptimized covers a successful owned revert.
+						requireCode(t, request(control.entry), 404)
 					case "POST /fuel/recalibration/revert":
 						svc, release := f.service(t, f.b.ID)
 						item, ok := svc.journal.Item(control.item)

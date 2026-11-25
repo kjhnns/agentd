@@ -3,6 +3,7 @@ package fuel
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -55,6 +56,13 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		optional = nil
 	}
 	blocks := []Block{}
+	if receipt.FixedReply != "" {
+		blocks = append(blocks, textBlock(receipt.FixedReply))
+	}
+	if receipt.Confirm != nil {
+		blocks = append(blocks, Block{Type: "confirm", Data: receipt.Confirm})
+	}
+
 	if line := protocolConfirmation(receipt); line != "" {
 		blocks = append(blocks, textBlock(line))
 	}
@@ -154,6 +162,9 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 		blocks = append(blocks, textBlock(line))
 	}
+	if protocolHasIntakeChanges(receipt) && receipt.RevertedTurnID == "" {
+		protocolAttachRevert(blocks, receipt.TurnID)
+	}
 	photos := append([]string{}, receipt.Entry.PhotoIDs...)
 	log := LogResponse{Status: StatusDone, EntryID: receipt.Entry.ID, Intent: receipt.Entry.Intent, Transcript: receipt.Entry.Transcript, PhotoIDs: photos, Items: cards, Blocks: blocks, Snapshot: current.Snapshot}
 	entry := entryResponse{Status: log.Status, EntryID: log.EntryID, PhotoIDs: photos, Items: cards, Blocks: blocks, Snapshot: current.Snapshot}
@@ -205,19 +216,24 @@ func protocolConfirmation(r ProtocolReceipt) string {
 			if c.After == nil {
 				continue
 			}
+			if c.Before == nil {
+				lines = append(lines, "Updated "+name+".")
+				continue
+			}
 			amount := protocolFoodAmount(*c.After)
 			if len(c.RowIDs) == 0 && c.Before != nil && protocolSameFood(*c.Before, *c.After) {
 				lines = append(lines, "Kept "+name+" unchanged.")
 				continue
 			}
 			if amount != "" {
-				lines = append(lines, "Changed "+name+" to "+amount+".")
+				lines = append(lines, "Changed "+name+" from "+protocolFoodAmount(*c.Before)+" ("+protocolReplyNumber(c.Before.Kcal)+" kcal) to "+amount+" ("+protocolReplyNumber(c.After.Kcal)+" kcal).")
 			} else {
-				lines = append(lines, "Updated "+name+".")
+				lines = append(lines, "Updated "+name+" from "+protocolReplyNumber(c.Before.Kcal)+" kcal to "+protocolReplyNumber(c.After.Kcal)+" kcal.")
 			}
+			lines = append(lines, protocolChangedValues(*c.Before, *c.After)...)
 		case turnproto.RemoveKind:
 			if c.Before != nil && c.After == nil {
-				lines = append(lines, "Removed "+name+".")
+				lines = append(lines, "Removed "+name+" ("+protocolFoodAmount(*c.Before)+", "+protocolReplyNumber(c.Before.Kcal)+" kcal) from "+c.Date+".")
 			}
 		case turnproto.MoveKind:
 			if c.Before == nil || c.After == nil {
@@ -226,7 +242,7 @@ func protocolConfirmation(r ProtocolReceipt) string {
 			if c.PreviousDate == "" || c.Date == c.PreviousDate {
 				lines = append(lines, "Kept "+name+" on "+c.Date+"; unchanged.")
 			} else {
-				lines = append(lines, "Moved "+name+" to "+c.Date+".")
+				lines = append(lines, "Moved "+name+" from "+c.PreviousDate+" to "+c.Date+".")
 			}
 		case turnproto.SaveDishesKind:
 			if r.Turn.Mode != "later" {
@@ -462,4 +478,45 @@ func protocolPlainLabel(s string) string {
 		return ""
 	}
 	return plain
+}
+
+// Show changed nutrients even when the portion and energy stay the same.
+func protocolChangedValues(before, after turnproto.Food) []string {
+	oldValues, newValues := protocolNutrients(protocolReplyMacros(before)), protocolNutrients(protocolReplyMacros(after))
+	for key, value := range before.Custom {
+		oldValues[key] = value
+	}
+	for key, value := range after.Custom {
+		newValues[key] = value
+	}
+	keys := []string{}
+	for key := range oldValues {
+		keys = append(keys, key)
+	}
+	for key := range newValues {
+		if _, ok := oldValues[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	valueText := func(value *float64) string {
+		if value == nil {
+			return "unknown"
+		}
+		return protocolReplyNumber(*value)
+	}
+	lines := []string{}
+	if before.Item != after.Item {
+		lines = append(lines, "Renamed "+protocolReplyLabel(before.Item)+" to "+protocolReplyLabel(after.Item)+".")
+	}
+	for _, key := range keys {
+		if key == "kcal" || key == "volume_ml" {
+			continue
+		}
+		old, new := valueText(oldValues[key]), valueText(newValues[key])
+		if old != new {
+			lines = append(lines, protocolReplyLabel(after.Item)+" "+key+": "+old+" to "+new+".")
+		}
+	}
+	return lines
 }

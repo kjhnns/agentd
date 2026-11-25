@@ -1,5 +1,17 @@
 {
   "$defs": {
+    "accept_pending": {
+      "additionalProperties": false,
+      "properties": {
+        "pending_id": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": [
+        "pending_id"
+      ],
+      "type": "object"
+    },
     "add": {
       "anyOf": [
         {
@@ -1333,6 +1345,29 @@
           "properties": {
             "kind": {
               "enum": [
+                "accept_pending"
+              ],
+              "type": "string"
+            },
+            "op_id": {
+              "$ref": "#/$defs/id"
+            },
+            "payload": {
+              "$ref": "#/$defs/accept_pending"
+            }
+          },
+          "required": [
+            "kind",
+            "op_id",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
                 "add"
               ],
               "type": "string"
@@ -1448,6 +1483,29 @@
           "properties": {
             "kind": {
               "enum": [
+                "reject_pending"
+              ],
+              "type": "string"
+            },
+            "op_id": {
+              "$ref": "#/$defs/id"
+            },
+            "payload": {
+              "$ref": "#/$defs/reject_pending"
+            }
+          },
+          "required": [
+            "kind",
+            "op_id",
+            "payload"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
                 "relog"
               ],
               "type": "string"
@@ -1548,6 +1606,18 @@
         "items",
         "label",
         "purpose"
+      ],
+      "type": "object"
+    },
+    "reject_pending": {
+      "additionalProperties": false,
+      "properties": {
+        "pending_id": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": [
+        "pending_id"
       ],
       "type": "object"
     },

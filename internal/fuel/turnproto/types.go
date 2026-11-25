@@ -21,15 +21,17 @@ const (
 type Kind string
 
 const (
-	AddKind          Kind = "add"
-	FixKind          Kind = "fix"
-	RemoveKind       Kind = "remove"
-	MoveKind         Kind = "move"
-	RelogKind        Kind = "relog"
-	SaveDishesKind   Kind = "save_dishes"
-	PlanKind         Kind = "plan"
-	ProposeGoalsKind Kind = "propose_goals"
-	AskKind          Kind = "ask"
+	AcceptPendingKind Kind = "accept_pending"
+	RejectPendingKind Kind = "reject_pending"
+	AddKind           Kind = "add"
+	FixKind           Kind = "fix"
+	RemoveKind        Kind = "remove"
+	MoveKind          Kind = "move"
+	RelogKind         Kind = "relog"
+	SaveDishesKind    Kind = "save_dishes"
+	PlanKind          Kind = "plan"
+	ProposeGoalsKind  Kind = "propose_goals"
+	AskKind           Kind = "ask"
 )
 
 type Answer struct {
@@ -94,6 +96,10 @@ type Fix struct {
 	Change   Change   `json:"change"`
 	Evidence Evidence `json:"evidence"`
 }
+type Pending struct {
+	PendingID string `json:"pending_id"`
+}
+
 type Remove struct {
 	Target ItemRef `json:"target"`
 }
@@ -270,7 +276,9 @@ func (e Issue) Error() string { return e.Path + ": " + e.Code + ": " + e.Message
 // Candidate construction, natural-language evidence and target evaluation
 // belong to the caller. Absent authorization fails closed.
 type Context struct {
-	PendingQuestionID string
+	PendingQuestionID  string
+	ProposedOperations []Operation
+	CurrentOperationID string
 
 	IncompleteDates map[string]bool
 	ID              string

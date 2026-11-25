@@ -112,6 +112,7 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 		return nil
 	}
 	for oi, o := range n.operations {
+		c.CurrentOperationID = o.OpID
 		switch p := o.Payload.(type) {
 		case Add:
 			if p.Template != nil {
@@ -523,8 +524,8 @@ func checkDuplicates(items []Item, w When, e DuplicateEvidence, c Context, writt
 			return issue("duplicate", "target_guard", "a Telegram turn is pending or unavailable")
 		}
 	}
-	if e.QuestionID != nil && (*e.QuestionID == "" || *e.QuestionID != c.PendingQuestionID) {
-		return issue("duplicate.question_id", "duplicate", "duplicate question is missing or expired")
+	if e.QuestionID != nil {
+		return issue("duplicate.question_id", "confirmation", "duplicate question is missing or expired")
 	}
 	return nil
 }

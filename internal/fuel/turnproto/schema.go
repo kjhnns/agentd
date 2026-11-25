@@ -88,14 +88,16 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	d["relog_source"] = obj(fields{"kind": enum("recent", "item", "plan"), "key": ref("id"), "version": ref("id")})
 	d["choice"] = obj(fields{"item_id": ref("id"), "version": ref("id"), "label": str(80)})
 	payloads := fields{
-		"add":         obj(fields{"when": ref("when"), "item": ref("food"), "dish": nullable(d["dish_ref"].(fields)), "duplicate": ref("duplicate")}),
-		"fix":         obj(fields{"target": ref("item_ref"), "change": ref("change"), "evidence": ref("evidence")}),
-		"remove":      obj(fields{"target": ref("item_ref")}),
-		"move":        obj(fields{"targets": array(ref("item_ref"), 1, 12), "when": ref("when")}),
-		"relog":       obj(fields{"source": ref("relog_source"), "scale": number(0.5, 2), "when": ref("when"), "duplicate": ref("duplicate")}),
-		"save_dishes": obj(fields{"title": str(60), "photo_indexes": set(integer(0, 3), 1, 4), "dishes": array(ref("dish"), 1, 20)}),
-		"plan":        obj(fields{"label": str(60), "date": dateSchema(), "purpose": enum("meal", "comparison"), "items": array(ref("food"), 1, 12)}),
-		"ask":         obj(fields{"purpose": enum("answer", "clarify", "scope", "identity", "no_food"), "choices": array(ref("choice"), 0, 60), "missing": set(enum("item", "date", "amount", "photo", "source", "plan", "duplicate"), 0, 7)}),
+		"accept_pending": obj(fields{"pending_id": ref("id")}),
+		"reject_pending": obj(fields{"pending_id": ref("id")}),
+		"add":            obj(fields{"when": ref("when"), "item": ref("food"), "dish": nullable(d["dish_ref"].(fields)), "duplicate": ref("duplicate")}),
+		"fix":            obj(fields{"target": ref("item_ref"), "change": ref("change"), "evidence": ref("evidence")}),
+		"remove":         obj(fields{"target": ref("item_ref")}),
+		"move":           obj(fields{"targets": array(ref("item_ref"), 1, 12), "when": ref("when")}),
+		"relog":          obj(fields{"source": ref("relog_source"), "scale": number(0.5, 2), "when": ref("when"), "duplicate": ref("duplicate")}),
+		"save_dishes":    obj(fields{"title": str(60), "photo_indexes": set(integer(0, 3), 1, 4), "dishes": array(ref("dish"), 1, 20)}),
+		"plan":           obj(fields{"label": str(60), "date": dateSchema(), "purpose": enum("meal", "comparison"), "items": array(ref("food"), 1, 12)}),
+		"ask":            obj(fields{"purpose": enum("answer", "clarify", "scope", "identity", "no_food"), "choices": array(ref("choice"), 0, 60), "missing": set(enum("item", "date", "amount", "photo", "source", "plan", "duplicate"), 0, 7)}),
 	}
 	if profile == Minimum {
 		details := obj(fields{"portion_basis": f["portion_basis"], "scale_g": f["scale_g"], "food_class": f["food_class"], "assumption": f["assumption"]})

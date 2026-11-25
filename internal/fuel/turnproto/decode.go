@@ -97,6 +97,8 @@ func Decode(raw []byte, profile Profile, customIDs []string) (Answer, error) {
 func decodePayload(k Kind, b []byte) (any, error) {
 	var p any
 	switch k {
+	case AcceptPendingKind, RejectPendingKind:
+		p = &Pending{}
 	case AddKind:
 		p = &Add{}
 	case FixKind:

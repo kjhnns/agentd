@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var amountRE = regexp.MustCompile(`(?i)(?:^|[^\pL\pN.,+-])([0-9]+(?:[.,][0-9]+)?)\s*(kg|ml|g|l)\b`)
@@ -35,6 +37,12 @@ func amounts(text string) []targetAmount {
 	return out
 }
 func checkTwin(it Item, d *Disambiguator, c Context) error {
+	if d != nil && (strings.TrimSpace(d.UserSpan) == "" || !strings.Contains(c.Message, d.UserSpan)) {
+		return issue("target.disambiguator", "target_guard", "a nonempty quoted span is required")
+	}
+	if d != nil && d.Kind == "order" && !boundedOrderSpan(c.Message, d.UserSpan) {
+		return issue("target.disambiguator", "target_guard", "choose an order span of at least three bounded characters")
+	}
 	twins := []Item{}
 	seen := map[string]bool{}
 	for _, x := range c.Items {
@@ -47,7 +55,7 @@ func checkTwin(it Item, d *Disambiguator, c Context) error {
 		return nil
 	}
 	fail := func() error { return issue("target.disambiguator", "target_guard", "choose one of the active twins") }
-	if d == nil {
+	if d == nil || strings.TrimSpace(d.UserSpan) == "" || !strings.Contains(c.Message, d.UserSpan) {
 		return fail()
 	}
 	matches := []string{}
@@ -63,7 +71,7 @@ func checkTwin(it Item, d *Disambiguator, c Context) error {
 				found = true
 			}
 		}
-		if !found {
+		if !found || targetValueSet(d, c) {
 			return fail()
 		}
 		for _, x := range twins {
@@ -82,7 +90,7 @@ func checkTwin(it Item, d *Disambiguator, c Context) error {
 				found = true
 			}
 		}
-		if !found {
+		if !found || targetValueSet(d, c) {
 			return fail()
 		}
 		for _, x := range twins {
@@ -91,7 +99,7 @@ func checkTwin(it Item, d *Disambiguator, c Context) error {
 			}
 		}
 	case "order":
-		if d.UserSpan == "" || !strings.Contains(c.Message, d.UserSpan) || (d.Value != "first" && d.Value != "last") {
+		if !boundedOrderSpan(c.Message, d.UserSpan) || (d.Value != "first" && d.Value != "last") {
 			return fail()
 		}
 		best := twins[0].EatenAt
@@ -124,53 +132,109 @@ func validateMoveWhen(w When, c Context) error {
 	return nil
 }
 func mutationCount(ops []Operation, c Context) int {
-	kinds := map[string]Kind{}
-	destinations := map[string]When{}
-	entries := map[string][]string{}
-	for _, it := range c.Items {
-		if !it.Hidden && it.EntryID != "" && !contains(entries[it.EntryID], it.ID) {
-			entries[it.EntryID] = append(entries[it.EntryID], it.ID)
-		}
-	}
+	ids := map[string]bool{}
 	for _, op := range ops {
-		refs := []ItemRef{}
-		switch p := op.Payload.(type) {
-		case Fix:
-			refs = []ItemRef{p.Target}
-		case Move:
-			refs = p.Targets
-			for _, ref := range refs {
-				destinations[c.Items[ref.ItemID].ID] = p.When
-			}
-		case Remove:
-			refs = []ItemRef{p.Target}
-		}
-		for _, r := range refs {
-			id := c.Items[r.ItemID].ID
-			if old, ok := kinds[id]; ok && old != op.Kind {
-				kinds[id] = FixKind
-			} else {
-				kinds[id] = op.Kind
-			}
+		for _, r := range MutationRefs(op) {
+			ids[c.Items[r.ItemID].ID] = true
 		}
 	}
-	count := len(kinds)
-	for _, ids := range entries {
-		kind := kinds[ids[0]]
-		if kind != MoveKind && kind != RemoveKind {
+	return len(ids)
+}
+
+// MutationRefs returns only existing items that an operation changes.
+func MutationRefs(op Operation) []ItemRef {
+	switch p := op.Payload.(type) {
+	case Fix:
+		return []ItemRef{p.Target}
+	case Remove:
+		return []ItemRef{p.Target}
+	case Move:
+		return p.Targets
+	}
+	return nil
+}
+func boundedOrderSpan(message, span string) bool {
+	if utf8.RuneCountInString(strings.TrimSpace(span)) < 3 {
+		return false
+	}
+	for start := 0; start <= len(message)-len(span); {
+		i := strings.Index(message[start:], span)
+		if i < 0 {
+			break
+		}
+		i += start
+		left, right := rune(' '), rune(' ')
+		if i > 0 {
+			left, _ = utf8.DecodeLastRuneInString(message[:i])
+		}
+		if i+len(span) < len(message) {
+			right, _ = utf8.DecodeRuneInString(message[i+len(span):])
+		}
+		if !unicode.IsLetter(left) && !unicode.IsLetter(right) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+func targetValueSet(d *Disambiguator, c Context) bool {
+	ops := c.ProposedOperations
+	amount := amounts(d.Value)
+	for _, op := range ops {
+		if op.OpID == c.CurrentOperationID {
 			continue
 		}
-		all := true
-		for _, id := range ids {
-			all = all && kinds[id] == kind
-			if kind == MoveKind {
-				a, b := destinations[id], destinations[ids[0]]
-				all = all && a.Date == b.Date && ((a.Time == nil && b.Time == nil) || (a.Time != nil && b.Time != nil && *a.Time == *b.Time))
+		var food *Food
+		var when *When
+		switch p := op.Payload.(type) {
+		case Add:
+			food, when = &p.Item, &p.When
+			if p.Template != nil && p.Dish != nil {
+				for _, save := range ops {
+					if save.OpID == p.Dish.SaveOpID {
+						if dishes, ok := save.Payload.(SaveDishes); ok && p.Dish.DishIndex >= 0 && p.Dish.DishIndex < len(dishes.Dishes) {
+							unit := dishes.Dishes[p.Dish.DishIndex].Unit
+							f := Food{}
+							if unit.G != nil {
+								v := *unit.G * p.Dish.UnitCount
+								f.PortionG = &v
+							}
+							if unit.ML != nil {
+								v := *unit.ML * p.Dish.UnitCount
+								f.VolumeML = &v
+							}
+							food = &f
+						}
+					}
+				}
+			}
+		case Fix:
+			food = p.Change.Revised
+			if p.Change.Form != "revised" && p.Change.Value != nil {
+				if it, ok := c.Items[p.Target.ItemID]; ok {
+					if revised, err := applyFix(it, p.Change); err == nil {
+						food = &revised.Food
+					}
+				}
+			}
+			if d.Kind == "amount" && len(amount) == 1 && p.Change.Value != nil {
+				if (p.Change.Form == "portion_g" && !amount[0].volume || p.Change.Form == "volume_ml" && amount[0].volume) && *p.Change.Value == amount[0].value {
+					return true
+				}
 			}
 		}
-		if all {
-			count -= len(ids) - 1
+		if d.Kind == "time" && when != nil && when.Time != nil && *when.Time == d.Value {
+			return true
+		}
+		if d.Kind == "amount" && len(amount) == 1 && food != nil {
+			v := food.PortionG
+			if amount[0].volume {
+				v = food.VolumeML
+			}
+			if v != nil && *v == amount[0].value {
+				return true
+			}
 		}
 	}
-	return count
+	return false
 }

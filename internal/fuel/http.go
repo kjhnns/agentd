@@ -245,6 +245,9 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /fuel/spread/{id}/tap", s.handleSpreadTap)
 	mux.HandleFunc("POST /fuel/spread/{id}/apply", s.handleSpreadApply)
 	mux.HandleFunc("POST /fuel/log", s.handleLog)
+	if s.o.Consumer {
+		mux.HandleFunc("POST /fuel/turn/{turn_id}/revert", s.handleProtocolRevert)
+	}
 	mux.HandleFunc("POST /fuel/undo", s.turnBound(func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "undo") }))
 	mux.HandleFunc("POST /fuel/fraction", func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "fraction") })
 	mux.HandleFunc("POST /fuel/fix", s.turnBound(func(w http.ResponseWriter, r *http.Request) { s.handleMutation(w, r, "fix") }))
@@ -426,6 +429,7 @@ func (s *Service) acquireSlot(ctx context.Context) *apiError {
 // ---- POST /fuel/log ----
 
 type logInput struct {
+	Confirm   *ProtocolConfirm
 	ClientID  string
 	Text      string
 	LocalTime string
@@ -445,6 +449,9 @@ const (
 
 func (in logInput) hash() string {
 	h := sha256.New()
+	if in.Confirm != nil {
+		return protocolHash(struct{ Confirm *ProtocolConfirm }{in.Confirm})
+	}
 	fmt.Fprintf(h, "log\x00%s\x00%s\x00", strings.TrimSpace(in.Text), strings.TrimSpace(in.LocalTime))
 	a := sha256.Sum256(in.Audio)
 	if len(in.Audio) == 0 {
@@ -561,12 +568,13 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 		}
 	case ct == "application/json":
 		var body struct {
-			ClientID   string `json:"client_id"`
-			Text       string `json:"text"`
-			LocalTime  string `json:"local_time"`
-			Intent     string `json:"intent_hint"`
-			SaveIntent string `json:"intent"`
-			Mode       string `json:"mode"`
+			Confirm    *ProtocolConfirm `json:"confirm"`
+			ClientID   string           `json:"client_id"`
+			Text       string           `json:"text"`
+			LocalTime  string           `json:"local_time"`
+			Intent     string           `json:"intent_hint"`
+			SaveIntent string           `json:"intent"`
+			Mode       string           `json:"mode"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		if err := decodeStrict(r.Body, &body); err != nil {
@@ -575,6 +583,7 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 			}
 			return in, errf(http.StatusBadRequest, "bad_input", false, "bad JSON body (one object; text-only logs; use multipart for audio or images)")
 		}
+		in.Confirm = body.Confirm
 		in.ClientID, in.Text, in.LocalTime = strings.TrimSpace(body.ClientID), body.Text, strings.TrimSpace(body.LocalTime)
 		in.Intent = strings.TrimSpace(body.Intent)
 		saveIntent = strings.TrimSpace(body.SaveIntent)
@@ -607,7 +616,12 @@ func (s *Service) readLogInput(w http.ResponseWriter, r *http.Request) (logInput
 	if utf8.RuneCountInString(in.Text) > limit {
 		return in, errf(http.StatusRequestEntityTooLarge, "too_large", false, "text over %d characters", limit)
 	}
-	if in.Text == "" && in.Audio == nil && len(in.Images) == 0 {
+	if in.Confirm != nil {
+		if !s.o.Consumer || !s.o.TurnProtocolEnabled || in.Confirm.PendingID == "" || in.Text != "" || in.Audio != nil || len(in.Images) > 0 || in.Intent != "" || in.LocalTime != "" {
+			return in, errf(400, "bad_input", false, "confirmation requires only client_id, pending_id and accept")
+		}
+	}
+	if in.Confirm == nil && in.Text == "" && in.Audio == nil && len(in.Images) == 0 {
 		return in, errf(http.StatusBadRequest, "empty_input", false, "give text, audio or a photo")
 	}
 	return in, nil
@@ -2629,11 +2643,15 @@ func (s *Service) runHTTPProtocol(ctx context.Context, w http.ResponseWriter, in
 	}
 	req := ProtocolTurnRequest{
 		Transport: transport, Effort: effort,
-		Request: ProtocolExecuteRequest{ClientID: in.ClientID, EffectiveAtExplicit: in.LocalTime != "", Metadata: audit,
+		Request: ProtocolExecuteRequest{Confirm: in.Confirm, ClientID: in.ClientID, EffectiveAtExplicit: in.LocalTime != "", Metadata: audit,
 			Context: ProtocolContextRequest{Turn: ProtocolTurn{
 				StateRevision: "admission", ReceivedAt: now, EffectiveAt: eatenAt, TZ: loc.String(), Date: accountDate(eatenAt, loc),
 				Mode: mode, Via: via, Provider: provider, Model: model,
 			}, Message: message, CurrentPhotos: photos}},
+	}
+	if in.LocalTime != "" {
+		_, offset := eatenAt.Zone()
+		req.Request.ClientOffset = &offset
 	}
 	ctx = context.WithValue(ctx, protocolAdmissionKey{}, &protocolAdmissionPhase{identity: admissionIdentity{in.ClientID, in.hash()}, photo: len(imgs) > 0})
 	out, err := RunProtocolTurn(ctx, s, req)

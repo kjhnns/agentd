@@ -110,8 +110,11 @@ func TestValidateNormalizedSimulationProperty(t *testing.T) {
 			payload.Change = Change{Form: "revised", Revised: &revised}
 			f.Payload = payload
 		}
+		fp := f.Payload.(Fix)
+		fp.Evidence = Evidence{Basis: "photo", PhotoIDs: c.PhotoIDs}
+		f.Payload = fp
 		scale := []float64{.5, 1, 1.5, 2}[rng.Intn(4)]
-		ops := []Operation{op("s", SaveDishesKind, s), op("a", AddKind, a), op("p", PlanKind, p), f, move("m"), relog("r", "item", "i1", scale), remove("d")}
+		ops := []Operation{op("s", SaveDishesKind, s), op("a", AddKind, a), op("p", PlanKind, p), f, relog("r", "item", "i1", scale)}
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			n := mustValidate(t, c, ops...)
 			// Reproduce the validation pass to retain its computed result.

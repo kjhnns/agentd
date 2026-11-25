@@ -45,6 +45,9 @@ type ProtocolExecutor struct {
 }
 
 type ProtocolExecuteRequest struct {
+	fixedReply   string
+	Confirm      *ProtocolConfirm `json:"confirm,omitempty"`
+	ClientOffset *int             `json:"client_offset,omitempty"`
 	// EffectiveAtExplicit distinguishes a client timestamp from the ingress default.
 	// A retry without a client timestamp keeps the original accepted instant.
 	EffectiveAtExplicit bool
@@ -84,25 +87,30 @@ type ProtocolResult struct {
 // Operation references in reply use local op_id; changes resolves stored IDs.
 // This receipt confirms local commit only. It makes no remote export claim.
 type ProtocolReceipt struct {
-	Goals        *ProtocolGoalsReceipt        `json:"goals_chat,omitempty"`
-	ChoiceLabels map[string]string            `json:"choice_labels,omitempty"`
-	Weeks        map[string]ProtocolDayTotals `json:"weeks,omitempty"`
-	Turn         ProtocolTurn                 `json:"turn"`
-	Schema       string                       `json:"schema"`
-	TurnID       string                       `json:"turn_id"`
-	ContextID    string                       `json:"context_id"`
-	Entry        Entry                        `json:"entry"`
-	Changes      []ProtocolChange             `json:"changes"`
-	Days         map[string]ProtocolDayTotals `json:"days"`
-	Plans        []ProtocolPlanReceipt        `json:"plans"`
-	Spreads      []Spread                     `json:"spreads"`
-	Reply        json.RawMessage              `json:"reply"`
-	Ask          []turnproto.Ask              `json:"ask"`
-	Clinical     bool                         `json:"clinical"`
-	Checks       []turnproto.Issue            `json:"checks"`
-	ReplyDropped []turnproto.Issue            `json:"reply_dropped"`
-	AnswerHash   string                       `json:"answer_hash"`
-	Execution    *ProtocolExecution           `json:"execution,omitempty"`
+	RevertBindings []protocolItemBinding        `json:"revert_bindings,omitempty"`
+	Confirm        *ProtocolConfirmBlock        `json:"confirm,omitempty"`
+	FixedReply     string                       `json:"fixed_reply,omitempty"`
+	StoredAnswer   json.RawMessage              `json:"stored_answer,omitempty"`
+	RevertedTurnID string                       `json:"reverted_turn_id,omitempty"`
+	Goals          *ProtocolGoalsReceipt        `json:"goals_chat,omitempty"`
+	ChoiceLabels   map[string]string            `json:"choice_labels,omitempty"`
+	Weeks          map[string]ProtocolDayTotals `json:"weeks,omitempty"`
+	Turn           ProtocolTurn                 `json:"turn"`
+	Schema         string                       `json:"schema"`
+	TurnID         string                       `json:"turn_id"`
+	ContextID      string                       `json:"context_id"`
+	Entry          Entry                        `json:"entry"`
+	Changes        []ProtocolChange             `json:"changes"`
+	Days           map[string]ProtocolDayTotals `json:"days"`
+	Plans          []ProtocolPlanReceipt        `json:"plans"`
+	Spreads        []Spread                     `json:"spreads"`
+	Reply          json.RawMessage              `json:"reply"`
+	Ask            []turnproto.Ask              `json:"ask"`
+	Clinical       bool                         `json:"clinical"`
+	Checks         []turnproto.Issue            `json:"checks"`
+	ReplyDropped   []turnproto.Issue            `json:"reply_dropped"`
+	AnswerHash     string                       `json:"answer_hash"`
+	Execution      *ProtocolExecution           `json:"execution,omitempty"`
 }
 
 type ProtocolTotals struct {
@@ -151,6 +159,12 @@ func (e *ProtocolExecutor) guarded(ctx context.Context, fn func() error) error {
 }
 
 func protocolRequestHash(r ProtocolExecuteRequest) string {
+	if r.Confirm != nil {
+		return protocolHash(struct {
+			Confirm *ProtocolConfirm
+			Mode    string
+		}{r.Confirm, "confirm"})
+	}
 	effective := time.Time{}
 	if r.EffectiveAtExplicit {
 		effective = r.Context.Turn.EffectiveAt
@@ -182,7 +196,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 		profile = "compact/3"
 	}
 	ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now(), profile: profile})
-	if e.Service == nil || e.Service.local == nil || e.Store == nil || e.Transport == nil || req.ClientID == "" {
+	if e.Service == nil || e.Service.local == nil || e.Store == nil || (e.Transport == nil && req.Confirm == nil) || req.ClientID == "" {
 		return ProtocolResult{}, errors.New("protocol: local service, consumer store, transport and client id required")
 	}
 	s := e.Service
@@ -200,6 +214,13 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	}
 	if req.Context.Turn.EffectiveAt.IsZero() {
 		req.Context.Turn.EffectiveAt = now
+	}
+	if req.Context.Turn.Date == "" {
+		loc, err := protocolLoadLocation(req.Context.Turn.TZ)
+		if err != nil {
+			return ProtocolResult{}, err
+		}
+		req.Context.Turn.Date = accountDate(req.Context.Turn.EffectiveAt, loc)
 	}
 	hash := protocolRequestHash(req)
 	var turn sqlstore.Turn
@@ -256,6 +277,19 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	}
 	if replay {
 		return protocolStoredResult(turn, true)
+	}
+	if req.ClientOffset != nil && s.o.AccountID != "" {
+		if *req.ClientOffset < -12*3600 || *req.ClientOffset > 14*3600 {
+			return e.fail(ctx, turn, "offset", nil, nil)
+		}
+		if err := e.guarded(ctx, func() error {
+			return s.local.db.SetLocalMeta(ctx, "protocol.utc_offset", fmt.Sprint(*req.ClientOffset))
+		}); err != nil {
+			return e.fail(ctx, turn, "offset", nil, err)
+		}
+	}
+	if req.Confirm != nil {
+		return e.finishConfirmation(ctx, turn, req, *req.Confirm)
 	}
 
 	readers := e.Readers
@@ -320,6 +354,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	var normalized *turnproto.Normalized
 	var simulated turnproto.Result
 	var issues []turnproto.Issue
+	photoRefused := false
 	decode := turnproto.Decode
 	if protocolOptimized(e.Transport) {
 		decode = func(raw []byte, profile turnproto.Profile, ids []string) (turnproto.Answer, error) {
@@ -329,6 +364,10 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	for attempt := 0; attempt < 2; attempt++ {
 		if duplicate {
 			answer = turnproto.Answer{Schema: turnproto.AnswerSchema, ContextID: vc.ID, Operations: []turnproto.Operation{{OpID: "duplicate", Kind: turnproto.AskKind, Payload: turnproto.Ask{Purpose: "clarify", Choices: []turnproto.Choice{}, Missing: []string{"duplicate"}}}}, Reply: json.RawMessage(`{"parts":[],"widgets":[]}`)}
+			if req.Context.PendingQuestion != nil && len(req.Context.PendingQuestion.Answer) > 0 {
+				answer, err = turnproto.Decode(req.Context.PendingQuestion.Answer, turnproto.Minimum, ids)
+				answer.ContextID = vc.ID
+			}
 		} else {
 			if err = ctx.Err(); err != nil {
 				return e.fail(ctx, turn, "cancelled", nil, err)
@@ -343,7 +382,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 				if attempt > 0 {
 					name += fmt.Sprintf("-repair-%d", attempt)
 				}
-				if er := protocolSaveAnswer(s.o.ProtocolDebugDir, name, raw); er != nil {
+				if er := e.saveAnswer(ctx, name, raw); er != nil {
 					log.Printf("fuel: could not save protocol model answer: %v", er)
 				}
 			}
@@ -352,6 +391,10 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			}
 			if err = ctx.Err(); err != nil {
 				return e.fail(ctx, turn, "cancelled", nil, err)
+			}
+			if line := protocolRawRefusal(raw, len(req.Context.CurrentPhotos) > 0); line != "" {
+				req.fixedReply = line
+				return e.finishConfirmation(ctx, turn, req, ProtocolConfirm{})
 			}
 			answer, err = decode(raw, turnproto.Minimum, ids)
 			if err != nil {
@@ -363,11 +406,32 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 				}
 			}
 		}
+		if err != nil && protocolRawConfirmation(raw) {
+			return e.finishConfirmation(ctx, turn, req, ProtocolConfirm{})
+		}
+		if err == nil {
+			if confirmation, ok := protocolPendingReference(answer); ok {
+				if answer.ContextID != vc.ID {
+					confirmation = ProtocolConfirm{}
+				}
+				return e.finishConfirmation(ctx, turn, req, confirmation)
+			}
+		}
 		issues = nil
 		if err != nil {
 			issues = []turnproto.Issue{{Path: "$", Code: "decode", Message: err.Error()}}
 		} else {
 			normalized, issues = turnproto.Validate(answer, vc)
+			for _, issue := range issues {
+				photoRefused = photoRefused || issue.Code == "photo_mutation"
+			}
+			if protocolConfirmationIssue(issues) {
+				return e.finishConfirmation(ctx, turn, req, ProtocolConfirm{})
+			}
+			if duplicate && len(issues) > 0 {
+				answer, _ = protocolGuardAnswer(vc, answer, []turnproto.Issue{{Code: "target_guard", Path: "operations.duplicate"}})
+				normalized, issues = turnproto.Validate(answer, vc)
+			}
 			if len(issues) > 0 {
 				// Optional templates cannot block independent valid food adds.
 				if stripped, ok := turnproto.DropDishes(answer); ok {
@@ -443,6 +507,19 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 		if er != nil {
 			return er
 		}
+		receipt.StoredAnswer, _ = json.Marshal(answer)
+		if protocolNeedsConfirmation(answer, vc, e.newestEntry(), built.Context.Turn.Date) || duplicate && protocolHasIntakeChanges(receipt) {
+			pending, err := e.makePending(ctx, req, commit, receipt, journal, answer, vc, built.ItemKeys)
+			if err != nil {
+				return err
+			}
+			commit, receipt, journal = protocolEmptyReceipt(turn, built.Context.Turn, "")
+			receipt.Confirm = &pending.Question
+			commit.Operations = append(commit.Operations, protocolEvent(pending, protocolPendingStream))
+		}
+		if photoRefused {
+			receipt.FixedReply = "Please send the removal or move request as text without a photo."
+		}
 		var revision *string
 		if lastWrite != "" {
 			revision = &lastWrite
@@ -496,7 +573,7 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 	f := ProtocolFailure{Code: code, Issues: issues, Execution: protocolExecution(ctx)}
 	if !e.Service.o.ProtocolDebugAll {
 		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok && len(clock.raw) > 0 {
-			if er := protocolSaveAnswer(e.Service.o.ProtocolDebugDir, t.ID, clock.raw); er != nil {
+			if er := e.saveAnswer(context.WithoutCancel(ctx), t.ID, clock.raw); er != nil {
 				f.Issues = append(f.Issues, turnproto.Issue{Path: "debug", Code: "debug_write", Message: "could not save model answer"})
 			}
 		}
@@ -1368,6 +1445,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 		// Committed protocol changes have one frozen, complete confirmation.
 		entry.FixLines = []FixLine{{Text: protocolConfirmation(receipt)}}
 	}
+	receipt.RevertBindings = protocolRevertBindings(receipt, days)
 	receipt.Entry = entry
 	journal.Entry = &entry
 	rawJournal, err := json.Marshal(journal)
@@ -1634,4 +1712,54 @@ func (s *Service) protocolRevision(it Item, g *group, food turnproto.Food) *Op {
 		op.Data["volume_ml_after"] = *food.VolumeML
 	}
 	return &op
+}
+
+// In account mode protocol_debug_dir is a switch: any nonempty value enables it.
+// The account directory owns all debug files and account deletion removes them.
+func (e *ProtocolExecutor) saveAnswer(ctx context.Context, id string, raw []byte) error {
+	dir := e.Service.o.ProtocolDebugDir
+	if dir == "" {
+		return nil
+	}
+	if e.Service.o.AccountID != "" {
+		dir = filepath.Join(e.Service.o.StateDir, "protocol-debug")
+	}
+	return e.guarded(ctx, func() error {
+		e.Service.stateMu.Lock()
+		defer e.Service.stateMu.Unlock()
+		if err := protocolSaveAnswer(dir, id, raw); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		type saved struct {
+			name string
+			at   time.Time
+		}
+		files := []saved{}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				files = append(files, saved{entry.Name(), info.ModTime()})
+			}
+		}
+		sort.Slice(files, func(i, j int) bool {
+			if files[i].at.Equal(files[j].at) {
+				return files[i].name < files[j].name
+			}
+			return files[i].at.Before(files[j].at)
+		})
+		for len(files) > 200 {
+			if err := os.Remove(filepath.Join(dir, files[0].name)); err != nil {
+				return err
+			}
+			files = files[1:]
+		}
+		return nil
+	})
 }

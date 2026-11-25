@@ -142,7 +142,7 @@ func TestLimits(t *testing.T) {
 			}
 		})
 	}
-	for _, size := range []int{4, 5} {
+	for _, size := range []int{4, 5, 12, 13} {
 		t.Run(fmt.Sprintf("targets/%d", size), func(t *testing.T) {
 			c := testContext()
 			ops := []Operation{}
@@ -155,7 +155,7 @@ func TestLimits(t *testing.T) {
 
 				ops = append(ops, op(id+"op", RemoveKind, Remove{ItemRef{ItemID: id, Version: "v1"}}))
 			}
-			if size == 4 {
+			if size <= 12 {
 				mustValidate(t, c, ops...)
 			} else {
 				wantInvalid(t, c, "target_guard", ops...)
