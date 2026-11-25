@@ -148,7 +148,7 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 	modelKey := fuel.ResolveSecret(cfg.ModelKey)
 	varsKey := fuel.ResolveSecret(cfg.VariablesKey)
 	switch {
-	case modelKey == "":
+	case modelKey == "" && cfg.ModelProvider != "codex":
 		return nil, errors.New("model_key resolves to empty")
 	case varsKey == "" && cfg.StoreMode != "local":
 		return nil, errors.New("variables_key resolves to empty")
@@ -203,7 +203,14 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 		if cm == "" {
 			cm = cfg.Model
 		}
-		chat = &fuel.OpenAI{Key: modelKey, Model: cm, Effort: cfg.ModelChatEffort, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}}
+		chat = &fuel.OpenAI{Key: modelKey, BaseURL: cfg.ModelBaseURL, Model: cm, Effort: cfg.ModelChatEffort, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}}
+		if cfg.ModelProvider == "codex" {
+			chat = &fuel.Codex{Bin: cfg.CodexBin, Home: cfg.CodexHome, Model: cm, Effort: cfg.ModelChatEffort}
+		}
+	}
+	var model fuel.Model = &fuel.OpenAI{Key: modelKey, BaseURL: cfg.ModelBaseURL, Model: cfg.Model, Effort: cfg.ModelEffort, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}}
+	if cfg.ModelProvider == "codex" {
+		model = &fuel.Codex{Bin: cfg.CodexBin, Home: cfg.CodexHome, Model: cfg.Model, Effort: cfg.ModelEffort}
 	}
 	return fuel.New(fuel.Options{
 		Recal:           recal,
@@ -216,7 +223,7 @@ func build(cfg fuel.DaemonConfig) (*fuel.Service, error) {
 		BodyVar:         cfg.BodyVar,
 		BPVar:           cfg.BPVar,
 		SymptomVar:      cfg.SymptomVar,
-		Model:           &fuel.OpenAI{Key: modelKey, Model: cfg.Model, Effort: cfg.ModelEffort, Client: &http.Client{Timeout: modelTimeout + 5*time.Second}},
+		Model:           model,
 		LogBudget:       logBudget,
 		ModelTimeout:    modelTimeout,
 		ASR:             media.NewWhisper(modelKey, cfg.WhisperModel, ""),
