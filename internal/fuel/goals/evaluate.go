@@ -29,6 +29,19 @@ func energyFor(doc Doc, in Input) *float64 {
 	return number(e)
 }
 
+// ResolveTarget uses the evaluator's inputs for validation and evaluation.
+func ResolveTarget(doc Doc, t Target, in Input) (*float64, string, string) {
+	m, _ := metricInfo(doc, t.Metric)
+	mass := massFor(doc, in)
+	if t.Metric == "kcal" {
+		mass = in.WeightKg
+		if mass == nil && doc.Profile != nil {
+			mass = doc.Profile.ReferenceWeightKg
+		}
+	}
+	return resolve(t, m, mass, energyFor(doc, in))
+}
+
 // Evaluate resolves applicable targets. Input sums already belong to Date.
 func Evaluate(doc Doc, in Input) Result {
 	result := Result{EnergyKcal: energyFor(doc, in), States: []State{}}
@@ -53,7 +66,7 @@ func Evaluate(doc Doc, in Input) Result {
 		if s.Period == "week" {
 			s.Consumed = in.WeekIntake[t.Metric]
 		}
-		v, basis, reason := resolve(t, m, massFor(doc, in), result.EnergyKcal)
+		v, basis, reason := ResolveTarget(doc, t, in)
 		s.Basis, s.Unresolved = basis, reason
 		if v != nil {
 			s.Target = number(roundMetric(*v, m.Unit))

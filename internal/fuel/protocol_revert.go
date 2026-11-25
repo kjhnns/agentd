@@ -140,13 +140,8 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 		conflict := func() error {
 			return errf(409, "revert_conflict", false, "turn cannot be reverted because its affected state changed or is not reversible")
 		}
-		if old.RevertedTurnID != "" || len(old.RevertBindings) == 0 || len(old.Plans) > 0 || len(old.Spreads) > 0 {
+		if old.RevertedTurnID != "" || len(old.RevertBindings) == 0 {
 			return conflict()
-		}
-		for _, c := range old.Changes {
-			if c.PlanID != "" || c.SpreadID != "" {
-				return conflict()
-			}
 		}
 		var used int
 		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM turn_receipts WHERE json_extract(outcome,'$.reverted_turn_id')=?`, id).Scan(&used); err != nil {
@@ -169,6 +164,23 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 				return err
 			}
 			if later > 0 {
+				return conflict()
+			}
+		}
+		// Only consumed plans belong to this intake reversal. Saved artifacts stay.
+		for _, c := range old.Changes {
+			if c.PlanID == "" || c.Kind != "relog" {
+				continue
+			}
+			res, err := conn.ExecContext(ctx, "UPDATE plans SET consumed_at=NULL,consumed_by=NULL WHERE id=? AND consumed_by=? AND consumed_at IS NOT NULL", c.PlanID, id)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
 				return conflict()
 			}
 		}

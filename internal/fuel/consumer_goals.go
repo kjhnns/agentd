@@ -119,6 +119,15 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 		if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
 			return consumerIssues(issues)
 		}
+		safetyFacts, err := s.protocolCheckGoalsPut(r.Context(), db, doc)
+		if err != nil {
+			return err
+		}
+		if safetyFacts != "" {
+			if err := db.SetLocalMeta(r.Context(), goalSafetyFactsKey, safetyFacts); err != nil {
+				return err
+			}
+		}
 		// Publish the document and its retained definitions together.
 		for _, m := range doc.Metrics {
 			if _, err := db.RegisterMetric(r.Context(), sqlstore.MetricDefinition{ID: m.ID, Unit: m.Unit, Describe: m.Describe, FirstSeen: s.o.Now()}); err != nil {

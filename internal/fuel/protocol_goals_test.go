@@ -290,7 +290,7 @@ func TestGoalsGuards(t *testing.T) {
 }
 
 func TestGoalsFoodPrefixFrozen(t *testing.T) {
-	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "49b96e78b1f49df6170fd1fe75af25177d364387a74ac29005b68561c107b181"}, {ProtocolOptimizedInstructions, "cb5dd1099cf53a5369d9deb3574d47823687973e36d7c2bb51d404a94d795729"}} {
+	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "928ed1140dc9c36e49c35cf4a3a7fd8cf6bc00cc7237429957e9c08fca9e39c7"}, {ProtocolOptimizedInstructions, "e68dd198299d0c06ae8517256319d00765b9ba21d361d9756c094840bc933ee1"}} {
 		if fmt.Sprintf("%x", sha256.Sum256([]byte(tc.text))) != tc.sha {
 			t.Fatal("food prefix instructions changed")
 		}
@@ -494,7 +494,7 @@ func TestGoalsOperationRules(t *testing.T) {
 			}
 			if tc.name == "minor" || tc.clinical {
 				raw, _ := h.svc.local.db.LocalMeta(context.Background(), goalDraftKey)
-				if raw != "" || goalProposal(out) != nil {
+				if tc.clinical && raw != "" || tc.name == "minor" && !strings.Contains(raw, `"ineligible":true`) || goalProposal(out) != nil {
 					t.Fatal("unsafe draft/proposal")
 				}
 			}

@@ -3,9 +3,11 @@ package fuel
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
@@ -232,6 +234,7 @@ func protocolConfirmation(r ProtocolReceipt) string {
 				lines = append(lines, "Updated "+name+" from "+protocolReplyNumber(c.Before.Kcal)+" kcal to "+protocolReplyNumber(c.After.Kcal)+" kcal.")
 			}
 			lines = append(lines, protocolChangedValues(*c.Before, *c.After)...)
+			lines = append(lines, protocolChangedPlacement(c)...)
 		case turnproto.RemoveKind:
 			if c.Before != nil && c.After == nil {
 				lines = append(lines, "Removed "+name+" ("+protocolFoodAmount(*c.Before)+", "+protocolReplyNumber(c.Before.Kcal)+" kcal) from "+c.Date+".")
@@ -245,6 +248,7 @@ func protocolConfirmation(r ProtocolReceipt) string {
 			} else {
 				lines = append(lines, "Moved "+name+" from "+c.PreviousDate+" to "+c.Date+".")
 			}
+			lines = append(lines, protocolChangedPlacement(c)...)
 		case turnproto.SaveDishesKind:
 			if r.Turn.Mode != "later" {
 				continue
@@ -483,7 +487,7 @@ func protocolPlainLabel(s string) string {
 
 // Show changed nutrients even when the portion and energy stay the same.
 func protocolChangedValues(before, after turnproto.Food) []string {
-	oldValues, newValues := protocolNutrients(protocolReplyMacros(before)), protocolNutrients(protocolReplyMacros(after))
+	oldValues, newValues := protocolStoredValues(before), protocolStoredValues(after)
 	for key, value := range before.Custom {
 		oldValues[key] = value
 	}
@@ -504,20 +508,61 @@ func protocolChangedValues(before, after turnproto.Food) []string {
 		if value == nil {
 			return "unknown"
 		}
-		return protocolReplyNumber(*value)
+		return strconv.FormatFloat(*value, 'f', -1, 64)
 	}
 	lines := []string{}
 	if before.Item != after.Item {
 		lines = append(lines, "Renamed "+protocolReplyLabel(before.Item)+" to "+protocolReplyLabel(after.Item)+".")
 	}
-	for _, key := range keys {
-		if key == "kcal" || key == "volume_ml" {
-			continue
+	brew := func(f turnproto.Food) string {
+		if f.Levers == nil || f.Levers.BrewMethod == nil {
+			return "unknown"
 		}
+		return *f.Levers.BrewMethod
+	}
+	if brew(before) != brew(after) {
+		lines = append(lines, protocolReplyLabel(after.Item)+" brew_method: "+brew(before)+" to "+brew(after)+".")
+	}
+	for _, key := range keys {
 		old, new := valueText(oldValues[key]), valueText(newValues[key])
-		if old != new {
+		if !reflect.DeepEqual(oldValues[key], newValues[key]) {
 			lines = append(lines, protocolReplyLabel(after.Item)+" "+key+": "+old+" to "+new+".")
 		}
+	}
+	return lines
+}
+
+// Preserve every stored numeric value without converting through legacy macros.
+func protocolStoredValues(f turnproto.Food) map[string]*float64 {
+	values := map[string]*float64{
+		"portion_g": f.PortionG, "volume_ml": f.VolumeML, "kcal": &f.Kcal,
+		"protein_g": &f.ProteinG, "carbs_g": &f.CarbsG, "net_carbs_g": f.NetCarbsG,
+		"fat_g": &f.FatG, "sat_fat_g": &f.SatFatG, "fiber_g": f.FiberG,
+		"sugar_g": f.SugarG, "caffeine_mg": f.CaffeineMG, "alcohol_g": f.AlcoholG,
+	}
+	if f.Levers != nil {
+		values["psyllium_g"] = f.Levers.PsylliumG
+		values["beta_glucan_g"] = f.Levers.BetaGlucanG
+		values["nuts_g"] = f.Levers.NutsG
+		values["pulses_g"] = f.Levers.PulsesG
+		values["plant_protein_g"] = f.Levers.PlantProteinG
+	}
+	return values
+}
+
+func protocolChangedPlacement(c ProtocolChange) []string {
+	lines := []string{}
+	if !reflect.DeepEqual(c.BeforeCount, c.AfterCount) {
+		number := func(p *float64) string {
+			if p == nil {
+				return "unknown"
+			}
+			return strconv.FormatFloat(*p, 'f', -1, 64)
+		}
+		lines = append(lines, "Count: "+number(c.BeforeCount)+" to "+number(c.AfterCount)+".")
+	}
+	if c.BeforeAt != nil && c.AfterAt != nil && !c.BeforeAt.Equal(*c.AfterAt) {
+		lines = append(lines, "Date and time: "+c.BeforeAt.Format(time.RFC3339Nano)+" to "+c.AfterAt.Format(time.RFC3339Nano)+".")
 	}
 	return lines
 }

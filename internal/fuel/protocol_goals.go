@@ -33,8 +33,9 @@ const goalHistoryKey = "consumer.goal_history/1"
 const goalMinorReply = "Goals chat is available from age 18. Please discuss nutrition goals with a clinician."
 
 type ProtocolGoalDraft struct {
-	Facts     goals.Facts `json:"facts"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	Facts      goals.Facts `json:"facts"`
+	UpdatedAt  time.Time   `json:"updated_at"`
+	Ineligible bool        `json:"ineligible,omitempty"`
 }
 
 type ProtocolGoalsProposal struct {
@@ -44,6 +45,7 @@ type ProtocolGoalsProposal struct {
 	Document     json.RawMessage `json:"document"`
 	Summary      []string        `json:"summary"`
 	CreatedAt    time.Time       `json:"created_at,omitempty"`
+	EnergyBounds map[int]float64 `json:"energy_bounds,omitempty"`
 }
 
 type ProtocolGoalsHistory struct {
@@ -175,7 +177,18 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 		c.Draft = ProtocolGoalDraft{}
 		draftRaw = ""
 	}
-	c.Draft.Facts.TZ = req.Context.Turn.TZ
+	safetyRaw, err := s.local.db.LocalMeta(ctx, goalSafetyFactsKey)
+	if err != nil {
+		return c, "", "", err
+	}
+	if safetyRaw != "" {
+		var known goals.Facts
+		if err := json.Unmarshal([]byte(safetyRaw), &known); err != nil {
+			return c, "", "", err
+		}
+		c.Draft.Facts = protocolMergeGoalFacts(known, c.Draft.Facts)
+	}
+	c.Draft.Facts.TZ = protocolGoalTZ(req.Context.Turn.TZ)
 	c.Basis = goals.Basis(c.Draft.Facts)
 	if len(c.Basis.Missing) > 0 {
 		c.FirstMissing = c.Basis.Missing[0]
@@ -183,7 +196,9 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 	}
 	if c.Basis.Complete {
 		d := goals.Template(c.Draft.Facts, c.Basis)
-		c.Template = &d
+		if issues, _ := goals.Validate(d); len(issues) == 0 {
+			c.Template = &d
+		}
 	}
 	p, err := s.local.db.LocalMeta(ctx, goalProposalKey)
 	if err != nil {
@@ -342,6 +357,25 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 		if current != goalsBefore || draft != draftBefore {
 			return errf(409, "revision_conflict", false, "goals or draft changed during this turn")
 		}
+		p := r.Goals.Proposal
+		if r.Goals.Save != nil {
+			p = r.Goals.Save
+		}
+		if p != nil {
+			doc, er := goals.Decode(p.Document)
+			if er != nil {
+				return er
+			}
+			input, er := s.protocolGoalInput(ctx, doc, req.Context.Turn.TZ)
+			if er != nil {
+				return er
+			}
+			if line := protocolGoalsRefusal(doc, r.Goals.Draft.Facts, c.Message, direct || r.Goals.Save != nil, s.o.Now(), input); line != "" {
+				r.Goals.Proposal, r.Goals.Save, r.Goals.Reply = nil, nil, line
+			} else {
+				p.EnergyBounds = protocolGoalBounds(doc, input)
+			}
+		}
 		rraw, er := json.Marshal(r)
 		if er != nil {
 			return er
@@ -395,26 +429,38 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 		}
 		seen[op.OpID] = true
 		p := op.Payload
+		if op.Kind != "goal_facts" && (r.Draft.Ineligible || r.Draft.Facts.AgeYears != nil && *r.Draft.Facts.AgeYears < 18) {
+			r.Reply = goalMinorReply
+			return r, nil
+		}
 		switch op.Kind {
 		case "goal_facts":
 			facts++
 			if facts > 1 || i != 0 || p.Facts == nil {
 				return nil, errors.New("goal_facts must occur once and first")
 			}
-			if p.Facts.AgeYears != nil && *p.Facts.AgeYears < 18 {
-				r.Reply = goalMinorReply
-				r.Draft = c.Draft
-				return r, nil
+			patch := *p.Facts
+			minor := patch.AgeYears != nil && *patch.AgeYears >= 0 && *patch.AgeYears < 18
+			if minor {
+				patch.AgeYears = nil
 			}
-			next, issues := goals.MergeFacts(r.Draft.Facts, *p.Facts)
+			next, issues := goals.MergeFacts(r.Draft.Facts, patch)
+			if minor {
+				next.AgeYears = p.Facts.AgeYears
+			}
 			if len(issues) > 0 {
 				return nil, fmt.Errorf("invalid fact: %s", issues[0].Path)
 			}
 			r.DraftChanged = !reflect.DeepEqual(next, r.Draft.Facts)
 			r.Draft.Facts = next
-			r.Draft.Facts.TZ = tz
+			r.Draft.Facts.TZ = protocolGoalTZ(tz)
+			r.Draft.Ineligible = next.AgeYears != nil && *next.AgeYears < 18
 			if r.DraftChanged {
 				r.Draft.UpdatedAt = e.Service.o.Now()
+			}
+			if r.Draft.Ineligible {
+				r.Reply = goalMinorReply
+				return r, nil
 			}
 		case "ask":
 			asks++
@@ -449,11 +495,15 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if issues := goals.CompatibleWith(old, doc); len(issues) > 0 {
 				return nil, errors.New("custom metric meaning changed")
 			}
-			if line := protocolGoalsRefusal(doc, r.Draft.Facts, c.Message, pasted, e.Service.o.Now()); line != "" {
+			input, err := e.Service.protocolGoalInput(ctx, doc, tz)
+			if err != nil {
+				return nil, err
+			}
+			if line := protocolGoalsRefusal(doc, r.Draft.Facts, c.Message, pasted, e.Service.o.Now(), input); line != "" {
 				r.Reply = line
 				return r, nil
 			}
-			r.Proposal = &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: p.BaseRevision, Document: p.Document, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now()}
+			r.Proposal = &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: p.BaseRevision, Document: p.Document, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now(), EnergyBounds: protocolGoalBounds(doc, input)}
 		case "accept_proposal":
 			accepts++
 			if accepts > 1 || asks > 0 || proposals > 0 || facts > 0 {
@@ -470,7 +520,14 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if err != nil {
 				return nil, err
 			}
-			if line := protocolGoalsRefusal(doc, r.Draft.Facts, "", true, e.Service.o.Now()); line != "" {
+			if issues, _ := goals.Validate(doc); len(issues) > 0 {
+				return nil, fmt.Errorf("invalid document: %s: %s", issues[0].Path, issues[0].Message)
+			}
+			input, err := e.Service.protocolGoalInput(ctx, doc, tz)
+			if err != nil {
+				return nil, err
+			}
+			if line := protocolGoalsRefusal(doc, r.Draft.Facts, "", true, e.Service.o.Now(), input); line != "" {
 				r.Reply = line
 				return r, nil
 			}
@@ -490,7 +547,14 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 		}
 		if r.DraftChanged && b.Complete {
 			doc := goals.Template(r.Draft.Facts, b)
-			if line := protocolGoalsRefusal(doc, r.Draft.Facts, "", true, e.Service.o.Now()); line != "" {
+			if issues, _ := goals.Validate(doc); len(issues) > 0 {
+				return nil, fmt.Errorf("invalid document: %s: %s", issues[0].Path, issues[0].Message)
+			}
+			input, err := e.Service.protocolGoalInput(ctx, doc, tz)
+			if err != nil {
+				return nil, err
+			}
+			if line := protocolGoalsRefusal(doc, r.Draft.Facts, "", true, e.Service.o.Now(), input); line != "" {
 				r.Reply = line
 				return r, nil
 			}
@@ -498,7 +562,7 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 			if err != nil {
 				return nil, err
 			}
-			r.Proposal = &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: c.BaseRevision, Document: raw, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now()}
+			r.Proposal = &ProtocolGoalsProposal{Type: "goals_proposal", ID: newID("gp_"), BaseRevision: c.BaseRevision, Document: raw, Summary: goals.Summary(doc), CreatedAt: e.Service.o.Now(), EnergyBounds: protocolGoalBounds(doc, input)}
 			r.Reply = "Here is a starting point. Save it, or tell me what to change."
 		} else if a.Reply == "" {
 			return nil, errors.New("empty goals answer")
@@ -519,7 +583,14 @@ func goalHasNumber(text string, n float64) bool {
 	return false
 }
 
-func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted bool, now time.Time) string {
+func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted bool, now time.Time, inputs ...goals.Input) string {
+	input := goals.Input{}
+	if len(inputs) > 0 {
+		input = inputs[0]
+	}
+	if input.WeightKg != nil {
+		f.WeightKG = input.WeightKg
+	}
 	if f.AgeYears != nil && *f.AgeYears < 18 || d.Profile != nil && d.Profile.BirthYear != nil && now.Year()-*d.Profile.BirthYear < 18 {
 		return goalMinorReply
 	}
@@ -533,7 +604,7 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 			if t.Metric != "kcal" || pasted {
 				continue
 			}
-			value, resolved := protocolGoalEnergy(d, t, f)
+			value, resolved := protocolGoalEnergy(d, t, input)
 			if !resolved || !supplied(value) {
 				return "Please complete the goal facts or supply the energy number yourself."
 			}
@@ -566,7 +637,7 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 		if t.Metric != "kcal" {
 			continue
 		}
-		value, resolved := protocolGoalEnergy(d, t, f)
+		value, resolved := protocolGoalEnergy(d, t, input)
 		if !resolved {
 			return "Please supply an absolute energy target that can be checked."
 		}
@@ -578,6 +649,9 @@ func protocolGoalsRefusal(d goals.Doc, f goals.Facts, message string, pasted boo
 			}
 			top *= 1 + tolerance
 		}
+		// Check both the exact value and the whole-kcal value the evaluator applies.
+		value = math.Min(value, math.Round(value))
+		top = math.Min(top, math.Round(top))
 		if t.Period == "week" {
 			value /= 7
 			top /= 7
@@ -714,6 +788,24 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 			if raw != r.GoalsBefore {
 				return errf(409, "revision_conflict", false, "goals revision has changed")
 			}
+			draft, err := s.local.db.LocalMeta(ctx, goalDraftKey)
+			if err != nil {
+				return err
+			}
+			if draft != r.DraftBefore {
+				return errf(409, "revision_conflict", false, "goals facts changed before save")
+			}
+			doc, err := goals.Decode(r.Save.Document)
+			if err != nil {
+				return err
+			}
+			input, err := s.protocolGoalInput(ctx, doc, "")
+			if err != nil {
+				return err
+			}
+			if line := protocolGoalsRefusal(doc, r.Draft.Facts, "", true, s.o.Now(), input); line != "" {
+				return consumerInvalid("goals", line)
+			}
 			base, _ := json.Marshal(r.Save.BaseRevision)
 			body := append([]byte(`{"goals":`), r.Save.Document...)
 			body = append(body, []byte(`,"base_revision":`)...)
@@ -757,6 +849,9 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 			}
 		} else {
 			if r.DraftChanged {
+				if err = db.SetLocalMeta(ctx, goalProposalKey, ""); err != nil {
+					return err
+				}
 				if err = put(goalDraftKey, r.Draft); err != nil {
 					return err
 				}
@@ -795,42 +890,40 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 	})
 }
 
-func protocolGoalEnergy(d goals.Doc, t goals.Target, f goals.Facts) (float64, bool) {
-	v := t.Value
-	value := 0.0
-	switch {
-	case v.Abs != nil:
-		return *v.Abs, true
-	case v.PerKg != nil:
-		w := f.WeightKG
-		if d.Profile != nil {
-			if d.Profile.ReferenceWeightKg != nil {
-				w = d.Profile.ReferenceWeightKg
-			} else if w == nil {
-				w = d.Profile.WeightKg
-			}
-		}
-		if w == nil {
-			return 0, false
-		}
-		value = *v.PerKg * *w
-	case v.OfEnergy != nil:
-		if d.Energy == nil {
-			return 0, false
-		}
-		value = *v.OfEnergy * *d.Energy.BaselineKcal
-	case v.Per1000Kcal != nil:
-		if d.Energy == nil {
-			return 0, false
-		}
-		value = *v.Per1000Kcal * *d.Energy.BaselineKcal / 1000
-	default:
+func protocolGoalEnergy(d goals.Doc, t goals.Target, in goals.Input) (float64, bool) {
+	value, _, reason := goals.ResolveTarget(d, t, in)
+	if reason != "" || value == nil {
 		return 0, false
 	}
-	if t.Period == "week" {
-		value *= 7
+	return *value, true
+}
+
+// Keep calendar fallback offsets out of goals documents.
+func protocolGoalTZ(tz string) string {
+	if _, err := time.LoadLocation(tz); err != nil {
+		return ""
 	}
-	return value, true
+	return tz
+}
+
+// Freeze absolute range tops and cap or floor values checked with a weight.
+func protocolGoalBounds(d goals.Doc, in goals.Input) map[int]float64 {
+	bounds := map[int]float64{}
+	for i, t := range d.Targets {
+		if t.Metric == "kcal" && t.Value.PerKg != nil {
+			if value, ok := protocolGoalEnergy(d, t, in); ok {
+				if t.Kind == "range" {
+					tolerance := .1
+					if t.Tolerance != nil {
+						tolerance = *t.Tolerance
+					}
+					value *= 1 + tolerance
+				}
+				bounds[i] = math.Min(value, math.Round(value))
+			}
+		}
+	}
+	return bounds
 }
 
 // Goals mode uses the configured provider even when food protocol dispatch is off.

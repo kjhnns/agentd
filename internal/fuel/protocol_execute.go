@@ -135,6 +135,10 @@ type ProtocolChange struct {
 	After          *turnproto.Food `json:"after,omitempty"`
 	Date           string          `json:"date,omitempty"`
 	PreviousDate   string          `json:"previous_date,omitempty"`
+	BeforeCount    *float64        `json:"before_count,omitempty"`
+	AfterCount     *float64        `json:"after_count,omitempty"`
+	BeforeAt       *time.Time      `json:"before_at,omitempty"`
+	AfterAt        *time.Time      `json:"after_at,omitempty"`
 }
 type ProtocolPlanReceipt struct {
 	Budgets    []previewBudget  `json:"budgets"`
@@ -1165,6 +1169,8 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			change.ItemID = it.ID
 			change.RowIDs = []string{op.ID}
 			change.After = &got
+			change.AfterCount = spreadItemFromGroup(itemGroup(days[it.Date], it.ID)).UnitCount
+			change.AfterAt = &it.EatenAt
 			change.Date = it.Date
 		case intent.Mutation != nil:
 			m := intent.Mutation
@@ -1192,6 +1198,8 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 				return fail(errors.New("protocol: mutation source differs from simulation"))
 			}
 			change.Before = &before
+			change.BeforeCount = spreadItemForRows(spreadItemFromGroup(g), g).UnitCount
+			change.BeforeAt = &it.EatenAt
 			change.ItemID = it.ID
 			change.Date = it.Date
 			if isExternalKey(it.ID) {
@@ -1253,6 +1261,8 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					return fail(errors.New("protocol: legacy revision cannot represent simulated values"))
 				}
 				change.After = &got
+				change.AfterCount = spreadItemForRows(spreadItemFromGroup(g), itemGroup(days[it.Date], it.ID)).UnitCount
+				change.AfterAt = &it.EatenAt
 			case turnproto.RemoveKind, turnproto.MoveKind:
 				undo := s.newCorrectionOp(it, requiredKnown(g.c.cancel()), "undo", nil)
 				itemMetricsForGroup(g).scale(-1).putInto(undo.Data)
@@ -1266,6 +1276,8 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 							return fail(errors.New("protocol: legacy move cannot change the time within the same day"))
 						}
 						change.After = &before
+						change.AfterCount = change.BeforeCount
+						change.AfterAt = change.BeforeAt
 						break
 					}
 					eff := g.c.effective()
@@ -1298,6 +1310,8 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					change.PreviousDate = it.Date
 					change.Date = moved.Date
 					change.After = &m.After.Food
+					change.AfterCount = change.BeforeCount
+					change.AfterAt = &moved.EatenAt
 					change.RowIDs = append(change.RowIDs, move.ID)
 				}
 				if err := appendOp(undo); err != nil {

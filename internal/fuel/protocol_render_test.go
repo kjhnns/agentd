@@ -207,7 +207,7 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			}
 			replyEqual(t, "item cards", old.Items, out.Log.Items)
 			lead := out.Log.Blocks[0].Text
-			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" from 100 g (100 kcal) to 50 g (50 kcal). \"Rice\" carbs_g: 10 to 5, fat_g: 2 to 1, fiber_g: 2 to 1, net_carbs_g: 8 to 4, protein_g: 10 to 5 and sat_fat_g: 1 to 0.5.", "remove": "Removed \"Rice\" (100 g, 100 kcal) from 2026-10-01.", "move": "Moved \"Rice\" from 2026-10-01 to 2026-09-30.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
+			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" from 100 g (100 kcal) to 50 g (50 kcal). \"Rice\" carbs_g: 10 to 5, fat_g: 2 to 1, fiber_g: 2 to 1, kcal: 100 to 50, net_carbs_g: 8 to 4, portion_g: 100 to 50, protein_g: 10 to 5 and sat_fat_g: 1 to 0.5.", "remove": "Removed \"Rice\" (100 g, 100 kcal) from 2026-10-01.", "move": "Moved \"Rice\" from 2026-10-01 to 2026-09-30. Date and time: 2026-10-01T10:00:00Z to 2026-09-30T12:00:00+02:00.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
 			if lead != expected {
 				t.Fatalf("lead %q != %q", lead, expected)
 			}

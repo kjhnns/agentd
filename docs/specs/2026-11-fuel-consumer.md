@@ -111,7 +111,7 @@ Warnings (the document loads; the client shows the text):
 `Evaluate(doc, in) Result`, pure.
 
 Input: date; `WeightKg *float64` (the newest weight entry). The mass for `per_kg` is the
-first that exists of: `profile.reference_weight_kg`, `WeightKg`, `profile.weight_kg`; `WorkoutKcal`, `WorkoutMinutes` of the day; `Intake map[metric]float64` (the day);
+first that exists of: `profile.reference_weight_kg`, `WeightKg`, `profile.weight_kg` for non-energy targets; energy targets use `WeightKg`, else `profile.reference_weight_kg`; `WorkoutKcal`, `WorkoutMinutes` of the day; `Intake map[metric]float64` (the day);
 `WeekIntake map[metric]float64` (Monday up to and including the date).
 
 Result: `EnergyKcal *float64` and one state per applicable target, in document order.
@@ -510,6 +510,7 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   refused; an energy target more than 25 percent under `tdee_kcal` is refused; a refusal is
   a fixed sentence plus the nearest allowed number, never an error. No clinical advice:
   the existing clinical rule applies.
+- These energy guards also apply to `PUT /fuel/goals` when the account has a complete basis; without a basis the PUT route retains its C7 behavior.
 - The answer of a goals turn: the entry response carries, besides the reply text, a block
   `{"type": "goals_proposal", "proposal_id", "base_revision", "document", "summary"}` when
   the turn made a proposal; `summary` is a list of short sentences rendered by code, one
