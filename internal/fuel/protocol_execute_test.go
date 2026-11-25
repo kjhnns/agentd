@@ -1,13 +1,18 @@
 package fuel
 
 import (
+	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +26,30 @@ func (f protocolTransportFunc) Call(c context.Context, r TransportRequest) (json
 	return f(c, r)
 }
 
+type executorOrderedRandom struct {
+	mu sync.Mutex
+	n  uint64
+}
+
+func (r *executorOrderedRandom) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.n++
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], r.n)
+	for i := range p {
+		p[i] = b[i%8]
+	}
+	return len(p), nil
+}
+
 func executorHarness(t *testing.T) (*harness, *ProtocolExecutor) {
 	t.Helper()
+	// Monotonic random bytes make equal-clock ID tie breaks follow creation order.
+	// These fixtures run serially and restore the process reader at cleanup.
+	oldRandom := cryptorand.Reader
+	cryptorand.Reader = &executorOrderedRandom{}
+	t.Cleanup(func() { cryptorand.Reader = oldRandom })
 	h := newLocalHarness(t)
 	db, err := sqlstore.Open(h.svc.o.StorePath, sqlstore.WithConsumerSchema())
 	if err != nil {
@@ -137,6 +164,29 @@ func executorLegacyLog(t *testing.T, h *harness, foods ...turnproto.Food) LogRes
 
 func executorCompareReads(t *testing.T, a, b *harness) {
 	t.Helper()
+	am, bm := executorIdentityMap(t, a), executorIdentityMap(t, b)
+	rows := func(h *harness, ids map[string]string) any {
+		values, err := h.svc.local.db.LocalValues(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := []any{}
+		for _, v := range values {
+			var data any
+			if err := json.Unmarshal([]byte(v.Raw), &data); err != nil {
+				t.Fatal(err)
+			}
+			row := map[string]any{"sequence": v.Sequence, "id": v.ID, "op_id": v.OpID, "date": v.Date, "created_at": v.At.Format(time.RFC3339Nano), "data": data}
+			executorNormalize(row, ids)
+			out = append(out, row)
+		}
+		return out
+	}
+	if av, bv := rows(a, am), rows(b, bm); !reflect.DeepEqual(av, bv) {
+		aa, _ := json.Marshal(av)
+		bb, _ := json.Marshal(bv)
+		t.Fatalf("stored rows differ\nlegacy %s\nprotocol %s", aa, bb)
+	}
 	for _, path := range []string{"/fuel/day", "/fuel/day?date=2026-09-30", "/fuel/week", "/fuel/snapshot", "/fuel/recent"} {
 		ar, br := a.get(path), b.get(path)
 		if ar.Code != br.Code {
@@ -149,8 +199,8 @@ func executorCompareReads(t *testing.T, a, b *harness) {
 		if err := json.Unmarshal(br.Body.Bytes(), &bv); err != nil {
 			t.Fatal(err)
 		}
-		executorScrub(av)
-		executorScrub(bv)
+		executorNormalize(av, am)
+		executorNormalize(bv, bm)
 		if !reflect.DeepEqual(av, bv) {
 			aa, _ := json.Marshal(av)
 			bb, _ := json.Marshal(bv)
@@ -158,32 +208,84 @@ func executorCompareReads(t *testing.T, a, b *harness) {
 		}
 	}
 }
-func executorScrub(v any) {
+
+// IDs retain their relationships and use placeholders in durable creation order.
+func executorIdentityMap(t *testing.T, h *harness) map[string]string {
+	t.Helper()
+	ids := map[string]string{}
+	rows, err := h.svc.local.db.LocalEvents(context.Background(), "journal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range rows {
+		var r journalRec
+		if err := json.Unmarshal(raw, &r); err != nil {
+			t.Fatal(err)
+		}
+		// Read parity concerns food entries. Plan-only entries have no legacy peer.
+		for _, it := range r.Items {
+			executorID(ids, it.EntryID)
+			executorID(ids, it.ID)
+		}
+		for _, op := range r.Ops {
+			executorID(ids, op.ID)
+		}
+		if r.Spread != nil {
+			executorID(ids, r.Spread.ID)
+			for _, id := range r.Spread.PhotoIDs {
+				executorID(ids, id)
+			}
+		}
+	}
+	return ids
+}
+func executorID(ids map[string]string, id string) string {
+	if mapped, ok := ids[id]; ok {
+		return mapped
+	}
+	prefix, _, ok := strings.Cut(id, "_")
+	if !ok || (prefix != "en" && prefix != "it" && prefix != "op" && prefix != "ph" && prefix != "sp") {
+		return id
+	}
+	n := 1
+	for key := range ids {
+		if strings.HasPrefix(key, prefix+"_") {
+			n++
+		}
+	}
+	ids[id] = fmt.Sprintf("%s_%d", prefix, n)
+	return ids[id]
+}
+func executorNormalize(v any, ids map[string]string) {
 	switch x := v.(type) {
 	case map[string]any:
-		for k, y := range x {
-			switch k {
-			case "id", "item_id", "entry_id", "row_key", "op_id", "revision", "created_at", "updated_at", "eaten_at", "last_used_at", "last_used", "source_item_id", "relog_of", "value_id", "spread_id", "photo_id", "photo_ids", "recalibrated_at", "generated_at":
-				delete(x, k)
-			default:
-				executorScrub(y)
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			y := x[k]
+			if k == "revision" {
+				// Cache revision counts refreshes, which differ between atomic and legacy writes.
+				x[k] = "<revision>"
+			} else if id, ok := y.(string); ok {
+				x[k] = executorID(ids, id)
+			} else {
+				executorNormalize(y, ids)
 			}
 		}
 	case []any:
-		for _, y := range x {
-			executorScrub(y)
-		}
-		if len(x) > 0 {
-			if first, ok := x[0].(map[string]any); ok && first["item"] != nil {
-				sort.SliceStable(x, func(i, j int) bool {
-					a, _ := json.Marshal(x[i])
-					b, _ := json.Marshal(x[j])
-					return string(a) < string(b)
-				})
+		for i, y := range x {
+			if id, ok := y.(string); ok {
+				x[i] = executorID(ids, id)
+			} else {
+				executorNormalize(y, ids)
 			}
 		}
 	}
 }
+func executorScrub(v any) { executorNormalize(v, map[string]string{}) }
 
 func TestProtocolExecutorAddEquivalence(t *testing.T) {
 	for _, count := range []int{1, 3} {
@@ -220,6 +322,8 @@ func TestProtocolExecutorInstructions(t *testing.T) {
 		{"size", len(ProtocolInstructions) < 12*1024}, {"no_person", !strings.Contains(ProtocolInstructions, "Joe")},
 		{"no_long_dash", !strings.Contains(ProtocolInstructions, "\u2014")}, {"operation", strings.Contains(ProtocolInstructions, "save_dishes")},
 		{"account_goals", strings.Contains(ProtocolInstructions, "account's active metric")},
+		{"question_meal", strings.Contains(ProtocolInstructions, "In question mode an actual proposed meal also uses purpose meal")},
+		{"comparison_only", strings.Contains(ProtocolInstructions, "reserve comparison for comparisons")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if !tc.ok {
@@ -695,9 +799,10 @@ func TestProtocolLegacyStorageBoundary(t *testing.T) {
 		{"known_custom", turnproto.Food{Custom: map[string]*float64{"x_count": protocolFloat(.04)}}, false},
 		{"known_zero_custom", turnproto.Food{Custom: map[string]*float64{"x_count": protocolFloat(0)}}, false},
 		{"sugar", turnproto.Food{Nutrients: turnproto.Nutrients{SugarG: protocolFloat(1)}}, false},
+		{"zero_sugar", turnproto.Food{Nutrients: turnproto.Nutrients{SugarG: protocolFloat(0)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if (protocolLegacyFood(tc.food) == nil) != tc.ok {
+			if (protocolRejectUnstoredMetrics(tc.food) == nil) != tc.ok {
 				t.Fatal("storage boundary")
 			}
 		})
@@ -751,6 +856,242 @@ func TestProtocolExecutorSameDayMove(t *testing.T) {
 			}
 			if err != nil || result.State != want || len(h.svc.journal.Ops()) != 1 {
 				t.Fatalf("result %+v %v", result, err)
+			}
+		})
+	}
+}
+
+func TestProtocolExecutorLegacyDateSequences(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Zurich")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"add", "relog"} {
+		for _, tc := range []struct {
+			name, received, effective, date, clock, want string
+		}{
+			{"received_today", "2026-11-25 10:00", "2026-11-24 19:00", "2026-11-25", "", "2026-11-25 10:00"},
+			{"yesterday_noon", "2026-11-25 19:00", "2026-11-25 19:00", "2026-11-24", "", "2026-11-24 12:00"},
+			{"future_clock", "2026-11-25 10:00", "2026-11-25 10:00", "2026-11-25", "23:59", "2026-11-25 10:00"},
+			{"local_midnight", "2026-11-25 00:30", "2026-11-24 23:30", "2026-11-25", "", "2026-11-25 00:30"},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				parse := func(s string) time.Time {
+					at, err := time.ParseInLocation("2006-01-02 15:04", s, loc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return at
+				}
+				a, _ := executorHarness(t)
+				h, e := executorHarness(t)
+				now := parse(tc.received)
+				a.clk.Set(now.Add(-time.Hour))
+				h.clk.Set(now.Add(-time.Hour))
+				food := executorFood("Food")
+				key := recentKey(food.Kind, food.Item, food.PortionG, food.VolumeML)
+				if kind == "relog" {
+					executorLegacyLog(t, a, food)
+					executorLegacyLog(t, h, food)
+				}
+				a.clk.Set(now)
+				h.clk.Set(now)
+				var clock *string
+				if tc.clock != "" {
+					clock = &tc.clock
+				}
+				when := turnproto.When{Date: tc.date, Time: clock}
+				if kind == "add" {
+					var mi ModelItem
+					_ = protocolCopyJSON(food, &mi)
+					clinical := false
+					out := ModelOutput{Intent: "log", Items: []ModelItem{mi}, Widgets: []string{}, Corrections: []ModelCorrection{}, Targets: []ModelUndoTarget{}, Day: &tc.date, Time: clock, ClinicalTopic: &clinical}
+					raw, _ := json.Marshal(out)
+					a.model.fn = func(ModelInput) string { return string(raw) }
+					localCheck(t, a.post("/fuel/log", map[string]any{"client_id": "date-legacy", "text": "meal", "local_time": parse(tc.effective).Format(time.RFC3339)}))
+				} else {
+					localCheck(t, a.post("/fuel/relog", map[string]any{"client_id": "date-legacy", "key": key, "local_time": parse(tc.want).Format(time.RFC3339)}))
+				}
+				calls := 0
+				e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+					if kind == "add" {
+						return []turnproto.Operation{{OpID: "add", Kind: turnproto.AddKind, Payload: turnproto.Add{When: when, Item: food, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+					}
+					for _, r := range c.Recent.Items {
+						if r.Key == key {
+							return []turnproto.Operation{{OpID: "relog", Kind: turnproto.RelogKind, Payload: turnproto.Relog{When: when, Scale: 1, Source: turnproto.RelogSource{Kind: "recent", Key: key, Version: r.Version}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+						}
+					}
+					t.Fatal("missing recent")
+					return nil
+				}, &calls)
+				req := executorRequest(h, "date-protocol", "meal")
+				req.Context.Turn.EffectiveAt = parse(tc.effective)
+				req.Context.Dates = []string{tc.date}
+				if kind == "relog" {
+					req.Context.SelectedRecentKeys = []string{key}
+				}
+				result := executorRun(t, e, req)
+				if !result.Receipt.Entry.EatenAt.Equal(parse(tc.want)) {
+					t.Fatalf("eaten_at %s, want %s", result.Receipt.Entry.EatenAt, tc.want)
+				}
+				a.svc.loadWindow(context.Background())
+				h.svc.loadWindow(context.Background())
+				path := "/fuel/day?date=" + tc.date
+				var av, bv any
+				_ = json.Unmarshal(a.get(path).Body.Bytes(), &av)
+				_ = json.Unmarshal(h.get(path).Body.Bytes(), &bv)
+				executorNormalize(av, executorIdentityMap(t, a))
+				executorNormalize(bv, executorIdentityMap(t, h))
+				if !reflect.DeepEqual(av, bv) {
+					t.Fatalf("legacy %+v\nprotocol %+v", av, bv)
+				}
+			})
+		}
+	}
+}
+
+func TestProtocolExecutorEveryOperationFeedAndReplay(t *testing.T) {
+	for _, kind := range []turnproto.Kind{turnproto.AddKind, turnproto.FixKind, turnproto.RemoveKind, turnproto.MoveKind, turnproto.RelogKind, turnproto.SaveDishesKind, turnproto.PlanKind, turnproto.AskKind} {
+		t.Run(string(kind), func(t *testing.T) {
+			h, e := executorHarness(t)
+			food := executorFood("Food")
+			req := executorRequest(h, "feed-operation", "meal")
+			key := recentKey(food.Kind, food.Item, food.PortionG, food.VolumeML)
+			if kind == turnproto.FixKind || kind == turnproto.RemoveKind || kind == turnproto.MoveKind || kind == turnproto.RelogKind {
+				seed := executorLegacyLog(t, h, food)
+				req.Context.SelectedItemIDs = []string{seed.Items[0].ItemID}
+				h.clk.Add(11 * time.Minute)
+				req.Context.Turn.ReceivedAt = h.clk.Now()
+				req.Context.Turn.EffectiveAt = h.clk.Now()
+			}
+			if kind == turnproto.RelogKind {
+				req.Context.SelectedRecentKeys = []string{key}
+			}
+			if kind == turnproto.SaveDishesKind {
+				photo := testJPEG(100, 100)
+				id, err := h.svc.photos.save(photo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Context.CurrentPhotos = []ProtocolCurrentPhoto{{ID: id, Bytes: photo}}
+				req.Context.Turn.Mode = "later"
+			}
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				switch kind {
+				case turnproto.AddKind:
+					return []turnproto.Operation{executorAdd(c, food, "add")}
+				case turnproto.FixKind:
+					return []turnproto.Operation{executorFix(c, executorTarget(t, c, food.Item), "portion_g", 50, nil)}
+				case turnproto.RemoveKind:
+					return []turnproto.Operation{{OpID: "remove", Kind: kind, Payload: turnproto.Remove{Target: executorTarget(t, c, food.Item)}}}
+				case turnproto.MoveKind:
+					return []turnproto.Operation{{OpID: "move", Kind: kind, Payload: turnproto.Move{Targets: []turnproto.ItemRef{executorTarget(t, c, food.Item)}, When: turnproto.When{Date: "2026-09-30"}}}}
+				case turnproto.RelogKind:
+					for _, r := range c.Recent.Items {
+						if r.Key == key {
+							return []turnproto.Operation{{OpID: "relog", Kind: kind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "recent", Key: key, Version: r.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
+						}
+					}
+				case turnproto.SaveDishesKind:
+					return []turnproto.Operation{{OpID: "save", Kind: kind, Payload: turnproto.SaveDishes{Title: "Meal", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{{Name: food.Item, Kind: "food", PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients, Custom: map[string]*float64{}}}}}}
+				case turnproto.PlanKind:
+					return []turnproto.Operation{{OpID: "plan", Kind: kind, Payload: turnproto.Plan{Label: "Meal", Purpose: "meal", Date: c.Turn.Date, Items: []turnproto.Food{food}}}}
+				case turnproto.AskKind:
+					return []turnproto.Operation{{OpID: "ask", Kind: kind, Payload: turnproto.Ask{Purpose: "no_food", Choices: []turnproto.Choice{}, Missing: []string{}}}}
+				}
+				t.Fatal("missing operation")
+				return nil
+			}, &calls)
+			result := executorRun(t, e, req)
+			out := replyRender(t, *result.Receipt, replySnapshot(t, h, *result.Receipt))
+			response, _ := json.Marshal(out.Log)
+			idem, _ := json.Marshal(idemRec{ClientID: req.ClientID, Hash: result.Receipt.Entry.ReqHash, Kind: "log", At: h.clk.Now(), EntryID: result.TurnID, Status: 200, Response: response})
+			line := FeedItem{At: h.clk.Now(), Role: "fuel", PhotoIDs: []string{}, EntryID: &result.TurnID, Blocks: out.Log.Blocks, Key: "r:" + result.TurnID, ShowItems: len(out.Log.Items) > 0}
+			feed, _ := json.Marshal(line)
+			if err := e.Project(context.Background(), result.TurnID, []sqlstore.LocalEvent{{Stream: "feed", Data: feed}, {Stream: "idem", Data: idem}}, h.clk.Now()); err != nil {
+				t.Fatal(err)
+			}
+			var before []byte
+			for _, rebuild := range []bool{false, true} {
+				if rebuild {
+					if err := e.RebuildProtocolMemory(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var page struct {
+					Items []feedOut `json:"items"`
+				}
+				wire := h.get("/fuel/feed").Body.Bytes()
+				if err := json.Unmarshal(wire, &page); err != nil {
+					t.Fatal(err)
+				}
+				if !rebuild {
+					before = append([]byte(nil), wire...)
+				} else {
+					var av, bv any
+					_ = json.Unmarshal(before, &av)
+					_ = json.Unmarshal(wire, &bv)
+					if !reflect.DeepEqual(av, bv) {
+						t.Fatalf("feed replay changed\n%s\n%s", before, wire)
+					}
+				}
+				found := 0
+				for _, f := range page.Items {
+					if f.EntryID != nil && *f.EntryID == result.TurnID && f.Role == "fuel" {
+						found++
+						want := feedOut{ID: f.ID, At: line.At, Role: "fuel", PhotoIDs: []string{}, EntryID: &result.TurnID, Items: out.Log.Items, Blocks: out.Log.Blocks}
+						gotJSON, _ := json.Marshal(f)
+						wantJSON, _ := json.Marshal(want)
+						var gotValue, wantValue any
+						_ = json.Unmarshal(gotJSON, &gotValue)
+						_ = json.Unmarshal(wantJSON, &wantValue)
+						if !reflect.DeepEqual(gotValue, wantValue) {
+							t.Fatalf("feed differs\n%s\n%s", gotJSON, wantJSON)
+						}
+					}
+				}
+				if found != 1 {
+					t.Fatalf("reply count %d: %s", found, wire)
+				}
+				stored, ok := h.svc.lookupIdem(req.ClientID)
+				if !ok {
+					t.Fatal("missing replay")
+				}
+				recorder := httptest.NewRecorder()
+				h.svc.replayLog(context.Background(), recorder, stored)
+				if recorder.Code != 200 || !bytes.Equal(recorder.Body.Bytes(), append(append([]byte(nil), response...), '\n')) {
+					t.Fatalf("response replay changed: %s", recorder.Body)
+				}
+			}
+			replay := executorRun(t, e, req)
+			if !bytes.Equal(replay.ReceiptJSON, result.ReceiptJSON) || calls != 1 {
+				t.Fatal("receipt replay changed")
+			}
+		})
+	}
+}
+
+func TestProtocolEquivalenceKeepsEvidence(t *testing.T) {
+	for _, field := range []string{"item_id", "source_item_id", "eaten_at", "created_at", "photo_ids", "order"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := func() []any {
+				return []any{map[string]any{"item_id": "it_a", "source_item_id": "it_a", "eaten_at": "2026-11-25T10:00:00Z", "created_at": "2026-11-25T10:00:00Z", "photo_ids": []any{"ph_a"}}, map[string]any{"item_id": "it_b"}}
+			}
+			a, b := fixture(), fixture()
+			if field == "order" {
+				b[0], b[1] = b[1], b[0]
+			} else if field == "photo_ids" {
+				b[0].(map[string]any)[field] = []any{"ph_b"}
+			} else {
+				b[0].(map[string]any)[field] = "changed"
+			}
+			ids := map[string]string{"it_a": "it_1", "it_b": "it_2", "ph_a": "ph_1", "ph_b": "ph_2"}
+			executorNormalize(a, ids)
+			executorNormalize(b, ids)
+			if reflect.DeepEqual(a, b) {
+				t.Fatalf("lost %s", field)
 			}
 		})
 	}

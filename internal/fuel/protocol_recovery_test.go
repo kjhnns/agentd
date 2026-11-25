@@ -1,11 +1,16 @@
 package fuel
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
@@ -245,6 +250,264 @@ func TestProtocolProjectionFailure(t *testing.T) {
 			}
 			if err = e.Project(context.Background(), result.TurnID, events, h.clk.Now()); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type executorProjectionReadHook struct {
+	ProtocolTurnStore
+	hook func()
+}
+
+func (s executorProjectionReadHook) GetTurn(ctx context.Context, id string) (sqlstore.Turn, error) {
+	t, err := s.ProtocolTurnStore.GetTurn(ctx, id)
+	if s.hook != nil {
+		s.hook()
+	}
+	return t, err
+}
+
+func TestProtocolProjectionPublishesAndPreservesAdmission(t *testing.T) {
+	for _, rebuild := range []bool{false, true} {
+		t.Run(fmt.Sprint(rebuild), func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{executorAdd(c, executorFood("Food"), "a")}
+			}, &calls)
+			req := executorRequest(h, "projection-live", "meal")
+			result := executorRun(t, e, req)
+			out := replyRender(t, *result.Receipt, replySnapshot(t, h, *result.Receipt))
+			response, _ := json.Marshal(out.Log)
+			idem, _ := json.Marshal(idemRec{ClientID: req.ClientID, Hash: result.Receipt.Entry.ReqHash, Kind: "log", At: h.clk.Now(), EntryID: result.TurnID, Status: 200, Response: response})
+			feed, _ := json.Marshal(FeedItem{At: h.clk.Now(), Role: "fuel", EntryID: &result.TurnID, Key: "r:" + result.TurnID, PhotoIDs: []string{}, Blocks: out.Log.Blocks, ShowItems: true})
+			events := []sqlstore.LocalEvent{{Stream: "feed", Data: feed}, {Stream: "idem", Data: idem}}
+			admitted := make(chan struct{})
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			other := *e
+			other.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+				close(admitted)
+				<-release
+				return nil, TransportUsage{}, errors.New("stop after admission")
+			})
+			var once sync.Once
+			e.Store = executorProjectionReadHook{e.Store, func() {
+				once.Do(func() {
+					started := make(chan struct{})
+					go func() {
+						close(started)
+						_, err := other.Execute(context.Background(), executorRequest(h, "concurrent-admission", "another meal"))
+						done <- err
+					}()
+					<-started
+					if h.svc.feed.mu.TryLock() {
+						h.svc.feed.mu.Unlock()
+						t.Fatal("projection read did not exclude admission")
+					}
+				})
+			}}
+			if err := e.Project(context.Background(), result.TurnID, events, h.clk.Now()); err != nil {
+				t.Fatal(err)
+			}
+			<-admitted
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			// A retry with different bytes must never publish events SQL did not commit.
+			changed, _ := json.Marshal(idemRec{ClientID: req.ClientID, Response: json.RawMessage(`{"wrong":true}`)})
+			if err := e.Project(context.Background(), result.TurnID, []sqlstore.LocalEvent{{Stream: "idem", Data: changed}}, h.clk.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if rebuild {
+				if err := e.RebuildProtocolMemory(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, ok := h.svc.lookupIdem(req.ClientID)
+			if !ok || !bytes.Equal(got.Response, response) {
+				t.Fatalf("replay bytes %s != %s", got.Response, response)
+			}
+			h.svc.feed.mu.Lock()
+			lines := append([]FeedItem(nil), h.svc.feed.items...)
+			h.svc.feed.mu.Unlock()
+			if len(lines) != 3 {
+				t.Fatalf("lost or repeated feed: %+v", lines)
+			}
+			for i, f := range lines {
+				if f.Seq != int64(i+1) {
+					t.Fatalf("sequence %+v", lines)
+				}
+			}
+			replay := executorRun(t, e, req)
+			if !bytes.Equal(replay.ReceiptJSON, result.ReceiptJSON) || calls != 1 {
+				t.Fatal("receipt replay changed")
+			}
+		})
+	}
+}
+
+func TestProtocolRecoveryRepairsLegacyFinalization(t *testing.T) {
+	for _, kind := range []string{"plan", "fix"} {
+		t.Run(kind, func(t *testing.T) {
+			h, e := executorHarness(t)
+			req := executorRequest(h, "repair-final", "plan nuts")
+			if kind == "fix" {
+				seed := executorLegacyLog(t, h, executorFood("Food"))
+				req.Context.SelectedItemIDs = []string{seed.Items[0].ItemID}
+				req.Context.Message.Text = "change food"
+			}
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				if kind == "fix" {
+					return []turnproto.Operation{executorFix(c, executorTarget(t, c, "Food"), "portion_g", 50, nil)}
+				}
+				return []turnproto.Operation{{OpID: "plan", Kind: turnproto.PlanKind, Payload: turnproto.Plan{Purpose: "meal", Label: "Nuts", Date: c.Turn.Date, Items: []turnproto.Food{executorFood("Nuts")}}}}
+			}, &calls)
+			result := executorRun(t, e, req)
+			if result.Receipt.Entry.Chat != protocolChat {
+				t.Fatal("missing journal marker")
+			}
+			// Reproduce startup finalizing the journal without reading the receipt.
+			h.svc.materializeFeed(context.Background(), 0)
+			old, ok := h.svc.lookupIdem(req.ClientID)
+			if !ok || len(old.Response) == 0 {
+				t.Fatal("legacy finalization did not run")
+			}
+			want := replyRender(t, *result.Receipt, replySnapshot(t, h, *result.Receipt))
+			raw, _ := json.Marshal(want.Log)
+			if bytes.Equal(old.Response, raw) {
+				t.Fatal("fixture already has receipt reply")
+			}
+			for i := 0; i < 2; i++ {
+				if i == 1 {
+					h.restart()
+					h.svc.Stop()
+					e.Service = h.svc
+				}
+				if _, err := e.Recover(context.Background(), result.TurnID); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.RebuildProtocolMemory(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				got, _ := h.svc.lookupIdem(req.ClientID)
+				if !bytes.Equal(got.Response, raw) {
+					t.Fatalf("repaired bytes %s != %s", got.Response, raw)
+				}
+				h.svc.feed.mu.Lock()
+				var matches []FeedItem
+				for _, f := range h.svc.feed.items {
+					if f.Key == "r:"+result.TurnID {
+						matches = append(matches, f)
+					}
+				}
+				h.svc.feed.mu.Unlock()
+				var blocks []byte
+				if len(matches) == 1 {
+					blocks, _ = json.Marshal(matches[0].Blocks)
+				}
+				wantBlocks, _ := json.Marshal(want.Log.Blocks)
+				var bv, wv any
+				_ = json.Unmarshal(blocks, &bv)
+				_ = json.Unmarshal(wantBlocks, &wv)
+				if len(matches) != 1 || !reflect.DeepEqual(bv, wv) {
+					t.Fatalf("repaired feed %+v", matches)
+				}
+			}
+			if calls != 1 {
+				t.Fatal("recovery called model")
+			}
+		})
+	}
+}
+
+type executorProjectionAckFault struct {
+	ProtocolTurnStore
+	after bool
+}
+
+func (s executorProjectionAckFault) CompleteTurnProjection(ctx context.Context, id string, events []sqlstore.LocalEvent, at time.Time) error {
+	if s.after {
+		if err := s.ProtocolTurnStore.CompleteTurnProjection(ctx, id, events, at); err != nil {
+			return err
+		}
+	}
+	return errors.New("lost projection acknowledgement")
+}
+func TestProtocolProjectionAcknowledgement(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		t.Run(fmt.Sprint(after), func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{executorAdd(c, executorFood("Food"), "a")}
+			}, &calls)
+			r := executorRun(t, e, executorRequest(h, "projection-ack", "meal"))
+			e.Store = executorProjectionAckFault{e.Store, after}
+			raw, _ := json.Marshal(idemRec{ClientID: "projection-ack", EntryID: r.TurnID, At: h.clk.Now(), Status: 200, Response: json.RawMessage(`{"done":true}`)})
+			err := e.Project(context.Background(), r.TurnID, []sqlstore.LocalEvent{{Stream: "idem", Data: raw}}, h.clk.Now())
+			if (err == nil) != after {
+				t.Fatalf("projection error %v", err)
+			}
+			stored, ok := h.svc.idem.Get("projection-ack")
+			if after && (!ok || string(stored.Response) != `{"done":true}`) || !after && ok {
+				t.Fatalf("published uncommitted or lost committed response %+v", stored)
+			}
+		})
+	}
+}
+
+func TestProtocolProjectionRejectsMalformedEvents(t *testing.T) {
+	for _, event := range []sqlstore.LocalEvent{{Stream: "journal", Data: json.RawMessage(`{`)}, {Stream: "feed", Data: json.RawMessage(`{`)}, {Stream: "idem", Data: json.RawMessage(`{`)}, {Stream: "records", Data: json.RawMessage(`{}`)}} {
+		t.Run(event.Stream, func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{executorAdd(c, executorFood("Food"), "a")}
+			}, &calls)
+			r := executorRun(t, e, executorRequest(h, "projection-malformed", "meal"))
+			if err := e.Project(context.Background(), r.TurnID, []sqlstore.LocalEvent{event}, h.clk.Now()); err == nil {
+				t.Fatal("accepted malformed projection")
+			}
+			stored, err := e.Store.GetTurn(context.Background(), r.TurnID)
+			if err != nil || stored.Receipt.ProjectedAt != nil {
+				t.Fatalf("projection committed %+v %v", stored, err)
+			}
+		})
+	}
+}
+
+func TestProtocolRecoveryPreservesOtherRequest(t *testing.T) {
+	for _, field := range []string{"hash", "entry", "kind"} {
+		t.Run(field, func(t *testing.T) {
+			h, e := executorHarness(t)
+			calls := 0
+			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
+				return []turnproto.Operation{{OpID: "p", Kind: turnproto.PlanKind, Payload: turnproto.Plan{Purpose: "meal", Label: "Meal", Date: c.Turn.Date, Items: []turnproto.Food{executorFood("Food")}}}}
+			}, &calls)
+			r := executorRun(t, e, executorRequest(h, "repair-identity", "plan"))
+			old := idemRec{ClientID: r.Receipt.Entry.ClientID, Hash: r.Receipt.Entry.ReqHash, Kind: "log", EntryID: r.TurnID, At: h.clk.Now(), Status: 200, Response: json.RawMessage(`{"other":true}`)}
+			switch field {
+			case "hash":
+				old.Hash = "different"
+			case "entry":
+				old.EntryID = "another-entry"
+			case "kind":
+				old.Kind = "fix"
+			}
+			if err := h.svc.idem.Put(old); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Recover(context.Background(), r.TurnID); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := h.svc.idem.Get(old.ClientID)
+			turn, err := e.Store.GetTurn(context.Background(), r.TurnID)
+			if !reflect.DeepEqual(old, got) || err != nil || turn.Receipt.ProjectedAt != nil {
+				t.Fatal("recovery replaced another request")
 			}
 		})
 	}

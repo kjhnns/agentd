@@ -18,6 +18,8 @@ import (
 	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
+const protocolChat = "protocol"
+
 // ProtocolTurnStore permits fault injection without replacing the SQL transaction.
 type ProtocolTurnStore interface {
 	AdmitTurn(context.Context, sqlstore.TurnAdmission) (sqlstore.Turn, bool, error)
@@ -449,7 +451,7 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 	if err != nil {
 		return turnproto.Context{}, err
 	}
-	v := turnproto.Context{ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: c.Turn.Date, Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Selectors: map[string]turnproto.Selector{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}, MoreTargets: map[string]bool{}}
+	v := turnproto.Context{ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: c.Turn.ReceivedAt.In(loc).Format("2006-01-02"), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Selectors: map[string]turnproto.Selector{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}, MoreTargets: map[string]bool{}}
 	if c.Goals.Document != nil {
 		for _, m := range c.Goals.Document.Metrics {
 			v.Metrics[m.ID] = turnproto.Metric{Unit: m.Unit, Describe: m.Describe, Active: true}
@@ -580,8 +582,18 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 
 func protocolFloat(v float64) *float64 { return &v }
 
-func protocolLegacyFood(f turnproto.Food) error {
-	// Legacy projections have no sugar or custom-value reducer. Refuse loss.
+func protocolRejectUnstoredMetrics(f turnproto.Food) error {
+	// Refuse values until local_values.raw and food_rows.data retain the
+	// additive keys sugar_g (number or null) and custom (ID to number or null).
+	// Original rows store absolutes. Fix, undo and revision rows store deltas.
+	// Revision rows also need absolute sugar_g and custom inside both
+	// recalibrated.from and recalibrated.to to preserve the new revision base.
+	// Move and relog originals copy effective values. Journal items need the
+	// same sugar_g and custom keys. Saved spread dishes need per_unit.sugar_g
+	// and custom in their journal payload. Frozen plans already retain them.
+	// Legacy macrosFromData, groupBase, reduceLevers, dayItems, recentScan and
+	// viewItem must ignore these keys. Consumer readers must retain unknowns,
+	// sum deltas and use revision bases before this refusal can be removed.
 	if f.SugarG != nil {
 		return errors.New("protocol: sugar needs a consumer metric row projection")
 	}
@@ -593,17 +605,27 @@ func protocolLegacyFood(f turnproto.Food) error {
 	return nil
 }
 
-func protocolAt(w turnproto.When, t ProtocolTurn) time.Time {
+func protocolAddAt(w turnproto.When, t ProtocolTurn) (time.Time, error) {
+	loc, err := time.LoadLocation(t.TZ)
+	if err != nil {
+		return time.Time{}, err
+	}
+	_, at, refusal := resolveDay(&w.Date, w.Time, t.ReceivedAt, loc, t.Date, t.EffectiveAt)
+	if refusal != "" {
+		return time.Time{}, errors.New("protocol: " + refusal)
+	}
+	return at, nil
+}
+
+// Moves preserve the selected item's clock, including a stated replacement.
+func protocolMoveAt(w turnproto.When, t ProtocolTurn) time.Time {
 	loc, _ := time.LoadLocation(t.TZ)
 	clock := t.EffectiveAt.In(loc).Format("15:04")
 	if w.Time != nil {
 		clock = *w.Time
 	}
-	at, _ := time.ParseInLocation("2006-01-02 15:04", w.Date+" "+clock, loc)
-	if w.Time == nil && w.Date == t.Date {
-		return t.EffectiveAt
-	}
-	return at
+	minute, _ := parseHHMM(clock)
+	return localClock(w.Date, minute, loc)
 }
 
 func protocolAssociation(a *turnproto.Association, spreads map[string]string) SpreadItem {
@@ -666,7 +688,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 	s := e.Service
 	c := b.Context
 	at := s.o.Now()
-	entry := Entry{ID: t.ID, ClientID: t.ClientID, Date: c.Turn.Date, EatenAt: c.Turn.EffectiveAt, CreatedAt: t.AcceptedAt, Intent: "question", ReqHash: t.RequestHash, UserText: c.Message.Text, PhotoIDs: []string{}, ItemIDs: []string{}, Via: protocolLegacyVia(c.Turn.Via), Clinical: answer.ClinicalTopic}
+	entry := Entry{Chat: protocolChat, ID: t.ID, ClientID: t.ClientID, Date: c.Turn.Date, EatenAt: c.Turn.EffectiveAt, CreatedAt: t.AcceptedAt, Intent: "question", ReqHash: t.RequestHash, UserText: c.Message.Text, PhotoIDs: []string{}, ItemIDs: []string{}, Via: protocolLegacyVia(c.Turn.Via), Clinical: answer.ClinicalTopic}
 	if c.Message.Transcript != "" {
 		entry.Transcript = &c.Message.Transcript
 		if entry.UserText == "" {
@@ -774,7 +796,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			sp := Spread{ID: "sp_" + randHex(8), CreatedAt: at, Title: intent.Spread.Title, PhotoIDs: intent.Spread.PhotoIDs, EntryID: &entry.ID}
 			for _, dish := range intent.Spread.Dishes {
 				f := turnproto.Food{Nutrients: dish.Dish.PerUnit, Custom: dish.Dish.Custom}
-				if err := protocolLegacyFood(f); err != nil {
+				if err := protocolRejectUnstoredMetrics(f); err != nil {
 					return fail(err)
 				}
 				var d Dish
@@ -794,12 +816,16 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			change.SpreadID = sp.ID
 		case intent.NewItem != nil:
 			ni := intent.NewItem
-			if err := protocolLegacyFood(ni.Item.Food); err != nil {
+			if err := protocolRejectUnstoredMetrics(ni.Item.Food); err != nil {
 				return fail(err)
 			}
 			localEntry := entry
 			localEntry.Date = ni.Item.When.Date
-			localEntry.EatenAt = protocolAt(ni.Item.When, c.Turn)
+			var err error
+			localEntry.EatenAt, err = protocolAddAt(ni.Item.When, c.Turn)
+			if err != nil {
+				return fail(err)
+			}
 			var mi ModelItem
 			if err := protocolCopyJSON(ni.Item.Food, &mi); err != nil {
 				return fail(err)
@@ -877,7 +903,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			var op *Op
 			switch intent.Kind {
 			case turnproto.FixKind:
-				if err := protocolLegacyFood(m.After.Food); err != nil {
+				if err := protocolRejectUnstoredMetrics(m.After.Food); err != nil {
 					return fail(err)
 				}
 				if m.Change.Form == "revised" {
@@ -935,7 +961,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 						basis = "unspecified"
 					}
 					ls := reduceLevers(g)
-					moved := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), EntryID: entry.ID, Date: m.After.When.Date, Name: it.Name, PortionG: portion, Basis: basis, Kind: it.Kind, Orig: requiredKnown(eff), EatenAt: protocolAt(m.After.When, c.Turn), levers: ls.amount, brew: ls.brew}
+					moved := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), EntryID: entry.ID, Date: m.After.When.Date, Name: it.Name, PortionG: portion, Basis: basis, Kind: it.Kind, Orig: requiredKnown(eff), EatenAt: protocolMoveAt(m.After.When, c.Turn), levers: ls.amount, brew: ls.brew}
 					opID := newID("op_")
 					photo, _ := g.orig.Data["photo_ref"].(string)
 					data := originalRowData(moved, opID, photo)
@@ -1047,6 +1073,10 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 	reply, dropped := turnproto.DecodeReply(answer.Reply, n, replyCtx)
 	receipt.Reply, _ = json.Marshal(reply)
 	receipt.ReplyDropped = dropped
+	if entry.Intent == "correct" {
+		// Committed protocol changes have one frozen, complete confirmation.
+		entry.FixLines = []FixLine{{Text: protocolConfirmation(receipt)}}
+	}
 	receipt.Entry = entry
 	journal.Entry = &entry
 	rawJournal, err := json.Marshal(journal)

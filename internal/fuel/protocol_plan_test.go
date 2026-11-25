@@ -20,13 +20,20 @@ func TestProtocolExecutorPlans(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			legacy, _ := executorHarness(t)
 			h, e := executorHarness(t)
-			foods := []turnproto.Food{executorFood("Almonds"), executorFood("Walnuts"), executorFood("Cashews")}
+			foods := []turnproto.Food{executorFood("Almonds"), executorFood("Walnuts")}
+			foods[0].PortionG = protocolFloat(30)
+			foods[1].PortionG = protocolFloat(20)
 			calls := 0
 			e.Transport = executorAnswer(t, func(c ProtocolContext) []turnproto.Operation {
 				return []turnproto.Operation{{OpID: "plan", Kind: turnproto.PlanKind, Payload: turnproto.Plan{Label: "Nuts", Date: c.Turn.Date, Purpose: "meal", Items: foods}}}
 			}, &calls)
-			planned := executorRun(t, e, executorRequest(h, "protocol-plan", "plan these nuts"))
-			if len(h.svc.journal.Ops()) != 0 || len(planned.Receipt.Plans) != 1 || planned.Receipt.Plans[0].Totals.Values["kcal"] != 300 || planned.Receipt.Plans[0].Totals.Values["protein_g"] != 30 {
+			request := executorRequest(h, "protocol-plan", "Plan 30 g almonds and 20 g walnuts")
+			request.Context.Turn.Mode = "question"
+			planned := executorRun(t, e, request)
+			if !planned.Receipt.Plans[0].Consumable {
+				t.Fatal("question meal cannot be consumed")
+			}
+			if len(h.svc.journal.Ops()) != 0 || len(planned.Receipt.Plans) != 1 || planned.Receipt.Plans[0].Totals.Values["kcal"] != 200 || planned.Receipt.Plans[0].Totals.Values["protein_g"] != 20 {
 				t.Fatalf("plan %+v", planned.Receipt.Plans)
 			}
 			if restart {
@@ -72,7 +79,7 @@ func TestProtocolExecutorPlans(t *testing.T) {
 				return []turnproto.Operation{{OpID: "eat", Kind: turnproto.RelogKind, Payload: turnproto.Relog{Source: turnproto.RelogSource{Kind: "plan", Key: old.ID, Version: old.Version}, Scale: 1, When: turnproto.When{Date: c.Turn.Date}, Duplicate: turnproto.DuplicateEvidence{Choice: "no_candidate", CandidateIDs: []string{}}}}}
 			}, &calls)
 			result, err := e.Execute(context.Background(), req)
-			if err != nil || result.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 3 {
+			if err != nil || result.State != sqlstore.TurnFailed || len(h.svc.journal.Ops()) != 2 {
 				t.Fatalf("second consume %+v %v", result, err)
 			}
 		})
