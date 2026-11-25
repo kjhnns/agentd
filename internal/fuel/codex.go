@@ -18,10 +18,55 @@ import (
 
 // Codex runs one isolated CLI process using the login in Home.
 type Codex struct {
-	Bin    string
-	Home   string
-	Model  string
-	Effort string
+	Bin       string
+	Home      string
+	Model     string
+	Effort    string
+	validated *codexSettings
+}
+
+type codexSettings struct {
+	bin, home, model, effort string
+}
+
+// NewCodex validates opt-in and the binary before allowing execution.
+func NewCodex(ctx context.Context, cfg DaemonConfig) (*Codex, error) {
+	return newCodex(ctx, cfg, codexVerifiedVersions)
+}
+
+func newCodex(ctx context.Context, cfg DaemonConfig, verified []string) (*Codex, error) {
+	cfg.ModelProvider = "codex"
+	if cfg.CodexBin == "" {
+		cfg.CodexBin = "codex"
+	}
+	if !filepath.IsAbs(cfg.CodexHome) {
+		return nil, errors.New("codex: home must be absolute")
+	}
+	if !cfg.CodexExperimental {
+		return nil, errors.New("codex provider is experimental; set codex_experimental = true")
+	}
+	bin, err := exec.LookPath(cfg.CodexBin)
+	if err != nil {
+		return nil, err
+	}
+	bin, err = filepath.Abs(bin)
+	if err != nil {
+		return nil, err
+	}
+	cfg.CodexBin = bin
+	if err := validateCodex(ctx, cfg, verified); err != nil {
+		return nil, err
+	}
+	c := &Codex{Bin: bin, Home: cfg.CodexHome, Model: cfg.Model, Effort: cfg.ModelEffort}
+	c.validated = &codexSettings{c.Bin, c.Home, c.Model, c.Effort}
+	return c, nil
+}
+
+func (c *Codex) checkValidated() error {
+	if c == nil || c.validated == nil || *c.validated != (codexSettings{c.Bin, c.Home, c.Model, c.Effort}) {
+		return errors.New("codex: use NewCodex with experimental opt-in and a verified version")
+	}
+	return nil
 }
 
 var _ Model = (*Codex)(nil)
@@ -31,6 +76,10 @@ var codexVerifiedVersions = []string{}
 
 // ValidateCodex checks the experimental opt-in and the installed binary at startup.
 func (c DaemonConfig) ValidateCodex(ctx context.Context) error {
+	return validateCodex(ctx, c, codexVerifiedVersions)
+}
+
+func validateCodex(ctx context.Context, c DaemonConfig, verified []string) error {
 	if c.ModelProvider != "codex" {
 		return nil
 	}
@@ -39,13 +88,12 @@ func (c DaemonConfig) ValidateCodex(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.CodexBin, "--version")
-	cmd.Env = []string{"HOME=" + c.CodexHome, "CODEX_HOME=" + c.CodexHome, "PATH=" + os.Getenv("PATH")}
+	cmd := codexCommand(ctx, c.CodexBin, c.CodexHome, "--version")
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("codex: --version failed: %w; TestCodexToolInventory (build tag integration) must pass before enabling this provider", err)
 	}
-	return checkCodexVersion(string(out), codexVerifiedVersions)
+	return checkCodexVersion(string(out), verified)
 }
 
 func checkCodexVersion(output string, verified []string) error {
@@ -75,6 +123,9 @@ func (c *Codex) Estimate(ctx context.Context, in ModelInput) (json.RawMessage, e
 	defer func() {
 		log.Printf("fuel: codex duration=%s exit=%s photos=%d", time.Since(start), exit, len(in.Images)+len(in.RefImages))
 	}()
+	if err := c.checkValidated(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(c.Home) {
 		return nil, errors.New("codex: home must be absolute")
 	}
@@ -126,18 +177,9 @@ func (c *Codex) Estimate(ctx context.Context, in ModelInput) (json.RawMessage, e
 	if bin == "" {
 		bin = "codex"
 	}
-	cmd := exec.CommandContext(ctx, bin, append(args, "--", "-")...)
+	cmd := codexCommand(ctx, bin, c.Home, append(args, "--", "-")...)
 	cmd.Dir = work
-	cmd.Env = []string{"HOME=" + c.Home, "CODEX_HOME=" + c.Home, "PATH=" + os.Getenv("PATH")}
 	cmd.Stdin = strings.NewReader(prompt)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
 	err = cmd.Run()
 	if cmd.ProcessState != nil {
 		exit = cmd.ProcessState.String()
@@ -157,4 +199,19 @@ func (c *Codex) Estimate(ctx context.Context, in ModelInput) (json.RawMessage, e
 		return nil, errors.New("codex: output is not a JSON object")
 	}
 	return json.RawMessage(raw), nil
+}
+
+func codexCommand(ctx context.Context, bin, home string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = []string{"HOME=" + home, "CODEX_HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	return cmd
 }

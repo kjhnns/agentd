@@ -27,6 +27,10 @@ func fakeCodex(t *testing.T, body string) (string, string) {
 	bin := filepath.Join(t.TempDir(), "codex")
 	script := `#!/bin/sh
 set -eu
+if [ "${1-}" = "--version" ]; then
+    printf 'codex-cli fuel-test\n'
+    exit 0
+fi
 printf '%s\000' "$@" > "$HOME/args"
 cat /proc/$$/environ > "$HOME/environment"
 pwd > "$HOME/work"
@@ -89,7 +93,7 @@ func TestCodexEstimate(t *testing.T) {
 			old := log.Writer()
 			log.SetOutput(&logs)
 			defer log.SetOutput(old)
-			c := &Codex{Bin: bin, Home: home, Model: "test-model", Effort: "low"}
+			c := newTestCodex(t, bin, home, "test-model", "low")
 			raw, err := c.Estimate(context.Background(), ModelInput{Text: "PRIVATE-PROMPT", Images: [][]byte{[]byte("photo")}})
 			if tc.errText == "" {
 				if err != nil || string(raw) != tc.want {
@@ -135,7 +139,7 @@ func TestCodexInvocation(t *testing.T) {
 				bin = ""
 			}
 			in := ModelInput{Text: "food\n--model=untrusted", Images: tc.images, RefImages: tc.refs, Hint: "retry hint"}
-			c := &Codex{Bin: bin, Home: home, Model: "test-model", Effort: tc.effort}
+			c := newTestCodex(t, bin, home, "test-model", tc.effort)
 			if _, err := c.Estimate(context.Background(), in); err != nil {
 				t.Fatal(err)
 			}
@@ -189,67 +193,79 @@ in_app_local_automation code_mode_host goals sleep_tool worktrees workspace_depe
 }
 
 func TestCodexCancellation(t *testing.T) {
-	for _, name := range []string{"deadline", "cancel"} {
-		t.Run(name, func(t *testing.T) {
-			bin, home := fakeCodex(t, `sleep 30 &
+	for _, adapter := range []string{"legacy", "transport"} {
+		for _, name := range []string{"deadline", "cancel"} {
+			t.Run(adapter+"/"+name, func(t *testing.T) {
+				bin, home := fakeCodex(t, `sleep 30 &
 printf '%s\n' "$!" > "$HOME/child"
 printf '{}' > "$output"
 wait`)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			result := make(chan error, 1)
-			go func() {
-				raw, err := (&Codex{Bin: bin, Home: home, Model: "test"}).Estimate(ctx, ModelInput{})
-				if raw != nil {
-					result <- errors.New("returned output after cancellation")
-					return
-				}
-				result <- err
-			}()
-			ready := time.Now().Add(3 * time.Second)
-			for {
-				if _, err := os.Stat(filepath.Join(home, "child")); err == nil {
-					break
-				}
-				if time.Now().After(ready) {
-					t.Fatal("child did not start")
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
-			want := context.DeadlineExceeded
-			if name == "cancel" {
-				cancel()
-				want = context.Canceled
-			}
-			select {
-			case err := <-result:
-				if !errors.Is(err, want) {
-					t.Fatalf("got %v, want %v", err, want)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("process did not stop")
-			}
-			for _, file := range []string{"pid", "child"} {
-				pid, err := strconv.Atoi(strings.TrimSpace(string(codexTestRead(t, filepath.Join(home, file)))))
-				if err != nil || pid <= 0 {
-					t.Fatalf("bad pid: %d, %v", pid, err)
-				}
-				deadline := time.Now().Add(time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				result := make(chan error, 1)
+				c := newTestCodex(t, bin, home, "test", "")
+				go func() {
+					var raw json.RawMessage
+					var err error
+					if adapter == "legacy" {
+						raw, err = c.Estimate(ctx, ModelInput{})
+					} else {
+						raw, _, err = (&CodexTransport{codex: c}).Call(ctx, transportTestRequest())
+					}
+					if raw != nil {
+						result <- errors.New("returned output after cancellation")
+						return
+					}
+					result <- err
+				}()
+				ready := time.Now().Add(3 * time.Second)
 				for {
-					// An orphan can remain a zombie until init reaps it.
-					stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-					if errors.Is(err, os.ErrNotExist) || (err == nil && strings.Contains(string(stat), ") Z ")) {
+					if _, err := os.Stat(filepath.Join(home, "child")); err == nil {
 						break
 					}
-					if time.Now().After(deadline) {
-						_ = syscall.Kill(pid, syscall.SIGKILL)
-						t.Fatalf("%s process %d survived cancellation", file, pid)
+					if time.Now().After(ready) {
+						t.Fatal("child did not start")
 					}
 					time.Sleep(5 * time.Millisecond)
 				}
-			}
-			assertCodexCleanup(t, home)
-		})
+				want := context.DeadlineExceeded
+				if name == "cancel" {
+					cancel()
+					want = context.Canceled
+				}
+				select {
+				case err := <-result:
+					if adapter == "transport" && name == "deadline" && transportTestErrorKind(err) != "timeout" {
+						t.Fatalf("untyped timeout: %v", err)
+					}
+					if !errors.Is(err, want) {
+						t.Fatalf("got %v, want %v", err, want)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("process did not stop")
+				}
+				for _, file := range []string{"pid", "child"} {
+					pid, err := strconv.Atoi(strings.TrimSpace(string(codexTestRead(t, filepath.Join(home, file)))))
+					if err != nil || pid <= 0 {
+						t.Fatalf("bad pid: %d, %v", pid, err)
+					}
+					deadline := time.Now().Add(time.Second)
+					for {
+						// An orphan can remain a zombie until init reaps it.
+						stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+						if errors.Is(err, os.ErrNotExist) || (err == nil && strings.Contains(string(stat), ") Z ")) {
+							break
+						}
+						if time.Now().After(deadline) {
+							_ = syscall.Kill(pid, syscall.SIGKILL)
+							t.Fatalf("%s process %d survived cancellation", file, pid)
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+				assertCodexCleanup(t, home)
+			})
+		}
 	}
 }
 
@@ -258,7 +274,13 @@ func TestCodexBeforeStart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			c := &Codex{Bin: filepath.Join(t.TempDir(), "missing"), Home: t.TempDir()}
+			bin, home := fakeCodex(t, `exit 99`)
+			c := newTestCodex(t, bin, home, "test", "")
+			if name == "missing_binary" {
+				if err := os.Remove(bin); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if name == "relative_home" {
 				c.Home = "relative"
 			}
@@ -524,6 +546,61 @@ func TestModelBaseURLConfig(t *testing.T) {
 			o := &OpenAI{BaseURL: c.ModelBaseURL, Key: "test-key", Model: c.Model, Client: client}
 			if raw, err := o.Estimate(context.Background(), ModelInput{}); err != nil || string(raw) != "{}" || calls != 1 {
 				t.Fatalf("estimate: %s, %v, calls=%d", raw, err, calls)
+			}
+		})
+	}
+}
+
+func newTestCodex(t *testing.T, bin, home, model, effort string) *Codex {
+	t.Helper()
+	cfg := DaemonConfig{CodexExperimental: true, CodexBin: bin, CodexHome: home, Model: model, ModelEffort: effort}
+	c, err := newCodex(context.Background(), cfg, []string{"fuel-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestCodexConstructorGate(t *testing.T) {
+	for _, name := range []string{"literal", "nil", "no_opt_in", "unverified", "wrong_provider", "changed_binary", "changed_home", "changed_model", "changed_effort"} {
+		t.Run(name, func(t *testing.T) {
+			bin, home := fakeCodex(t, `printf '{}' > "$output"`)
+			cfg := DaemonConfig{CodexExperimental: true, CodexBin: bin, CodexHome: home}
+			var c *Codex
+			var err error
+			switch name {
+			case "literal":
+				c = &Codex{Bin: bin, Home: home}
+			case "nil":
+			case "no_opt_in":
+				cfg.CodexExperimental = false
+				c, err = newCodex(context.Background(), cfg, []string{"fuel-test"})
+			case "unverified":
+				c, err = NewCodex(context.Background(), cfg)
+			case "wrong_provider":
+				cfg.ModelProvider = "openai"
+				c, err = NewCodex(context.Background(), cfg)
+			default:
+				c = newTestCodex(t, bin, home, "test", "low")
+				switch name {
+				case "changed_binary":
+					c.Bin += "-other"
+				case "changed_home":
+					c.Home = t.TempDir()
+				case "changed_model":
+					c.Model = "other"
+				case "changed_effort":
+					c.Effort = "high"
+				}
+			}
+			if err == nil {
+				_, err = c.Estimate(context.Background(), ModelInput{})
+			}
+			if err == nil {
+				t.Fatal("gate accepted an unvalidated adapter")
+			}
+			if _, err := os.Stat(filepath.Join(home, "args")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("binary executed: %v", err)
 			}
 		})
 	}
