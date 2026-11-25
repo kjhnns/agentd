@@ -186,6 +186,14 @@ Behaviour:
   job.
 - `AccountDir(root, id)` returns `root/accounts/<id>` and refuses an id that does not match
   the id format.
+- Connections: reads (Resolve, lookups) use their own read-only connection pool. Writes go
+  through one writer connection. A slow or blocked writer never delays a read.
+- Lifecycle: `Lifecycle` gives one lock per account that every commit of account data and
+  every status change share (turn protocol draft, section 5.1.1). `Begin(ctx, account,
+  tokenID)` re-reads account status and token state under the lock and returns a lease or
+  the one unauthorized error; `Disable` and `Delete` first mark the account, then wait for
+  open leases up to a deadline, then proceed. A generation number in the database fences a
+  lease that outlives a restart.
 
 Sign in with Apple: `VerifyAppleIdentityToken(ctx, token, audience, keys, now) (sub, email
 string, err error)`. The token is a JWT signed with RS256. The key comes from a `KeySource`
@@ -222,7 +230,9 @@ Per-account store (internal/fuel/sqlstore, one migration, schema 7). The migrati
 gated: `Open` applies it only when the caller asks for the consumer schema (an option of
 `Open`, off by default). With the option off a schema 6 store stays at 6, so the previous
 fueld binary can still open it. With the option off the accessors of this section return
-one error value. A store that is already at 7 opens with or without the option.
+one error value. A store that is already at 7 opens with or without the option, but the
+accessors work only on a handle that was opened WITH the option (the gate is per handle,
+not per schema version).
 cmd/fuel-store reads stores of schema 6 and 7 and never migrates.
 
 - `buttons(key TEXT PRIMARY KEY, pin_rank INTEGER, hidden INTEGER NOT NULL DEFAULT 0, label
@@ -278,3 +288,71 @@ Ranking, a pure function `RankButtons(uses, prefs, now, limit)`:
 - A log with photos logs every food that any photo shows, also a food that is only in the
   background of another photo of the same message.
 - No prompt names a person. The model gets the goals of the account as data.
+
+## C6. Multi-account dispatch (config `accounts_enabled`, default false)
+
+With `accounts_enabled = false` fueld behaves exactly as before: one Service, the tokens of
+the config file. Everything below holds only with `accounts_enabled = true`.
+
+Config keys: `accounts_root` (absolute directory; holds `accounts.sqlite` and
+`accounts/<id>/`), `apple_audience` (the bundle id), `apple_team_id`, `apple_key_id`,
+`apple_private_key` (secret, for revocation), `signup` (`open`, `invite`, `closed`; default
+`closed`), `invite_codes_file`, `quota_turns_day` (default 60), `quota_photo_turns_day`
+(default 30), `model_slots` (default 4: model calls at one time over all accounts),
+`services_max_open` (default 50), `service_idle` (default `30m`).
+
+One authentication layer runs before any Service is chosen:
+
+1. Public routes need no token: `POST /fuel/account/apple`, `POST /fuel/session/link`, the
+   static web files. They are rate limited per client address.
+2. Every other route: the bearer token (or the web cookie that holds a token) resolves
+   through `accounts.Resolve` to account, token id and scope. No fallback to any default
+   account. A failure is 401 with the existing error body.
+3. Scope `read` allows GET routes and `POST /fuel/preview` only; anything else is 403.
+4. The registry returns the Service of that account. The request runs with a context
+   value `Principal{AccountID, TokenID, Scope}`. A Service trusts only that value in this
+   mode and ignores the config tokens.
+
+Registry: at most one open Service per account. It opens on demand with options derived
+from the daemon config (model, limits) and the account directory (store, photos, state).
+An ordinary account gets NO remote import, no Strava directory, no Variables client and
+no Telegram poller of its own. It counts requests in flight per Service; an idle Service
+with none in flight closes after `service_idle`; with `services_max_open` open, the least
+recently used idle one closes first; a request never fails because of eviction (it waits
+for the reopen). Close and open of one account never overlap.
+
+Limits: `model_slots` bounds model and transcription calls over all accounts; the
+per-account limits of today stay; the daily quotas come from `accounts.AddUsageWithinQuota`
+and answer 429 with the existing rate limit error body.
+
+Account routes (JSON; errors in the existing error body):
+
+- `POST /fuel/account/apple` `{identity_token, nonce, invite_code?}`: verifies the token
+  (C3). Known `apple_sub`: 200 `{account_id, token}` with a new `app` token named after the
+  device (`device_name`, optional, at most 40 characters). Unknown sub: creates an account
+  when `signup` allows it (with `invite` a valid unused code is required), else 403
+  `signup_closed`.
+- `GET /fuel/account`: `{account_id, created_at, status, has_goals, telegram_linked}`.
+- `DELETE /fuel/account` `{authorization_code}`: needs scope `full` and an `app` token.
+  Marks the account deleted through the lifecycle (C3), revokes at Apple (never blocks),
+  closes the Service, removes the account directory, answers 204.
+- `GET /fuel/tokens`, `POST /fuel/tokens` `{name, scope}` (creates an `api` token, returns
+  the plain token once), `DELETE /fuel/tokens/{id}`. All need scope `full`. A token cannot
+  delete itself through this route.
+- `POST /fuel/link` `{purpose}`: scope `full`; returns a link code (C3).
+- `POST /fuel/session/link` `{code, browser_secret}`: the web page first shows a code that
+  IT generated together with a random `browser_secret` it keeps; the app confirms with
+  `POST /fuel/link/confirm` `{code}` (scope `full`); the page then redeems with the code and
+  its secret and gets the web session cookie. A code without the matching secret, or
+  confirmed by nobody, redeems nothing. (Two-sided: the code alone is not enough.)
+- `GET /fuel/export`: scope `full`; a zip of the account's store backup and photos.
+
+Admin commands of the binary (no HTTP): `fueld admin create-account [--import-state DIR]`
+(creates an account and, with the flag, moves a legacy state directory into it),
+`bind-apple ACCOUNT SUB`, `list`, `disable`, `enable`, `usage`.
+
+Isolation rule and its test: for every route of the service, a request with a token of
+account B that names an object id of account A (item, entry, photo, spread, record, token)
+gets the same answer as for an id that does not exist, and list routes return only B's
+data. One table-driven test walks every registered route.
+
