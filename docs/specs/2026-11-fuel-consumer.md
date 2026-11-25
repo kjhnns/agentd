@@ -358,7 +358,12 @@ Account routes (JSON; errors in the existing error body):
   device (`device_name`, optional, at most 40 characters). Unknown sub: creates an account
   when `signup` allows it (with `invite` a valid unused code is required), else 403
   `signup_closed`.
-- `GET /fuel/account`: `{account_id, created_at, status, has_goals, telegram_linked}`.
+- `GET /fuel/account`: `{account_id, created_at, status, has_goals, telegram_linked, features}`.
+  `features` is a list of strings that tells a client which screens this server supports:
+  `accounts`, `tokens`, `export` always; `web_link` when the web app is on; `telegram` when
+  the bot is on (then `telegram_bot` carries config `telegram_bot_username` when set);
+  `goals`, `buttons`, `workouts`, `weights` for a consumer Service, else `records`. A
+  client hides what is absent and ignores strings it does not know.
 - `DELETE /fuel/account` `{authorization_code}`: needs scope `full` and an `app` token.
   Marks the account deleted through the lifecycle (C3), revokes at Apple (never blocks),
   closes the Service, removes the account directory, answers 204.

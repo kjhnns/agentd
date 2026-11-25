@@ -122,6 +122,8 @@ type DaemonConfig struct {
 	TelegramToken     string // literal or "env:VAR": the bot token
 	TelegramAllowUser string // the ONE Telegram user id served, digits
 	TelegramAPI       string // the Bot API base; another value only with test_mode (an e2e fake)
+	// TelegramBotUsername is shown to clients for the connect link (t.me/<name>). Optional.
+	TelegramBotUsername string
 }
 
 // DefaultConfigPath is where fueld looks without -config.
@@ -280,7 +282,7 @@ func ParseDaemonConfig(b []byte) (DaemonConfig, error) {
 			"chat_agent_workspace": &c.ChatAgentWorkspace, "chat_agent_model": &c.ChatAgentModel,
 			"chat_agent_timeout": &c.ChatAgentTimeout, "agent_op_token": &c.AgentOpToken,
 			"public_origin":  &c.PublicOrigin,
-			"telegram_token": &c.TelegramToken, "telegram_allow_user": &c.TelegramAllowUser, "telegram_api": &c.TelegramAPI,
+			"telegram_token": &c.TelegramToken, "telegram_allow_user": &c.TelegramAllowUser, "telegram_api": &c.TelegramAPI, "telegram_bot_username": &c.TelegramBotUsername,
 		}[key]
 		if dst == nil {
 			return c, fmt.Errorf("line %d: unknown key %q", n, key)

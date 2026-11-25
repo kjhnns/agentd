@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -265,11 +266,15 @@ func TestC6GoalsAndTelegramStatus(t *testing.T) {
 			w := f.do("GET", "/fuel/account", f.bt, nil)
 			requireCode(t, w, 200)
 			var v struct {
-				Goals    bool `json:"has_goals"`
-				Telegram bool `json:"telegram_linked"`
+				Goals    bool     `json:"has_goals"`
+				Telegram bool     `json:"telegram_linked"`
+				Features []string `json:"features"`
 			}
 			if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
 				t.Fatal(err)
+			}
+			if !slices.Contains(v.Features, "accounts") || !slices.Contains(v.Features, "tokens") {
+				t.Fatalf("features %v", v.Features)
 			}
 			if v.Goals != tc.want || v.Telegram != tc.linked {
 				t.Fatalf("status %+v", v)
@@ -1519,6 +1524,21 @@ func TestC6ConsumerStoreAndIsolation(t *testing.T) {
 	requireCode(t, metadata, 200)
 	if !strings.Contains(metadata.Body.String(), `"has_goals":true`) {
 		t.Fatal("account metadata ignored consumer goals", metadata.Body.String())
+	}
+	// A consumer account lists the consumer features and no records.
+	var meta struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(metadata.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"accounts", "tokens", "export", "goals", "buttons", "workouts", "weights"} {
+		if !slices.Contains(meta.Features, want) {
+			t.Fatalf("feature %q missing in %v", want, meta.Features)
+		}
+	}
+	if slices.Contains(meta.Features, "records") {
+		t.Fatalf("a consumer account must not list records: %v", meta.Features)
 	}
 	revision := consumerRevision(raw)
 	before := accountDataSnapshot(t, a)

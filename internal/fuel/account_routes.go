@@ -342,6 +342,7 @@ func (a *AccountHandler) account(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	consumer := false
 	if service, ok := svc.(*Service); ok && service.o.Consumer && service.local != nil {
 		_, doc, err := consumerGoals(r.Context(), service.local.db)
 		if err != nil {
@@ -349,13 +350,32 @@ func (a *AccountHandler) account(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		hasGoals = doc != nil
+		consumer = true
 	}
 	var linked bool
 	if err := a.reads.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM telegram_links WHERE account_id = ?)", p.AccountID).Scan(&linked); err != nil {
 		accountError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"account_id": account.ID, "created_at": account.CreatedAt, "status": account.Status, "has_goals": hasGoals, "telegram_linked": linked})
+	// The features tell a client which screens this server supports.
+	// A client hides what is absent. Records stay only without the consumer routes.
+	features := []string{"accounts", "tokens", "export"}
+	if a.web != nil {
+		features = append(features, "web_link")
+	}
+	if a.cfg.TelegramEnabled {
+		features = append(features, "telegram")
+	}
+	if consumer {
+		features = append(features, "goals", "buttons", "workouts", "weights")
+	} else {
+		features = append(features, "records")
+	}
+	out := map[string]any{"account_id": account.ID, "created_at": account.CreatedAt, "status": account.Status, "has_goals": hasGoals, "telegram_linked": linked, "features": features}
+	if a.cfg.TelegramEnabled && a.cfg.TelegramBotUsername != "" {
+		out["telegram_bot"] = a.cfg.TelegramBotUsername
+	}
+	writeJSON(w, 200, out)
 }
 
 func (a *AccountHandler) deleteAccount(w http.ResponseWriter, r *http.Request) {
