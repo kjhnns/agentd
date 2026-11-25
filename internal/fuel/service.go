@@ -30,6 +30,9 @@ type Options struct {
 	// workouts, weights). Off by default. It needs the consumer schema.
 	Consumer bool
 
+	// ProtocolDebugAll is off because raw answers contain private food and health data.
+	ProtocolDebugAll bool
+
 	TurnProtocolEnabled                             bool
 	ProtocolDebugDir                                string
 	ProtocolTransport                               Transport

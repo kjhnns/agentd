@@ -70,6 +70,25 @@ func (p protocolPrefixTransport) RoundTrip(req *http.Request) (*http.Response, e
 	if err = json.Unmarshal(body, &fields); err != nil {
 		return nil, err
 	}
+	// Put the schema in the system prefix, not only in response_format.
+	// JSON member order alone does not control the provider token prefix.
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(fields["messages"], &messages); err != nil {
+		return nil, err
+	}
+	if len(messages) > 0 {
+		var role, instructions string
+		if json.Unmarshal(messages[0]["role"], &role) == nil && role == "system" && json.Unmarshal(messages[0]["content"], &instructions) == nil {
+			messages[0]["content"], err = json.Marshal(instructions + "\nOutput format:\n" + string(fields["response_format"]))
+			if err != nil {
+				return nil, err
+			}
+			fields["messages"], err = json.Marshal(messages)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	ordered := struct {
 		Schema   json.RawMessage `json:"response_format"`
 		Model    json.RawMessage `json:"model"`

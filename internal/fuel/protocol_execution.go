@@ -21,6 +21,7 @@ type ProtocolExecution struct {
 
 type protocolExecutionKey struct{}
 type protocolExecutionClock struct {
+	profile  string
 	start    time.Time
 	provider time.Duration
 	usage    TransportUsage
@@ -44,5 +45,5 @@ func protocolExecution(ctx context.Context) *ProtocolExecution {
 	if !ok {
 		return nil
 	}
-	return &ProtocolExecution{Attempts: c.attempts, InputTokens: c.usage.InputTokens, CachedInputTokens: c.usage.CachedTokens, OutputTokens: c.usage.OutputTokens, ReasoningTokens: c.usage.ThinkingTokens, ProviderMS: float64(c.provider) / float64(time.Millisecond), CodeMS: float64(time.Since(c.start)-c.provider) / float64(time.Millisecond), Profile: "compact/2"}
+	return &ProtocolExecution{Attempts: c.attempts, InputTokens: c.usage.InputTokens, CachedInputTokens: c.usage.CachedTokens, OutputTokens: c.usage.OutputTokens, ReasoningTokens: c.usage.ThinkingTokens, ProviderMS: float64(c.provider) / float64(time.Millisecond), CodeMS: float64(time.Since(c.start)-c.provider) / float64(time.Millisecond), Profile: c.profile}
 }

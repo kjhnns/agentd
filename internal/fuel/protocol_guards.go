@@ -99,7 +99,7 @@ func protocolGuardAnswer(c turnproto.Context, a turnproto.Answer, issues []turnp
 	guard := false
 	duplicate := false
 	for _, i := range issues {
-		guard = guard || i.Code == "target_guard" || i.Code == "stale" || i.Code == "ownership"
+		guard = guard || i.Code == "target_guard" || i.Code == "stale" || i.Code == "ownership" || i.Code == "representation"
 		duplicate = duplicate || i.Path == "operations.duplicate" || strings.Contains(i.Message, "Telegram")
 	}
 	if !guard {

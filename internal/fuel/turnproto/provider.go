@@ -4,7 +4,7 @@ import "encoding/json"
 
 // ProviderSchema omits constants and labels supplied by the protocol adapter.
 // It stays stable across turns with the same active metric definitions.
-func ProviderSchema(profile Profile, customIDs []string) (map[string]any, error) {
+func providerV2Schema(profile Profile, customIDs []string) (map[string]any, error) {
 	s, err := Schema(profile, customIDs)
 	if err != nil {
 		return nil, err
@@ -27,6 +27,11 @@ func ProviderSchema(profile Profile, customIDs []string) (map[string]any, error)
 // DecodeProvider expands the compact envelope before the existing strict decoder.
 // Previous full answers remain accepted for retries and recorded fixtures.
 func DecodeProvider(raw []byte, profile Profile, customIDs []string) (Answer, error) {
+	return DecodeProviderAt(raw, profile, customIDs, When{})
+}
+
+// DecodeProviderAt resolves null times against the admitted account-local turn.
+func DecodeProviderAt(raw []byte, profile Profile, customIDs []string, now When) (Answer, error) {
 	v, err := parse(raw)
 	if err != nil {
 		return Answer{}, err
@@ -37,6 +42,9 @@ func DecodeProvider(raw []byte, profile Profile, customIDs []string) (Answer, er
 	}
 	if _, old := m["schema"]; old {
 		return Decode(raw, profile, customIDs)
+	}
+	if err := expandCompact3(m, profile, customIDs, now); err != nil {
+		return Answer{}, err
 	}
 	m["schema"] = AnswerSchema
 	if m["reply"] == nil {

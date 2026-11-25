@@ -39,7 +39,7 @@ func TestProviderSchemaAndExpansion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			old := testAnswer(tc.operation)
 			raw := providerFixture(t, old)
-			schema, err := ProviderSchema(Minimum, nil)
+			schema, err := providerV2Schema(Minimum, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
