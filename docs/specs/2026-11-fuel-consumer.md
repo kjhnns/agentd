@@ -58,6 +58,13 @@ the app must keep decoding every response of the server.
   `weight_kg`) is a fixed mass for `per_kg` targets.
 - `energy.mode`: `fixed` or `baseline_plus_workouts`. `baseline_kcal` is required when the
   `energy` block exists.
+- Size: a goals document is at most 64 KiB of JSON. A longer input is refused before any
+  parsing. The same limit holds for the input of the conversion (C2.4).
+- A custom metric is immutable in meaning: its `unit` and `describe` never change once the
+  id exists in an account. A different unit or meaning needs a new id. `label` may change.
+  (The store keeps the first definition of every id; a document that redefines an id is
+  refused by the caller that knows the stored definitions. This package offers
+  `CompatibleWith(old, new Doc) []Issue` for that check.)
 - `metrics`: at most 8. `id` matches `^x_[a-z0-9_]{1,24}$` and is unique. `unit` is one of
   `g`, `mg`, `ml`, `count`, `servings`. `label` has 1 to 24 characters, `describe` 1 to 200.
 - `targets`: at most 24. `metric` is a fixed metric or a defined custom metric. `kind` is
@@ -140,7 +147,9 @@ fibre, water, caffeine as absolute targets; the saturated fat budget as a cap wi
 `energy_frac`; the rest kcal value as `energy.baseline_kcal` with mode
 `baseline_plus_workouts` and a kcal range `of_energy` 1.0; the carbohydrate values per kg
 with their class minutes as conditional floors; `alcohol_g_week` as a week cap; each lever
-with a reference as a custom metric with a floor. `notes` lists every key that has no
+with a reference as a custom metric with a floor. The `describe` text of a converted lever
+keeps the legacy definition exactly (for nuts: tree nuts only, no peanuts, no seeds; read
+the lever rules in internal/fuel/model.go and levers.go). `notes` lists every key that has no
 place in the document (strength sessions, weight band, eating window, deficit,
 calibration, activity factors). It never fails on an unknown key; it notes it.
 
@@ -166,7 +175,8 @@ Behaviour:
   The plain token is returned once, by the create call.
 - `Resolve(token)` returns the account, the scope and the token id for an active account
   and a token that is not revoked; any other case is one error value with no detail.
-  It writes `last_used_at` at most once a minute for each token.
+  It reads without the writer lock. It takes a write transaction only when `last_used_at`
+  is older than a minute, and a failed timestamp write never fails the resolution.
 - A link code has 8 characters of the alphabet `ABCDEFGHJKMNPQRSTUVWXYZ23456789`, lives 10
   minutes and works once. Only its hash is stored. Redeeming needs the right purpose.
 - A Telegram user id links to one account. A new link replaces the old one.
@@ -185,6 +195,12 @@ only, signature, `iss` equals `https://appleid.apple.com`, `aud` equals the audi
 in the future, `iat` at most 5 minutes in the future, and the `nonce` claim when the
 caller gives a nonce. Standard library only.
 
+Key fetches are bounded: at most one fetch of the key set runs at a time, callers that
+need it share its result and honour their context, cached keys stay readable during a
+fetch, and after any fetch (success or failure) the next one may start no sooner than 60
+seconds later. An unknown `kid` inside that window fails at once. Unknown ids are never
+cached.
+
 An account is found by `apple_sub` only, never by email. A sign-in with an unknown
 `apple_sub` creates a new account. It never attaches to an existing account. The owner's
 existing data is bound to his Apple identity by an explicit admin step
@@ -196,11 +212,18 @@ new Sign in with Apple. `AppleClient.Revoke(ctx, code)` exchanges it at
 `https://appleid.apple.com/auth/revoke`. The client secret is a JWT signed with ES256 from
 the team id, the key id and the private key of the config (crypto/ecdsa, standard library).
 A failed revocation never blocks the deletion: it stays in `apple_revocations`. No Apple
-refresh token is stored.
+refresh token is stored. The exchange returns an identity token; the client verifies it
+and compares its subject with the `apple_sub` of the account that is deleted. On a
+mismatch nothing is revoked and the obligation stays open.
 
 ## C4. Buttons, workouts, weight
 
-Per-account store (internal/fuel/sqlstore, one migration):
+Per-account store (internal/fuel/sqlstore, one migration, schema 7). The migration is
+gated: `Open` applies it only when the caller asks for the consumer schema (an option of
+`Open`, off by default). With the option off a schema 6 store stays at 6, so the previous
+fueld binary can still open it. With the option off the accessors of this section return
+one error value. A store that is already at 7 opens with or without the option.
+cmd/fuel-store reads stores of schema 6 and 7 and never migrates.
 
 - `buttons(key TEXT PRIMARY KEY, pin_rank INTEGER, hidden INTEGER NOT NULL DEFAULT 0, label
   TEXT, scale REAL, updated_at TEXT)`. `key` is the recent key of an item (recent.go) or
@@ -230,6 +253,10 @@ Ranking, a pure function `RankButtons(uses, prefs, now, limit)`:
 
 ## C5. Model providers and the single call
 
+- `whisper_key`: the key for speech transcription (OpenAI). Empty means `model_key`, and
+  that fallback is allowed only when `model_provider` is `openai` and `model_base_url` is
+  empty. With any other provider or base URL an empty `whisper_key` turns voice off (a
+  voice message gets a clear error) and the model key never goes to OpenAI.
 - `model_base_url`: an OpenAI-compatible base URL for the existing adapter (empty means
   OpenAI). Google's endpoint `https://generativelanguage.googleapis.com/v1beta/openai`
   accepts the schema and the photos (eval of 2026-11-25).
@@ -238,7 +265,13 @@ Ranking, a pure function `RankButtons(uses, prefs, now, limit)`:
   -s read-only`, an empty temporary working directory, every built-in tool disabled, web
   search off, `--output-schema` with the output schema, `-o` for the answer, one `--image`
   per photo, the model and the effort of the config. The adapter fails closed: a non-zero
-  exit, a missing output file or JSON that is not an object is an error.
+  exit, a missing output file or JSON that is not an object is an error. The prompt goes
+  through stdin and the argument list ends with `--` and `-`.
+- The codex provider is EXPERIMENTAL. It is refused at startup unless
+  `codex_experimental = true`, and it is refused for a codex version that is not in the
+  list of versions for which the tool inventory test passed. That test (build tag
+  `integration`, run outside the sandbox) points the binary at a local fake provider and
+  asserts that the request carries no tool at all.
 - A plan ("what do I get if I eat X") logs nothing. Its reply states the kcal and the
   protein of the planned items, and the numbers come from code, not from model text. The
   next "ate it" logs exactly the planned items.
