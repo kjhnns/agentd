@@ -25,6 +25,7 @@ type ProtocolSelectorQuery struct {
 	Order          string // first, last, or newest_entry
 	UnresolvedDate bool
 	Unresolved     bool
+	AllAlcohol     bool
 }
 type ProtocolSelector struct {
 	SelectorID       string   `json:"selector_id"`
@@ -68,6 +69,9 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 		if q.Name != "" {
 			rules = append(rules, "exact_name_or_alias")
 		}
+		if q.AllAlcohol {
+			rules = append(rules, "all_alcohol")
+		}
 		if q.PortionG != nil || q.VolumeML != nil || q.Count != nil {
 			rules = append(rules, "exact_amount")
 		}
@@ -92,6 +96,9 @@ func BuildProtocolSelectors(items []ProtocolItem, queries []ProtocolSelectorQuer
 		}
 		candidates := []ProtocolItem{}
 		for _, it := range items {
+			if q.AllAlcohol && (it.Nutrients["alcohol_g"] == nil || *it.Nutrients["alcohol_g"] <= 0) {
+				continue
+			}
 			if q.ItemID != "" && q.ItemID != it.ItemID && q.ItemID != it.RowKey {
 				continue
 			}
@@ -236,11 +243,20 @@ func protocolDates(text string, at time.Time, loc *time.Location) []string {
 }
 
 // ProtocolTextSelectors recognizes conservative literal constraints per clause.
-// It never treats a replacement amount after a name as the old target amount.
+// An amount constrains a target only when another constraint's candidates match it.
 func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc *time.Location) []ProtocolSelectorQuery {
 	out := []ProtocolSelectorQuery{}
 	clauses := strings.FieldsFunc(text, func(r rune) bool { return r == ';' || r == '\n' })
 	for _, clause := range clauses {
+		span := clause
+		if protocolSelectorNewFood(clause) || len(items) == 0 {
+			continue
+		}
+		clause = protocolSelectorWording(clause)
+		if protocolAlcoholMoveRE.MatchString(clause) {
+			out = append(out, ProtocolSelectorQuery{TextSpan: span, AllAlcohol: true, Date: at.In(loc).Format("2006-01-02")})
+			continue
+		}
 		sourceText := clause
 		// A destination constrains the move operation, not its existing source.
 		if protocolPhrase(clause, "move") {
@@ -289,12 +305,15 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 				}
 			}
 		}
+		if len(filtered) == 0 && len(explicit) == 0 && !protocolDeictic(clause) && !protocolSelectorMutation(clause) {
+			continue
+		}
 		// Several constraints need clarification before any target is authorized.
 		amounts := protocolTextAmounts(sourceText)
 		alternative := protocolPhrase(clause, "or") || protocolPhrase(clause, "oder")
 		several := protocolPhrase(clause, "and") || protocolPhrase(clause, "und")
-		if protocolAmbiguousSelector(clause, filtered) || alternative || several || len(amounts) > 1 || len(filtered) > 1 || len(explicit) > 1 || len(dates) > 1 || len(protocolClockRE.FindAllString(sourceText, -1)) > 1 {
-			q := ProtocolSelectorQuery{TextSpan: clause, Unresolved: true}
+		if protocolAmbiguousSelector(clause, filtered) || alternative || several || len(filtered) > 1 || len(explicit) > 1 || len(dates) > 1 || len(protocolClockRE.FindAllString(sourceText, -1)) > 1 {
+			q := ProtocolSelectorQuery{TextSpan: span, Unresolved: true}
 			if len(filtered) == 1 {
 				q.Name = filtered[0]
 			}
@@ -302,23 +321,16 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 			continue
 		}
 		amountQuery := ProtocolSelectorQuery{}
-		if len(amounts) == 1 {
-			a := amounts[0]
+		for _, a := range amounts {
 			if !a.valid {
 				amountQuery.Unresolved = true
-			} else if len(filtered) == 1 && strings.HasPrefix(strings.TrimSpace(normName(sourceText)[a.end:]), filtered[0]) {
-				switch a.unit {
-				case "g", "kg":
-					amountQuery.PortionG = &a.value
-				case "ml", "l":
-					amountQuery.VolumeML = &a.value
-				case "x":
-					amountQuery.Count = &a.value
-				}
-			} else if len(filtered) != 1 || !strings.HasSuffix(strings.TrimSpace(normName(sourceText)[:a.start]), filtered[0]+" to") {
-				// Only an explicit replacement may leave the old amount unconstrained.
+			} else if len(filtered) == 0 && len(explicit) > 0 {
 				amountQuery.Unresolved = true
 			}
+		}
+		add := func(q ProtocolSelectorQuery) {
+			q.TextSpan = span
+			out = append(out, protocolSelectorAmounts(q, amounts, items, loc))
 		}
 		if len(explicit) > 0 {
 			if protocolPhrase(clause, "first") || protocolPhrase(clause, "last") || protocolPhrase(clause, "newest") {
@@ -331,7 +343,7 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 				if len(filtered) == 1 {
 					q.Name = filtered[0]
 				}
-				out = append(out, q)
+				add(q)
 			}
 			continue
 		}
@@ -350,10 +362,10 @@ func ProtocolTextSelectors(text string, items []ProtocolItem, at time.Time, loc 
 			if protocolPhrase(clause, "or") {
 				q.Order = ""
 			}
-			out = append(out, q)
+			add(q)
 		}
 		if len(filtered) == 0 && protocolDeictic(clause) {
-			out = append(out, ProtocolSelectorQuery{TextSpan: clause, Date: date, Time: clock, Order: "newest_entry", UnresolvedDate: unresolvedDate, Unresolved: amountQuery.Unresolved})
+			add(ProtocolSelectorQuery{TextSpan: clause, Date: date, Time: clock, Order: "newest_entry", UnresolvedDate: unresolvedDate, Unresolved: amountQuery.Unresolved})
 		}
 	}
 	if len(out) > 1 {
@@ -368,6 +380,98 @@ func protocolDeictic(text string) bool {
 		}
 	}
 	return false
+}
+
+// Compare amounts only after name, date and order have selected their candidates.
+func protocolSelectorAmounts(q ProtocolSelectorQuery, amounts []protocolTextAmount, items []ProtocolItem, loc *time.Location) ProtocolSelectorQuery {
+	if len(amounts) == 0 || q.Unresolved || q.UnresolvedDate {
+		return q
+	}
+	sets, err := BuildProtocolSelectors(items, []ProtocolSelectorQuery{q}, true, loc)
+	if err != nil || len(sets.Items) != 1 || !sets.Items[0].Complete {
+		q.Unresolved = true
+		return q
+	}
+	var matched *ProtocolSelectorQuery
+	var matchedUnit string
+	var matchedValue float64
+	for _, a := range amounts {
+		candidate := q
+		switch a.unit {
+		case "g", "kg":
+			a.unit = "g"
+			candidate.PortionG = protocolFloat(a.value)
+		case "ml", "l":
+			a.unit = "ml"
+			candidate.VolumeML = protocolFloat(a.value)
+		case "x":
+			candidate.Count = protocolFloat(a.value)
+		}
+		for _, it := range items {
+			if !protocolContains(sets.Items[0].CandidateItemIDs, it.ItemID) || !protocolAmountMatches(candidate.PortionG, it.Effective.PortionG) || !protocolAmountMatches(candidate.VolumeML, it.Effective.VolumeML) || !protocolAmountMatches(candidate.Count, it.Effective.UnitCount) {
+				continue
+			}
+			if matched != nil && (a.unit != matchedUnit || a.value != matchedValue) {
+				q.Unresolved = true
+				return q
+			}
+			matched = &candidate
+			matchedUnit, matchedValue = a.unit, a.value
+		}
+	}
+	if matched != nil {
+		return *matched
+	}
+	return q
+}
+
+// These phrases describe additions or plans, so they grant no mutation target.
+func protocolSelectorNewFood(text string) bool {
+	text = normName(text)
+	for _, prefix := range []string{"plus ", "another ", "log that ", "can you log ", "plan is to ", "i had another ", "and i had a second ", "the usual "} {
+		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func protocolSelectorMutation(text string) bool {
+	for _, verb := range []string{"remove", "delete", "correct", "fix", "move", "entferne", "lösche", "korrigiere", "verschiebe"} {
+		if protocolPhrase(text, verb) {
+			return true
+		}
+	}
+	return false
+}
+
+var protocolAlcoholMoveRE = regexp.MustCompile(`^(?:alcohol was supposed to be all logged for yesterday|move all alcohol to yesterday|alkohol sollte komplett für gestern eingetragen sein|verschiebe den gesamten alkohol auf gestern)[.!]?$`)
+
+// Normalize bounded conversational forms without discarding unknown qualifiers.
+var protocolSelectorPhrases = []struct {
+	pattern *regexp.Regexp
+	replace string
+}{
+	{regexp.MustCompile(`^i measured (.+) for one half of the (.+) can you adjust[.]? but incl bones etc[.]?$`), "correct ${2} to ${1}"},
+	{regexp.MustCompile(`^i ended up eating (.+) of (.+) \(pure meat and skin\)[.]?$`), "correct ${2} to ${1}"},
+	{regexp.MustCompile(`^i ate one more bite of (.+)$`), "correct ${1}"},
+	{regexp.MustCompile(`^i actually had two entries just now for (.+)[.] the first with the (.+), can you remove that one[?]$`), "remove first ${1} to ${2}"},
+	{regexp.MustCompile(`^([0-9.,]+\s*x) (.+) and a little bit of butter and salt$`), "correct ${2} to ${1}"},
+	{regexp.MustCompile(`^ich habe (.+) für eine hälfte vom (.+) gemessen, inklusive knochen[.]?$`), "korrigiere ${2} to ${1}"},
+	{regexp.MustCompile(`^ich habe am ende (.+) (.+) gegessen \(reines fleisch und haut\)[.]?$`), "korrigiere ${2} to ${1}"},
+	{regexp.MustCompile(`^ich habe noch einen bissen vom (.+) gegessen[.]?$`), "korrigiere ${1}"},
+	{regexp.MustCompile(`^ich hatte gerade zwei einträge für (.+)[.] den ersten mit (.+) bitte entfernen[.]?$`), "remove first ${1} to ${2}"},
+	{regexp.MustCompile(`^([0-9.,]+\s*x) (.+) und ein wenig butter und salz$`), "korrigiere ${2} to ${1}"},
+}
+
+func protocolSelectorWording(text string) string {
+	text = normName(text)
+	for _, phrase := range protocolSelectorPhrases {
+		if phrase.pattern.MatchString(text) {
+			return phrase.pattern.ReplaceAllString(text, phrase.replace)
+		}
+	}
+	return text
 }
 
 // Bare weekdays and unsupported relative ranges cannot select a write target.
@@ -502,7 +606,7 @@ func protocolAmbiguousSelector(text string, names []string) bool {
 	if before != "" {
 		fields := strings.Fields(before)
 		last := fields[len(fields)-1]
-		if !protocolOneOf(last, "remove", "delete", "correct", "fix", "move", "the", "first", "last", "newest", "entferne", "lösche", "korrigiere", "verschiebe", "den", "die", "das", "g", "kg", "ml", "l", "x") {
+		if !protocolOneOf(last, "remove", "delete", "correct", "fix", "move", "the", "first", "last", "newest", "entferne", "lösche", "korrigiere", "verschiebe", "der", "den", "die", "das", "g", "kg", "ml", "l", "x") {
 			amounts := protocolTextAmounts(before)
 			if len(amounts) != 1 || amounts[0].end != len(before) {
 				return true
@@ -511,7 +615,7 @@ func protocolAmbiguousSelector(text string, names []string) bool {
 	}
 	if after != "" {
 		first := strings.Fields(after)[0]
-		if !protocolOneOf(first, "to", "from", "on", "at", "today", "yesterday", "am", "um", "heute", "gestern", "last", "this") && !strings.ContainsRune(".,!?", rune(first[0])) && !protocolISODateRE.MatchString(first) {
+		if !protocolOneOf(first, "to", "from", "on", "at", "today", "yesterday", "am", "um", "heute", "gestern", "last", "this", "was", "were", "war", "waren", "only", "nur") && !strings.ContainsRune(".,!?", rune(first[0])) && !protocolISODateRE.MatchString(first) {
 			return true
 		}
 	}

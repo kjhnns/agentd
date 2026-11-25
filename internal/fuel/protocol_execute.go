@@ -510,6 +510,12 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		if group && sel.Complete {
 			resolved = append([]string(nil), sel.CandidateItemIDs...)
 		}
+		if protocolContains(strings.Split(sel.Rule, "&"), "all_alcohol") {
+			group = true
+			if sel.Complete {
+				resolved = append([]string(nil), sel.CandidateItemIDs...)
+			}
+		}
 		v.Selectors[sel.SelectorID] = turnproto.Selector{Candidates: sel.CandidateItemIDs, Resolved: resolved, Complete: sel.Complete, Group: group}
 		for _, id := range resolved {
 			if protocolServingSpan(v.Message, v.Items[id].Food.Item) != "" {

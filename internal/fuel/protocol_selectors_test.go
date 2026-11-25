@@ -300,6 +300,11 @@ func TestProtocolLocaleAmounts(t *testing.T) {
 					if !authorized || id != "wanted" {
 						t.Fatalf("wrong amount: %+v", sels.Items[0])
 					}
+				} else if tc.valid {
+					// An unmatched valid amount leaves the named candidate unchanged.
+					if !authorized || id != "decoy" {
+						t.Fatalf("unmatched amount constrained the target: %+v", sels.Items[0])
+					}
 				} else if authorized || !tc.valid && sels.Items[0].Complete {
 					t.Fatalf("ambiguous amount authorized: %+v", sels.Items[0])
 				}
@@ -434,6 +439,103 @@ func TestProtocolAmountScanner(t *testing.T) {
 			got := protocolTextAmounts(tc.text)
 			if len(got) != 1 || got[0].valid != tc.valid || tc.valid && got[0].value != tc.value {
 				t.Fatalf("amount: %+v", got)
+			}
+		})
+	}
+}
+
+func TestProtocolAlcoholGroupAuthorization(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, text string
+		complete   bool
+		targets    []int
+		want       bool
+	}{
+		{"whole group", "Alcohol was supposed to be all logged for yesterday", true, []int{0, 1}, true},
+		{"explicit group", "move all alcohol to yesterday", true, []int{0, 1}, true},
+		{"German group", "verschiebe den gesamten Alkohol auf gestern", true, []int{0, 1}, true},
+		{"subset", "move all alcohol to yesterday", true, []int{0}, false},
+		{"includes water", "move all alcohol to yesterday", true, []int{0, 1, 2}, false},
+		{"includes yesterday", "move all alcohol to yesterday", true, []int{0, 1, 3}, false},
+		{"incomplete source", "move all alcohol to yesterday", false, []int{0, 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []ProtocolItem{
+				protocolTestItem("wine", "wine", "2026-11-25", at),
+				protocolTestItem("beer", "beer", "2026-11-25", at.Add(-time.Hour)),
+				protocolTestItem("water", "water", "2026-11-25", at),
+				protocolTestItem("old", "wine", "2026-11-24", at.AddDate(0, 0, -1)),
+				protocolTestItem("unknown", "unknown", "2026-11-25", at),
+			}
+			for i := range items {
+				items[i].Kind = "drink"
+				items[i].Nutrients["alcohol_g"] = protocolNumber(10)
+			}
+			items[2].Nutrients["alcohol_g"] = protocolNumber(0)
+			items[4].Nutrients["alcohol_g"] = nil
+			sets, err := BuildProtocolSelectors(items, ProtocolTextSelectors(tc.text, items, at, time.UTC), tc.complete, time.UTC)
+			if err != nil || len(sets.Items) != 1 || strings.Join(sets.Items[0].CandidateItemIDs, ",") != "beer,wine" {
+				t.Fatalf("group %+v: %v", sets, err)
+			}
+			_, req := protocolFixture()
+			_, executor := executorHarness(t)
+			c := ProtocolContext{Turn: req.Turn, Message: ProtocolMessage{Text: tc.text}, Selectors: sets, Days: protocolCollection([]ProtocolDay{{Date: "2026-11-25", ProtocolCollection: protocolCollection(items)}})}
+			v, err := executor.validationContext(context.Background(), ProtocolContextResult{Context: c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.Dates["2026-11-24"] = turnproto.DateContext{}
+			for _, it := range items {
+				food := executorFood(it.Name)
+				v.Items[it.ItemID] = turnproto.Item{ID: it.ItemID, Version: it.Version, Food: food, Base: food, Share: 1, When: turnproto.When{Date: it.RecordDate}, FuelOwned: true, CanMove: true}
+			}
+			refs := []turnproto.ItemRef{}
+			for _, i := range tc.targets {
+				it := items[i]
+				refs = append(refs, turnproto.ItemRef{ItemID: it.ItemID, Version: it.Version, SelectorID: sets.Items[0].SelectorID})
+			}
+			answer := turnproto.Answer{Schema: turnproto.AnswerSchema, ContextID: v.ID, Operations: []turnproto.Operation{{OpID: "move", Kind: turnproto.MoveKind, Payload: turnproto.Move{Targets: refs, When: turnproto.When{Date: "2026-11-24"}}}}, Reply: json.RawMessage(`{"parts":[],"widgets":[]}`)}
+			n, issues := turnproto.Validate(answer, v)
+			if (n != nil) != tc.want {
+				t.Fatalf("group validation: %+v", issues)
+			}
+		})
+	}
+}
+
+func TestProtocolConversationalSelectorGuards(t *testing.T) {
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	chicken := protocolTestItem("chicken", "chicken", "2026-11-25", at)
+	chicken.Aliases = []string{"Hähnchen"}
+	water := protocolTestItem("water", "water", "2026-11-25", at)
+	water.Aliases = []string{"Wasser"}
+	items := []ProtocolItem{chicken, water}
+	for _, text := range []string{
+		"I measured 380g for one half of the brown chicken can you adjust. But incl bones etc",
+		"I measured 380g for one half of the chicken can you adjust. But incl bones etc, not that one",
+		"I ended up eating 265g of chicken or water (pure meat and skin)",
+		"I ended up eating 265g of chicken nuggets (pure meat and skin)",
+		"I ended up eating -265g of chicken (pure meat and skin)",
+		"I ate one more bite of chicken or water",
+		"I ate one more bite of the second chicken",
+		"I actually had two entries just now for water. The first with the 250 ml or 500 ml, can you remove that one?",
+		"Ich habe 380g für eine Hälfte vom zweiten Hähnchen gemessen, inklusive Knochen",
+		"Ich habe am Ende 265g Hähnchen oder Wasser gegessen (reines Fleisch und Haut)",
+		"Ich habe noch einen Bissen vom zweiten Hähnchen gegessen",
+		"Ich hatte gerade zwei Einträge für Wasser. Den ersten mit 250 ml oder 500 ml bitte entfernen.",
+		"Do not move all alcohol to yesterday",
+		"Verschiebe nicht den gesamten Alkohol auf gestern",
+	} {
+		t.Run(text, func(t *testing.T) {
+			sets, err := BuildProtocolSelectors(items, ProtocolTextSelectors(text, items, at, time.UTC), true, time.UTC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sel := range sets.Items {
+				if sel.Complete {
+					t.Fatalf("ambiguous conversational selector: %+v", sel)
+				}
 			}
 		})
 	}
