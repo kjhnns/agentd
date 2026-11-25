@@ -54,15 +54,32 @@
 // 60-second fetch cooldown. A nil transport uses the default transport.
 // ErrAppleIdentity is the identity verification sentinel.
 //
-// Store.CreateToken(ctx, accountID, name, kind, scope) (Token, string, error)
+// Store.CreateToken(ctx, accountID, name, kind, scope, lifetime...) (Token, string, error)
 // returns metadata and the plaintext credential once. It is a bootstrap primitive
 // for verified sign-in or offline provisioning, not an authenticated token route.
-// Token has ID, AccountID, Name, Kind, Scope, CreatedAt, LastUsedAt and RevokedAt.
+// Token has ID, AccountID, Name, Kind, Scope, CreatedAt, LastUsedAt, RevokedAt and ExpiresAt.
 // KindApp, KindAPI, KindWeb, ScopeFull and ScopeRead define accepted values.
 // Resolve(ctx, plaintext) (Account, scope, tokenID, error) returns ErrUnauthorized
 // for every credential/read failure. It may return a snapshot preceding a
 // revocation; mutations must use a lease. Timestamp updates are best effort.
 // ListTokens(ctx, accountID) ([]Token, error) returns metadata only.
+// The optional lifetime is a time.Duration for KindWeb only. Omitted or zero
+// means DefaultWebTokenLifetime (30 days). Negative or multiple values fail.
+// App and API tokens retain no expiry. Web expiry slides on use at most once per
+// 24 hours and never exceeds MaxWebTokenLifetime (90 days) from creation.
+// Resolve and lease authorization reject expiry at the exact boundary, for every
+// transport. Failed renewal writes do not fail an otherwise valid resolution.
+// Older web rows without expires_at use 30 days from creation until renewed.
+// Migration adds nullable metadata without rewriting those rows.
+// Lease.CreateToken, Lifecycle.CreateToken and RedeemWebCode accept the same
+// optional lifetime. These APIs use the existing account-mode configuration gate.
+//
+// Web token flow, after authenticating the browser-link confirmation:
+//
+//	token, plain, err := lease.CreateToken("browser", accounts.KindWeb, accounts.ScopeFull, 7*24*time.Hour)
+//	if err != nil { return err }
+//	return sendSessionCookie(plain, *token.ExpiresAt)
+//
 // Store.RevokeToken and Lifecycle.RevokeToken(ctx, accountID, tokenID) error
 // scope revocation to the account. Use the owner's Store inside Lease.Commit for
 // authenticated revocation. The HTTP layer enforces scope and no self-revocation.
@@ -210,6 +227,53 @@
 // (Account, error) requires an active account. UnlinkTelegram(ctx, accountID,
 // userID) error scopes removal to its account. Telegram transitions lock the user
 // then both affected accounts in ID order and cannot run inside Commit.
+// LinkVersion(ctx, userID) (accountID, linkedAt string, err error) returns the
+// active link identity on either Store or Lifecycle. Keep linkedAt as an opaque
+// string in durable jobs. Every replacement changes it, including after unlink
+// or a clock rollback. Version history survives unlink and account deletion.
+// CheckTelegramLink(ctx, userID, accountID, linkedAt) error is available on both
+// types. Pass a Commit callback context so the check shares its account lock.
+// A missing, replaced or inactive binding returns ErrUnauthorized.
+//
+// Lifecycle.ExecuteTelegramCommand(ctx, updateID, userID, name, code, accountID,
+// version) (string, error) accepts start or unlink, with an optional leading slash.
+// Start consumes a telegram-purpose code and replaces the link. Unlink removes
+// only the supplied account/version pair. Results are linked, unlinked, invalid
+// or stale. Invalid codes and unknown names get durable invalid receipts.
+// A stale unlink gets a durable stale receipt. Operational errors roll back both
+// the link change and receipt. Update IDs must be nonnegative and user IDs positive.
+// Same-user replays return the original result before checking code or link state.
+// A reused update ID from another user returns ErrConflict. One database serves
+// one bot's update namespace. Receipts are retained indefinitely, exceeding the
+// queue's 48-hour retention requirement. No code plaintext is stored in receipts.
+//
+// Telegram command flow, outside any Commit callback:
+//
+//	result, err := lifecycle.ExecuteTelegramCommand(ctx, updateID, userID, "start", code, "", "")
+//	if err != nil { return err }
+//	return finishCommandJob(result)
+//
+// Telegram unlink flow, using the identity captured when accepting the command:
+//
+//	result, err := lifecycle.ExecuteTelegramCommand(ctx, updateID, userID, "unlink", "", job.AccountID, job.LinkedAt)
+//	if err != nil { return err }
+//	return finishCommandJob(result)
+//
+// Lifecycle.BeginTelegram(ctx, userID, accountID, linkedAt, generation) (*Lease,
+// error) checks the saved identity and generation at admission and at Commit.
+// BeginPrincipal remains available for trusted callers, but cannot infer a link
+// from an account ID. Those callers must run CheckTelegramLink inside Commit.
+// Prefer BeginTelegram for jobs. Never replace a saved version or generation
+// with a fresh lookup when recovering an old job.
+//
+// Telegram job flow, after saving LinkVersion and State.Generation at admission:
+//
+//	lease, err := lifecycle.BeginTelegram(ctx, job.UserID, job.AccountID, job.LinkedAt, job.Generation)
+//	if err != nil { return err }
+//	defer lease.Done()
+//	return lease.Commit(func(commitCtx context.Context) error {
+//	    return commitAccountData(commitCtx)
+//	})
 //
 // Store.GetUsage(ctx, accountID, day) (Usage, error) returns Turns and PhotoTurns.
 // CheckQuota(ctx, accountID, day, Limits) error only reads. Limits has Turns and
@@ -217,6 +281,25 @@
 // increments, while AddUsageWithinQuota(ctx, accountID, day, photo, Limits) error
 // checks and increments atomically. Call within Lease.Commit at new-turn admission
 // after validation and replay detection. The HTTP layer must not charge retries.
+// AdmitWithQuota(ctx, accountID, clientID, requestHash, photo, limits, day)
+// (AdmissionResult, error) atomically stores an admission and its usage charge on
+// the Store's single writer. Use it for durable retry protection. New charges once;
+// Replay returns for an identical hash without charging, even on a later day or
+// after quota exhaustion. Conflict means the client ID has another hash. OverQuota
+// leaves no admission or charge, so a later retry can succeed. These four outcomes
+// return nil errors. Inactive accounts return ErrInactive before replay lookup.
+// IDs and hashes must be nonempty; day must be YYYY-MM-DD. Negative limits fail.
+// Only photo turns check PhotoTurns. Identity is scoped to account and client ID,
+// retained indefinitely, and never inferred from domain rows or another receipt
+// store. Callers must migrate any earlier admission receipts before switching.
+//
+// Quota admission flow, after body validation and before starting model work:
+//
+//	return lease.Commit(func(commitCtx context.Context) error {
+//	    result, err := store.AdmitWithQuota(commitCtx, accountID, clientID, hash, photo, limits, day)
+//	    if err != nil { return err }
+//	    return handleAdmission(result) // Only New starts new work; Replay resumes it.
+//	})
 //
 // AppleClient contains TeamID, KeyID, ClientID, PrivateKey, Transport, Now and
 // Keys. ParseApplePrivateKey([]byte) loads the ES256 key. ClientSecret(time.Time)

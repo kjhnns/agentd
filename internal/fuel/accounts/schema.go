@@ -82,6 +82,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, round3Schema); err != nil {
 		return err
 	}
+	if err = migrateRound8(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

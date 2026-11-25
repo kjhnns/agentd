@@ -199,13 +199,15 @@ func (l *Lifecycle) authorize(ctx context.Context, accountID, tokenID string) (i
 		}
 		return generation, nil
 	}
-	err := l.store.read.QueryRowContext(ctx, `SELECT coalesce(c.generation, 1)
+	var kind, created string
+	var expires sql.NullString
+	err := l.store.read.QueryRowContext(ctx, `SELECT coalesce(c.generation, 1), t.kind, t.created_at, t.expires_at
 		FROM accounts a JOIN tokens t ON t.account_id = a.id
 		LEFT JOIN account_lifecycle c ON c.account_id = a.id
 		JOIN lifecycle_owner o ON o.id = 1
 		WHERE a.id = ? AND a.status = 'active' AND t.id = ? AND t.revoked_at IS NULL AND o.epoch = ?`,
-		accountID, tokenID, l.epoch).Scan(&generation)
-	if err != nil {
+		accountID, tokenID, l.epoch).Scan(&generation, &kind, &created, &expires)
+	if err != nil || !tokenUnexpired(kind, created, expires, l.store.now()) {
 		return 0, ErrUnauthorized
 	}
 	return generation, nil
@@ -223,6 +225,7 @@ type Lease struct {
 	mu                   sync.Mutex
 	committing, finished bool
 	done                 chan struct{}
+	telegramLink         *telegramIdentity
 }
 
 // Begin rechecks the original token under the account lock.
@@ -252,7 +255,7 @@ func (l *Lifecycle) BeginGeneration(ctx context.Context, accountID, tokenID stri
 	return l.begin(ctx, accountID, tokenID, generation)
 }
 
-func (l *Lifecycle) begin(ctx context.Context, accountID, tokenID string, expected int64) (*Lease, error) {
+func (l *Lifecycle) begin(ctx context.Context, accountID, tokenID string, expected int64, link ...telegramIdentity) (*Lease, error) {
 	release, err := l.owner.retain()
 	if err != nil {
 		return nil, err
@@ -270,8 +273,16 @@ func (l *Lifecycle) begin(ctx context.Context, accountID, tokenID string, expect
 	if err != nil || (expected != 0 && generation != expected) {
 		return nil, ErrUnauthorized
 	}
+	if len(link) != 0 {
+		if err := l.store.checkTelegramLink(ctx, link[0].userID, accountID, link[0].linkedAt); err != nil {
+			return nil, err
+		}
+	}
 	leaseCtx, cancel := context.WithCancel(ctx)
 	lease := &Lease{lifecycle: l, barrier: b, accountID: accountID, tokenID: tokenID, generation: generation, ctx: leaseCtx, cancel: cancel, done: make(chan struct{})}
+	if len(link) != 0 {
+		lease.telegramLink = &link[0]
+	}
 	b.mu.Lock()
 	b.leases[lease] = struct{}{}
 	b.mu.Unlock()
@@ -315,6 +326,11 @@ func (lease *Lease) Commit(fn func(context.Context) error) error {
 	generation, err := lease.lifecycle.authorize(lease.ctx, lease.accountID, lease.tokenID)
 	if err != nil || generation != lease.generation {
 		return ErrUnauthorized
+	}
+	if link := lease.telegramLink; link != nil {
+		if err := lease.lifecycle.store.checkTelegramLink(lease.ctx, link.userID, lease.accountID, link.linkedAt); err != nil {
+			return err
+		}
 	}
 	return fn(context.WithValue(lease.ctx, commitContextKey{}, lease))
 }
