@@ -12,6 +12,24 @@ import (
 	"time"
 )
 
+func openConsumerTest(t *testing.T) *Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fuel.sqlite")
+	s, err := Open(path, WithConsumerSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
 func consumerPtr[T any](v T) *T { return &v }
 
 func TestConsumerMigration(t *testing.T) {
@@ -42,7 +60,7 @@ func TestConsumerMigration(t *testing.T) {
 				}
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				s, err := Open(path)
+				s, err := Open(path, WithConsumerSchema())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -93,7 +111,7 @@ func TestConsumerSourceIdentity(t *testing.T) {
 				{"id cannot change source", consumerPtr("remote"), "api", "first", 1, true},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
-					s, _ := openTest(t)
+					s := openConsumerTest(t)
 					upsert := func(id, source string, sourceID *string, value float64) (string, time.Time, *time.Time, error) {
 						if table == "workouts" {
 							w, err := s.UpsertWorkout(ctx, Workout{ID: id, RecordDate: "2026-11-25", Label: "Run", Kcal: value, Minutes: 30, Source: source, SourceID: sourceID, ButtonID: consumerPtr("run"), CreatedAt: testTime.Add(time.Hour)})
@@ -158,7 +176,7 @@ func TestConsumerSourceIdentity(t *testing.T) {
 
 func TestConsumerListsAndDates(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTest(t)
+	s := openConsumerTest(t)
 	for _, w := range []Weight{
 		{ID: "early", RecordDate: "2026-11-23", Kg: 78, Source: "api", CreatedAt: testTime},
 		{ID: "a", RecordDate: "2026-11-24", Kg: 79, Source: "api", CreatedAt: testTime},
@@ -260,7 +278,7 @@ func TestConsumerButtons(t *testing.T) {
 	ctx := context.Background()
 	for _, hidden := range []bool{false, true} {
 		t.Run(fmt.Sprint(hidden), func(t *testing.T) {
-			s, _ := openTest(t)
+			s := openConsumerTest(t)
 			p := ButtonPreference{Key: "food", PinRank: consumerPtr(0), Hidden: hidden, Label: consumerPtr("Snack"), Scale: consumerPtr(1.5), UpdatedAt: testTime}
 			for i := 0; i < 2; i++ {
 				if err := s.UpsertButton(ctx, p); err != nil {
@@ -291,7 +309,7 @@ func TestConsumerButtons(t *testing.T) {
 	}
 	for _, deleted := range []bool{false, true} {
 		t.Run("workout "+fmt.Sprint(deleted), func(t *testing.T) {
-			s, _ := openTest(t)
+			s := openConsumerTest(t)
 			b := WorkoutButton{ID: "run", Label: "Run", Kcal: 200, Minutes: 20, CreatedAt: testTime}
 			if _, err := s.UpsertWorkoutButton(ctx, b); err != nil {
 				t.Fatal(err)
@@ -328,7 +346,7 @@ func TestConsumerButtons(t *testing.T) {
 
 func TestConsumerValidation(t *testing.T) {
 	ctx := context.Background()
-	s, _ := openTest(t)
+	s := openConsumerTest(t)
 	for _, tt := range []struct {
 		name   string
 		change func(*Workout)
@@ -450,7 +468,7 @@ func TestConsumerUniqueIndexes(t *testing.T) {
 		t.Run(table, func(t *testing.T) {
 			for _, sourceID := range []*string{nil, consumerPtr(""), consumerPtr("remote")} {
 				t.Run(fmt.Sprint(sourceID), func(t *testing.T) {
-					s, _ := openTest(t)
+					s := openConsumerTest(t)
 					for i := 0; i < 2; i++ {
 						_, err := s.db.Exec("INSERT INTO "+table+"(id,source,source_id) VALUES(?,?,?)", fmt.Sprint(i), "import", sourceID)
 						wantErr := i == 1 && sourceID != nil
@@ -468,7 +486,7 @@ func TestConsumerUpdates(t *testing.T) {
 	ctx := context.Background()
 	for _, table := range []string{"workouts", "weights"} {
 		t.Run(table, func(t *testing.T) {
-			s, _ := openTest(t)
+			s := openConsumerTest(t)
 			if table == "workouts" {
 				w := Workout{ID: "first", RecordDate: "2026-11-24", Label: "Run", Source: "import", SourceID: consumerPtr("remote"), CreatedAt: testTime}
 				if _, err := s.UpsertWorkout(ctx, w); err != nil {
@@ -507,6 +525,167 @@ func TestConsumerUpdates(t *testing.T) {
 				w.SourceID = consumerPtr("other")
 				if _, err := s.UpsertWeight(ctx, w); !errors.Is(err, ErrConflict) {
 					t.Fatalf("identity change=%v", err)
+				}
+			}
+		})
+	}
+}
+
+// previousBinaryVersionCheck preserves the schema-6 binary's upper bound.
+func previousBinaryVersionCheck(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version < 0 || version > 6 {
+		return fmt.Errorf("sqlstore: unsupported schema version %d", version)
+	}
+	return nil
+}
+
+func TestConsumerMigrationGate(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		initial int
+		enable  bool
+		want    int
+	}{
+		{"new default", 0, false, 6},
+		{"new enabled", 0, true, 7},
+		{"six default", 6, false, 6},
+		{"six enabled", 6, true, 7},
+		{"seven default", 7, false, 7},
+		{"seven enabled", 7, true, 7},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "fuel.sqlite")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, migration := range migrations[:tt.initial] {
+				if _, err := db.Exec(migration); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version=%d", tt.initial)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				var options []OpenOption
+				if tt.enable && attempt == 0 {
+					options = append(options, WithConsumerSchema())
+				}
+				s, err := Open(path, options...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+				var version int
+				if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != tt.want {
+					t.Fatalf("attempt %d: version=%d err=%v", attempt, version, err)
+				}
+				oldErr := previousBinaryVersionCheck(s.db)
+				if (oldErr == nil) != (tt.want == 6) {
+					t.Fatalf("previous binary: version=%d err=%v", version, oldErr)
+				}
+				for _, trigger := range []struct{ name, sql string }{
+					{"food_export_identity", fmt.Sprintf(`INSERT INTO food_rows(id,source,op_id,record_date,created_at,data) VALUES('food%d','fueld','op%d','2026-11-25','2026-11-25', '{}')`, attempt, attempt)},
+					{"journal_spread", fmt.Sprintf(`INSERT INTO journal(kind,at,payload) VALUES('txn','2026-11-25','{"spread":{"spread_id":"spread%d","created_at":"2026-11-25"}}')`, attempt)},
+				} {
+					var n int
+					if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name=?`, trigger.name).Scan(&n); err != nil || n != 1 {
+						t.Fatalf("trigger %s: count=%d err=%v", trigger.name, n, err)
+					}
+					if _, err := s.db.Exec(trigger.sql); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, table := range []string{"export_objects", "spreads"} {
+					if got := count(t, s, table); got != attempt+1 {
+						t.Fatalf("trigger output %s=%d", table, got)
+					}
+				}
+				ctx := context.Background()
+				err = s.UpsertButton(ctx, ButtonPreference{Key: "pinned", PinRank: consumerPtr(2), UpdatedAt: testTime})
+				if tt.want == 6 {
+					if err != ErrConsumerSchema {
+						t.Fatalf("schema 6 accessor: %v", err)
+					}
+					for _, table := range []string{"buttons", "workout_buttons", "workouts", "weights"} {
+						var n int
+						if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name=?`, table).Scan(&n); err != nil || n != 0 {
+							t.Fatalf("consumer table %s exists: %d %v", table, n, err)
+						}
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					prefs, err := s.ListButtons(ctx)
+					if err != nil || len(prefs) != 1 || prefs[0].PinRank == nil || *prefs[0].PinRank != 2 {
+						t.Fatalf("schema 7 accessor: %+v %v", prefs, err)
+					}
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestConsumerAccessorsRequireSchema(t *testing.T) {
+	ctx := context.Background()
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%t", readOnly), func(t *testing.T) {
+			s, path := openTest(t)
+			if readOnly {
+				var err error
+				s, err = OpenReadOnly(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { s.Close() })
+			}
+			for _, valid := range []bool{false, true} {
+				key, date, at := "", "", time.Time{}
+				if valid {
+					key, date, at = "id", "2026-11-25", testTime
+				}
+				for _, tt := range []struct {
+					name string
+					call func() error
+				}{
+					{"UpsertButton", func() error { return s.UpsertButton(ctx, ButtonPreference{Key: key, UpdatedAt: at}) }},
+					{"ListButtons", func() error { _, err := s.ListButtons(ctx); return err }},
+					{"DeleteButton", func() error { return s.DeleteButton(ctx, key, at) }},
+					{"UpsertWorkoutButton", func() error { _, err := s.UpsertWorkoutButton(ctx, WorkoutButton{ID: key, CreatedAt: at}); return err }},
+					{"ListWorkoutButtons", func() error { _, err := s.ListWorkoutButtons(ctx); return err }},
+					{"DeleteWorkoutButton", func() error { return s.DeleteWorkoutButton(ctx, key, at) }},
+					{"UpsertWorkout", func() error {
+						_, err := s.UpsertWorkout(ctx, Workout{ID: key, RecordDate: date, Source: "api", CreatedAt: at})
+						return err
+					}},
+					{"ListWorkouts", func() error { _, err := s.ListWorkouts(ctx, date, date); return err }},
+					{"WorkoutsOfDate", func() error { _, err := s.WorkoutsOfDate(ctx, date); return err }},
+					{"DeleteWorkout", func() error { return s.DeleteWorkout(ctx, key, at) }},
+					{"UpsertWeight", func() error {
+						_, err := s.UpsertWeight(ctx, Weight{ID: key, RecordDate: date, Kg: 80, Source: "api", CreatedAt: at})
+						return err
+					}},
+					{"ListWeights", func() error { _, err := s.ListWeights(ctx, date, date); return err }},
+					{"NewestWeight", func() error { _, err := s.NewestWeight(ctx, date); return err }},
+					{"DeleteWeight", func() error { return s.DeleteWeight(ctx, key, at) }},
+				} {
+					t.Run(fmt.Sprintf("%s/valid=%t", tt.name, valid), func(t *testing.T) {
+						if err := tt.call(); err != ErrConsumerSchema {
+							t.Fatalf("got %v, want ErrConsumerSchema", err)
+						}
+					})
 				}
 			}
 		})

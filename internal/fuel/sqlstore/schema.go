@@ -156,7 +156,7 @@ CREATE UNIQUE INDEX weights_source_id ON weights(source, source_id) WHERE source
 CREATE INDEX weights_date ON weights(record_date, created_at) WHERE deleted_at IS NULL;
 `}
 
-func (s *Store) migrate(ctx context.Context) error {
+func (s *Store) migrate(ctx context.Context, consumerSchema bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -169,7 +169,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	if version < 0 || version > len(migrations) {
 		return fmt.Errorf("sqlstore: unsupported schema version %d", version)
 	}
-	for i := version; i < len(migrations); i++ {
+	target := 6
+	if consumerSchema {
+		target = len(migrations)
+	}
+	for i := version; i < target; i++ {
 		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
 			return fmt.Errorf("sqlstore: migration %d: %w", i+1, err)
 		}

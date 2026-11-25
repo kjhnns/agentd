@@ -33,9 +33,26 @@ type Store struct {
 	readOnly bool
 }
 
+// OpenOption configures database opening.
+type OpenOption func(*openOptions)
+
+type openOptions struct {
+	consumerSchema bool
+}
+
+// WithConsumerSchema enables migration 7 for consumer data.
+// Upgraded stores remain at schema 7 when reopened without this option.
+func WithConsumerSchema() OpenOption {
+	return func(o *openOptions) { o.consumerSchema = true }
+}
+
 // Open opens a filesystem database, creating its parent directories as 0700
-// and a new database as 0600. It applies all migrations before returning.
-func Open(path string) (*Store, error) {
+// and a new database as 0600. It migrates through schema 6 by default.
+func Open(path string, options ...OpenOption) (*Store, error) {
+	var opts openOptions
+	for _, option := range options {
+		option(&opts)
+	}
 	if path == "" || path == ":memory:" {
 		return nil, errors.New("sqlstore: a filesystem path is required")
 	}
@@ -66,7 +83,7 @@ func Open(path string) (*Store, error) {
 		err = fmt.Errorf("sqlstore: WAL unavailable: %s", mode)
 	}
 	if err == nil {
-		err = s.migrate(ctx)
+		err = s.migrate(ctx, opts.consumerSchema)
 	}
 	if err != nil {
 		db.Close()

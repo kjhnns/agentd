@@ -147,7 +147,7 @@ func TestImportFullHistoryIdempotencyAndDryRun(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("import: %d %s %s", code, out, errOut)
 	}
-	want := map[string]int64{"food_rows": 1, "journal": 3, "operations": 1, "idem": 1, "feed": 2, "coach_events": 1, "records": 4, "export_outbox": 0, "legacy_import_lines": 8, "store_metadata": 0, "import_cursor": 0, "local_events": 0, "local_values": 0, "local_aliases": 0, "export_objects": 1, "spreads": 0, "buttons": 0, "workout_buttons": 0, "workouts": 0, "weights": 0}
+	want := map[string]int64{"food_rows": 1, "journal": 3, "operations": 1, "idem": 1, "feed": 2, "coach_events": 1, "records": 4, "export_outbox": 0, "legacy_import_lines": 8, "store_metadata": 0, "import_cursor": 0, "local_events": 0, "local_values": 0, "local_aliases": 0, "export_objects": 1, "spreads": 0}
 	c := counts(t, db)
 	if len(c) != len(want) {
 		t.Fatalf("unexpected schema tables: %v", c)
@@ -513,6 +513,141 @@ func TestExportLegacyLocalBacklogAndOlderSchema(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(dir, name+".jsonl")); err != nil {
 					t.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+type consumerRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f consumerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCommandsPreserveConsumerSchemaVersions(t *testing.T) {
+	ctx := context.Background()
+	oldClient := variablesClient
+	variablesClient = &http.Client{Transport: consumerRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet {
+			t.Fatalf("unexpected remote write: %s", r.Method)
+		}
+		w := httptest.NewRecorder()
+		switch r.URL.Path {
+		case "/variables":
+			io.WriteString(w, `[{"id":"food","name":"Food log","type":"json"},{"id":"body","name":"Body composition","type":"json"}]`)
+		case "/values":
+			io.WriteString(w, `[]`)
+		default:
+			t.Fatalf("unexpected remote path: %s", r.URL.Path)
+		}
+		return w.Result(), nil
+	})}
+	t.Cleanup(func() { variablesClient = oldClient })
+	t.Setenv("FUEL_TEST_KEY", "test-key")
+	for _, tt := range []struct{ version, tables int }{{6, 16}, {7, 20}} {
+		t.Run(fmt.Sprint(tt.version), func(t *testing.T) {
+			for _, name := range []string{"status", "backup", "restore-check", "compare", "export", "export-legacy", "import", "import-dry-run"} {
+				t.Run(name, func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "fuel.sqlite")
+					var options []sqlstore.OpenOption
+					if tt.version == 7 {
+						options = append(options, sqlstore.WithConsumerSchema())
+					}
+					s, err := sqlstore.Open(path, options...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := s.SetLocalMeta(ctx, "local_initialized", "true"); err != nil {
+						t.Fatal(err)
+					}
+					if tt.version == 7 {
+						at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+						if err := s.UpsertButton(ctx, sqlstore.ButtonPreference{Key: "food", UpdatedAt: at}); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := s.UpsertWorkoutButton(ctx, sqlstore.WorkoutButton{ID: "run", CreatedAt: at}); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := s.UpsertWorkout(ctx, sqlstore.Workout{ID: "run", RecordDate: "2026-11-25", Source: "api", CreatedAt: at}); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := s.UpsertWeight(ctx, sqlstore.Weight{ID: "weight", RecordDate: "2026-11-25", Kg: 80, Source: "api", CreatedAt: at}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := s.Close(); err != nil {
+						t.Fatal(err)
+					}
+					before, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					args := []string{name, "--db", path}
+					switch name {
+					case "backup":
+						args = append(args, "--out", t.TempDir())
+					case "restore-check":
+						args = []string{name, "--backup", path}
+					case "compare":
+						args = append(args, "--variables-url", "http://variables.test", "--key-env", "FUEL_TEST_KEY", "--food-var", "food", "--from", "2026-11-25", "--to", "2026-11-25")
+					case "export", "export-legacy":
+						args = append(args, "--state-dir", t.TempDir())
+					case "import", "import-dry-run":
+						args = importArgs(t.TempDir(), path, "http://variables.test")
+						if name == "import-dry-run" {
+							args = append(args, "--dry-run")
+						}
+					}
+					code, out, diagnostic := command(t, args...)
+					if code != 0 {
+						t.Fatalf("code=%d out=%s err=%s", code, out, diagnostic)
+					}
+					if name != "import" {
+						after, err := os.ReadFile(path)
+						if err != nil || !bytes.Equal(before, after) {
+							t.Fatalf("command changed database: %v", err)
+						}
+					}
+					checkPaths := []string{path}
+					if name == "backup" {
+						checkPaths = append(checkPaths, strings.TrimSuffix(strings.TrimSpace(out), ": integrity_check ok"))
+					}
+					for _, checkPath := range checkPaths {
+						db, err := sql.Open("sqlite", checkPath)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var version int
+						err = db.QueryRow("PRAGMA user_version").Scan(&version)
+						db.Close()
+						if err != nil || version != tt.version {
+							t.Fatalf("version=%d err=%v", version, err)
+						}
+						c := counts(t, checkPath)
+						if len(c) != tt.tables {
+							t.Fatalf("schema %d tables=%v, want %d", tt.version, c, tt.tables)
+						}
+						for _, table := range []string{"buttons", "workout_buttons", "workouts", "weights"} {
+							n, exists := c[table]
+							if exists != (tt.version == 7) || (exists && n != 1) {
+								t.Fatalf("%s count=%d exists=%t", table, n, exists)
+							}
+						}
+					}
+					if name == "status" || name == "restore-check" {
+						if lines := strings.Count(out, "\n"); lines != tt.tables+1 {
+							t.Fatalf("status lines=%d out=%s", lines, out)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestStatusValidation(t *testing.T) {
+	for _, args := range [][]string{{"status"}, {"status", "--db", ""}, {"status", "--db", "missing", "extra"}, {"status", "--unknown"}, {"status", "--db", filepath.Join(t.TempDir(), "missing.db")}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			if code, _, _ := command(t, args...); code != 2 {
+				t.Fatalf("code=%d", code)
 			}
 		})
 	}
