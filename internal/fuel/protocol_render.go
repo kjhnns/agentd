@@ -3,6 +3,7 @@ package fuel
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -188,18 +189,16 @@ func protocolHasIntakeChanges(r ProtocolReceipt) bool {
 
 func protocolConfirmation(r ProtocolReceipt) string {
 	lines := []string{}
-	for _, c := range r.Changes {
-		var name string
+	for i, c := range r.Changes {
+		name := ""
 		if c.After != nil {
-			name = protocolReplyLabel(c.After.Item)
+			name = protocolItemLabel(c.After.Item)
 		} else if c.Before != nil {
-			name = protocolReplyLabel(c.Before.Item)
+			name = protocolItemLabel(c.Before.Item)
 		}
+		line := ""
 		switch c.Kind {
 		case turnproto.AddKind, turnproto.RelogKind:
-			if len(r.Entry.PhotoIDs) > 0 && c.After != nil && !strings.ContainsAny(c.After.Item, "\\\"") {
-				name = strings.Trim(name, "\"")
-			}
 			if c.After == nil {
 				continue
 			}
@@ -207,51 +206,83 @@ func protocolConfirmation(r ProtocolReceipt) string {
 			if c.Kind == turnproto.RelogKind {
 				verb = "Relogged"
 			}
-			if c.Date != "" && c.Date != r.Turn.Date {
-				verb += " for " + c.Date
-			}
 			amount := protocolFoodAmount(*c.After)
 			if amount == "" {
 				amount = "amount unspecified"
 			}
-			lines = append(lines, verb+" "+name+" ("+amount+", "+protocolReplyNumber(c.After.Kcal)+" kcal).")
+			line = verb + " " + name + " (" + amount + ", " + protocolReplyEnergy(c.After.Kcal) + " kcal)"
+			if c.Date != "" && c.Date != r.Turn.Date {
+				line += " for " + protocolDayWords(c.Date, r.Turn.Date)
+			}
 		case turnproto.FixKind:
 			if c.After == nil {
 				continue
 			}
-			if c.Before == nil {
-				lines = append(lines, "Updated "+name+".")
-				continue
+			line = "Updated " + name
+			if c.Before != nil {
+				before, after := *c.Before, *c.After
+				parts := protocolChangeValues(c, r.ReplyMetrics)
+				if protocolFoodAmount(before) != protocolFoodAmount(after) || c.Proportional && before.Kcal != after.Kcal {
+					line = "Changed " + name + " from " + protocolAmountEnergy(before) + " to " + protocolAmountEnergy(after)
+				} else if len(parts) > 0 {
+					line = "Changed " + name
+				} else if len(c.RowIDs) == 0 && protocolSameFood(before, after) {
+					line = "Kept " + name + " unchanged"
+				}
+				if len(parts) > 0 {
+					line += ": " + protocolNaturalList(parts)
+				}
 			}
-			amount := protocolFoodAmount(*c.After)
-			if len(c.RowIDs) == 0 && c.Before != nil && protocolSameFood(*c.Before, *c.After) {
-				lines = append(lines, "Kept "+name+" unchanged.")
-				continue
+			if c.BeforeShare != nil && c.AfterShare != nil && *c.BeforeShare != *c.AfterShare && c.AfterBase != nil && c.Before != nil && protocolFoodAmount(*c.Before) == protocolFoodAmount(*c.After) {
+				line = "Set " + name + "'s serving to " + protocolAmountEnergy(*c.AfterBase)
+				if c.Before != nil {
+					if parts := protocolChangeValues(c, r.ReplyMetrics); len(parts) > 0 {
+						line += ": " + protocolNaturalList(parts)
+					}
+				}
 			}
-			if amount != "" {
-				lines = append(lines, "Changed "+name+" from "+protocolFoodAmount(*c.Before)+" ("+protocolReplyNumber(c.Before.Kcal)+" kcal) to "+amount+" ("+protocolReplyNumber(c.After.Kcal)+" kcal).")
-			} else {
-				lines = append(lines, "Updated "+name+" from "+protocolReplyNumber(c.Before.Kcal)+" kcal to "+protocolReplyNumber(c.After.Kcal)+" kcal.")
+			if parts := protocolChangedPlacement(c); len(parts) > 0 {
+				line += ", " + protocolNaturalList(parts)
 			}
-			lines = append(lines, protocolChangedValues(*c.Before, *c.After)...)
-			if c.BeforeShare != nil && c.AfterShare != nil && *c.BeforeShare != *c.AfterShare {
-				lines = append(lines, "Reset the revision base for "+name+"; share 1 now means "+protocolFoodAmount(*c.AfterBase)+" ("+protocolReplyNumber(c.AfterBase.Kcal)+" kcal).")
+			for _, move := range r.Changes[i+1:] {
+				if move.Kind == turnproto.MoveKind && c.ItemID != "" && (move.PreviousItemID == c.ItemID || move.ItemID == c.ItemID) && move.Date != move.PreviousDate {
+					line += " and moved it to " + protocolDayWords(move.Date, r.Turn.Date)
+					if parts := protocolChangedPlacement(move); len(parts) > 0 {
+						line += ", " + protocolNaturalList(parts)
+					}
+					break
+				}
 			}
-			lines = append(lines, protocolChangedPlacement(c)...)
 		case turnproto.RemoveKind:
-			if c.Before != nil && c.After == nil {
-				lines = append(lines, "Removed "+name+" ("+protocolFoodAmount(*c.Before)+", "+protocolReplyNumber(c.Before.Kcal)+" kcal) from "+c.Date+".")
+			if c.Before == nil || c.After != nil {
+				continue
+			}
+			line = "Removed " + name + " (" + protocolFoodSummary(*c.Before) + ")"
+			if c.Date != "" && c.Date != r.Turn.Date {
+				line += " from " + protocolDayWords(c.Date, r.Turn.Date)
 			}
 		case turnproto.MoveKind:
 			if c.Before == nil || c.After == nil {
 				continue
 			}
-			if c.PreviousDate == "" || c.Date == c.PreviousDate {
-				lines = append(lines, "Kept "+name+" on "+c.Date+"; unchanged.")
-			} else {
-				lines = append(lines, "Moved "+name+" from "+c.PreviousDate+" to "+c.Date+".")
+			combined := false
+			for _, prior := range r.Changes[:i] {
+				combined = combined || prior.Kind == turnproto.FixKind && prior.ItemID != "" && (prior.ItemID == c.PreviousItemID || prior.ItemID == c.ItemID) && c.Date != c.PreviousDate
 			}
-			lines = append(lines, protocolChangedPlacement(c)...)
+			if combined {
+				continue
+			}
+			if c.PreviousDate == "" || c.Date == c.PreviousDate {
+				line = "Kept " + name + " unchanged for " + protocolDayWords(c.Date, r.Turn.Date)
+				if parts := protocolChangedPlacement(c); len(parts) > 0 {
+					line += ", " + protocolNaturalList(parts)
+				}
+			} else {
+				line = "Moved " + name + " to " + protocolDayWords(c.Date, r.Turn.Date)
+				if parts := protocolChangedPlacement(c); len(parts) > 0 {
+					line += ", " + protocolNaturalList(parts)
+				}
+			}
 		case turnproto.SaveDishesKind:
 			if r.Turn.Mode != "later" {
 				continue
@@ -264,11 +295,59 @@ func protocolConfirmation(r ProtocolReceipt) string {
 				if len(sp.Dishes) == 1 {
 					noun = "dish"
 				}
-				lines = append(lines, fmt.Sprintf("Saved %d %s for later.", len(sp.Dishes), noun))
+				line = fmt.Sprintf("Saved %d %s for later", len(sp.Dishes), noun)
 			}
 		}
+		if line != "" {
+			lines = append(lines, line+".")
+		}
 	}
-	return protocolJoinConfirmations(lines)
+	return strings.Join(lines, " ")
+}
+
+// Quote unusual labels as a whole so embedded punctuation stays intact.
+func protocolItemLabel(s string) string {
+	plain := protocolPlainLabel(s)
+	if plain != s || strings.ContainsAny(s, "\"\\<>") || strings.Contains(s, ". ") {
+		return protocolReplyLabel(s)
+	}
+	return plain
+}
+
+func protocolReplyEnergy(kcal float64) string {
+	return strconv.FormatFloat(math.Round(kcal), 'f', 0, 64)
+}
+
+func protocolFoodSummary(f turnproto.Food) string {
+	value := protocolReplyEnergy(f.Kcal) + " kcal"
+	if amount := protocolFoodAmount(f); amount != "" {
+		return amount + ", " + value
+	}
+	return value
+}
+
+func protocolAmountEnergy(f turnproto.Food) string {
+	if amount := protocolFoodAmount(f); amount != "" {
+		return amount + " (" + protocolReplyEnergy(f.Kcal) + " kcal)"
+	}
+	return protocolReplyEnergy(f.Kcal) + " kcal"
+}
+
+func protocolDayWords(date, today string) string {
+	if date == today {
+		return "today"
+	}
+	if date == dateAdd(today, -1) {
+		return "yesterday"
+	}
+	if date == dateAdd(today, 1) {
+		return "tomorrow"
+	}
+	day, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		return "the selected day"
+	}
+	return day.Format("Mon 2 Jan")
 }
 
 func protocolReplyMacros(f turnproto.Food) Macros {
@@ -400,36 +479,6 @@ func (r *protocolReplyRenderer) planBudgetState(date string, state goals.State) 
 	return state
 }
 
-// Join adjacent confirmations without repeating the same verb.
-func protocolJoinConfirmations(lines []string) string {
-	groups := []string{}
-	for i := 0; i < len(lines); {
-		verb, rest, ok := strings.Cut(strings.TrimSuffix(lines[i], "."), " ")
-		if !ok {
-			groups = append(groups, lines[i])
-			i++
-			continue
-		}
-		parts := []string{rest}
-		j := i + 1
-		for j < len(lines) && strings.HasPrefix(lines[j], verb+" ") {
-			parts = append(parts, strings.TrimSuffix(strings.TrimPrefix(lines[j], verb+" "), "."))
-			j++
-		}
-		groups = append(groups, verb+" "+protocolNaturalList(parts))
-		i = j
-	}
-	if len(groups) == 0 {
-		return ""
-	}
-	if len(groups) <= 2 {
-		return strings.Join(groups, ". ") + "."
-	}
-	for i := 1; i < len(groups); i++ {
-		groups[i] = strings.ToLower(groups[i][:1]) + groups[i][1:]
-	}
-	return protocolNaturalList(groups) + "."
-}
 func protocolNaturalList(parts []string) string {
 	if len(parts) < 2 {
 		return strings.Join(parts, "")
@@ -488,8 +537,16 @@ func protocolPlainLabel(s string) string {
 	return plain
 }
 
-// Show changed nutrients even when the portion and energy stay the same.
-func protocolChangedValues(before, after turnproto.Food) []string {
+// Numeric fixes scale their entire nutrient vector from the stored base.
+func protocolChangeValues(c ProtocolChange, metrics map[string]goals.Metric) []string {
+	if c.Proportional || c.Before == nil || c.After == nil {
+		return nil
+	}
+	return protocolChangedValues(*c.Before, *c.After, metrics)
+}
+
+// Report direct changes and suppress values explained by portion scaling.
+func protocolChangedValues(before, after turnproto.Food, metrics ...map[string]goals.Metric) []string {
 	oldValues, newValues := protocolStoredValues(before), protocolStoredValues(after)
 	for key, value := range before.Custom {
 		oldValues[key] = value
@@ -497,25 +554,27 @@ func protocolChangedValues(before, after turnproto.Food) []string {
 	for key, value := range after.Custom {
 		newValues[key] = value
 	}
-	keys := []string{}
 	for key := range oldValues {
+		if _, ok := newValues[key]; !ok {
+			newValues[key] = nil
+		}
+	}
+	keys := []string{}
+	for key := range newValues {
 		keys = append(keys, key)
 	}
-	for key := range newValues {
-		if _, ok := oldValues[key]; !ok {
-			keys = append(keys, key)
-		}
-	}
 	sort.Strings(keys)
-	valueText := func(value *float64) string {
-		if value == nil {
-			return "unknown"
+	scale, portionChanged := 1.0, protocolFoodAmount(before) != protocolFoodAmount(after)
+	if portionChanged {
+		if before.Kind == "drink" && before.VolumeML != nil && after.VolumeML != nil && *before.VolumeML > 0 {
+			scale = *after.VolumeML / *before.VolumeML
+		} else if before.PortionG != nil && after.PortionG != nil && *before.PortionG > 0 {
+			scale = *after.PortionG / *before.PortionG
 		}
-		return strconv.FormatFloat(*value, 'f', -1, 64)
 	}
-	lines := []string{}
+	parts := []string{}
 	if before.Item != after.Item {
-		lines = append(lines, "Renamed "+protocolReplyLabel(before.Item)+" to "+protocolReplyLabel(after.Item)+".")
+		parts = append(parts, "renamed from "+protocolItemLabel(before.Item))
 	}
 	brew := func(f turnproto.Food) string {
 		if f.Levers == nil || f.Levers.BrewMethod == nil {
@@ -524,15 +583,50 @@ func protocolChangedValues(before, after turnproto.Food) []string {
 		return *f.Levers.BrewMethod
 	}
 	if brew(before) != brew(after) {
-		lines = append(lines, protocolReplyLabel(after.Item)+" brew_method: "+brew(before)+" to "+brew(after)+".")
+		parts = append(parts, "brew method "+brew(before)+" to "+brew(after))
 	}
+	labels := map[string]string{"kcal": "energy", "protein_g": "protein", "carbs_g": "carbohydrate", "net_carbs_g": "net carbohydrate", "fat_g": "fat", "sat_fat_g": "saturated fat", "fiber_g": "fibre", "sugar_g": "sugar", "caffeine_mg": "caffeine", "alcohol_g": "alcohol", "psyllium_g": "psyllium", "beta_glucan_g": "beta-glucan", "nuts_g": "tree nuts", "pulses_g": "pulses", "plant_protein_g": "plant protein"}
 	for _, key := range keys {
-		old, new := valueText(oldValues[key]), valueText(newValues[key])
-		if !reflect.DeepEqual(oldValues[key], newValues[key]) {
-			lines = append(lines, protocolReplyLabel(after.Item)+" "+key+": "+old+" to "+new+".")
+		old, next := oldValues[key], newValues[key]
+		if key == "portion_g" || key == "volume_ml" || reflect.DeepEqual(old, next) || portionChanged && key == "kcal" {
+			continue
 		}
+		if portionChanged && old != nil && next != nil {
+			expected := round1(*old * scale)
+			if strings.HasPrefix(key, "x_") {
+				expected = *old * scale
+			}
+			if protocolSameMetric(&expected, next) {
+				continue
+			}
+		}
+		label, unit := labels[key], "g"
+		if key == "kcal" {
+			unit = "kcal"
+		} else if key == "caffeine_mg" {
+			unit = "mg"
+		}
+		if label == "" {
+			label, unit = "custom nutrient", ""
+			if len(metrics) > 0 {
+				if m, ok := metrics[0][key]; ok {
+					label, unit = protocolPlainLabel(m.Label), m.Unit
+				}
+			}
+		}
+		value := func(v *float64) string {
+			if v == nil {
+				return "unknown"
+			}
+			number := protocolReplyNumber(*v)
+			if strings.HasPrefix(key, "x_") {
+				number = strconv.FormatFloat(*v, 'f', -1, 64)
+			}
+			return strings.TrimSpace(number + " " + unit)
+		}
+		parts = append(parts, label+" "+value(old)+" to "+value(next))
 	}
-	return lines
+	return parts
 }
 
 // Preserve every stored numeric value without converting through legacy macros.
@@ -554,18 +648,15 @@ func protocolStoredValues(f turnproto.Food) map[string]*float64 {
 }
 
 func protocolChangedPlacement(c ProtocolChange) []string {
-	lines := []string{}
-	if !reflect.DeepEqual(c.BeforeCount, c.AfterCount) {
-		number := func(p *float64) string {
-			if p == nil {
-				return "unknown"
-			}
-			return strconv.FormatFloat(*p, 'f', -1, 64)
+	parts := []string{}
+	if !reflect.DeepEqual(c.BeforeCount, c.AfterCount) && c.BeforeCount != nil && c.AfterCount != nil {
+		// Amounts already describe the serving change when a weight or volume exists.
+		if c.Before == nil || c.After == nil || protocolFoodAmount(*c.Before) == protocolFoodAmount(*c.After) {
+			parts = append(parts, "count "+protocolReplyNumber(*c.BeforeCount)+" to "+protocolReplyNumber(*c.AfterCount))
 		}
-		lines = append(lines, "Count: "+number(c.BeforeCount)+" to "+number(c.AfterCount)+".")
 	}
-	if c.BeforeAt != nil && c.AfterAt != nil && !c.BeforeAt.Equal(*c.AfterAt) {
-		lines = append(lines, "Date and time: "+c.BeforeAt.Format(time.RFC3339Nano)+" to "+c.AfterAt.Format(time.RFC3339Nano)+".")
+	if c.BeforeAt != nil && c.AfterAt != nil && c.BeforeAt.In(c.AfterAt.Location()).Format("15:04") != c.AfterAt.Format("15:04") {
+		parts = append(parts, "time "+c.BeforeAt.In(c.AfterAt.Location()).Format("15:04")+" to "+c.AfterAt.Format("15:04"))
 	}
-	return lines
+	return parts
 }

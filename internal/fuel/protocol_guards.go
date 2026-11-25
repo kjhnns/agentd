@@ -215,3 +215,86 @@ func protocolInputBucket(r ProtocolExecuteRequest) string {
 	}
 	return r.Context.Turn.EffectiveAt.UTC().Format("2006-01-02T15:04")
 }
+
+// Propose a guarded target without treating model evidence as user consent.
+func protocolGuardProposal(c turnproto.Context, a turnproto.Answer, issues []turnproto.Issue) (turnproto.Answer, turnproto.Context, bool) {
+	if len(issues) != 1 || issues[0].Code != "target_guard" {
+		return a, c, false
+	}
+	index := -1
+	var ref turnproto.ItemRef
+	for i, op := range a.Operations {
+		refs := turnproto.MutationRefs(op)
+		if len(refs) == 0 {
+			continue
+		}
+		if index != -1 || len(refs) != 1 {
+			return a, c, false
+		}
+		if op.Kind != turnproto.FixKind && op.Kind != turnproto.RemoveKind {
+			return a, c, false
+		}
+		index, ref = i, refs[0]
+	}
+	if index < 0 {
+		return a, c, false
+	}
+	it, ok := c.Items[ref.ItemID]
+	if !ok || it.Hidden || it.Version != ref.Version || c.IncompleteDates[it.When.Date] {
+		return a, c, false
+	}
+	candidates := map[string]turnproto.Item{}
+	for _, candidate := range c.Items {
+		if !candidate.Hidden && candidate.When.Date == it.When.Date && turnproto.NameKey(candidate.Food.Item) == turnproto.NameKey(it.Food.Item) {
+			candidates[candidate.ID] = candidate
+		}
+	}
+	path := issues[0].Path
+	if len(candidates) == 1 {
+		if !strings.HasSuffix(path, ".evidence") || a.Operations[index].Kind != turnproto.FixKind || len(c.PhotoIDs) == 0 {
+			return a, c, false
+		}
+	} else {
+		if !strings.HasSuffix(path, ".target.disambiguator") || turnproto.VerifiedTwinPick(it, ref.Disambiguator, c) {
+			return a, c, false
+		}
+		at := func(x turnproto.Item) time.Time {
+			if !x.CreatedAt.IsZero() {
+				return x.CreatedAt
+			}
+			return x.EatenAt
+		}
+		for _, candidate := range candidates {
+			if at(candidate).IsZero() {
+				return a, c, false
+			}
+			if at(candidate).After(at(it)) {
+				it = candidate
+			}
+		}
+		count := 0
+		for _, candidate := range candidates {
+			if at(candidate).Equal(at(it)) {
+				count++
+			}
+		}
+		if count != 1 {
+			return a, c, false
+		}
+	}
+	ref = turnproto.ItemRef{ItemID: it.ID, Version: it.Version}
+	a.Operations = append([]turnproto.Operation(nil), a.Operations...)
+	switch p := a.Operations[index].Payload.(type) {
+	case turnproto.Fix:
+		p.Target = ref
+		a.Operations[index].Payload = p
+	case turnproto.Remove:
+		p.Target = ref
+		a.Operations[index].Payload = p
+	}
+	c.ConfirmationTargets = map[string]string{it.ID: it.Version}
+	if _, errs := turnproto.Validate(a, c); len(errs) > 0 {
+		return a, c, false
+	}
+	return a, c, true
+}

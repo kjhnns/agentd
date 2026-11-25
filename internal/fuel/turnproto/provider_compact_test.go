@@ -8,16 +8,21 @@ import (
 	"testing"
 )
 
-const compactTextGolden = `{"context_id":"cx_0123456789abcdef0123","clinical_topic":false,"operations":[{"op_id":"a","kind":"add","payload":{"when":null,"duplicate":null,"foods":[{"item":"Rice","kind":null,"portion_g":150,"volume_ml":null,"nutrients":[195,4,43,1,0.2,42,1,0,0,0],"custom":null,"details":null}]}}],"reply":null}`
-const compactPhotoGolden = `{"context_id":"cx_0123456789abcdef0123","clinical_topic":false,"operations":[{"op_id":"a","kind":"add","payload":{"when":null,"duplicate":null,"foods":[{"item":"Rice","kind":null,"portion_g":150,"volume_ml":null,"nutrients":[195,4,43,1,0.2,42,1,0,0,0],"custom":null,"details":null},{"item":"Chicken","kind":null,"portion_g":120,"volume_ml":null,"nutrients":[198,37,0,4.3,1.2,0,0,0,0,0],"custom":null,"details":null},{"item":"Broccoli","kind":null,"portion_g":100,"volume_ml":null,"nutrients":[35,2.4,7,0.4,0.1,3.7,3.3,1.4,0,0],"custom":null,"details":null},{"item":"Olive oil","kind":null,"portion_g":10,"volume_ml":null,"nutrients":[90,0,0,10,1.4,0,0,0,0,0],"custom":null,"details":null}]}}],"reply":null}`
+const compactTextGolden = `{"context_id":"cx_0123456789abcdef0123","clinical_topic":false,"operations":[{"op_id":"a","kind":"add","payload":{"when":null,"duplicate":null,"foods":[{"item":"Rice","kind":null,"portion_g":150,"volume_ml":null,"nutrients":[195,4,43,1,0.2,42,1,0,0,0],"custom":null,"details":null,"l":[0,0,0,0,4,null]}]}}],"reply":null}`
+const compactPhotoGolden = `{"context_id":"cx_0123456789abcdef0123","clinical_topic":false,"operations":[{"op_id":"a","kind":"add","payload":{"when":null,"duplicate":null,"foods":[{"item":"Rice","kind":null,"portion_g":150,"volume_ml":null,"nutrients":[195,4,43,1,0.2,42,1,0,0,0],"custom":null,"details":null,"l":[0,0,0,0,4,null]},{"item":"Chicken","kind":null,"portion_g":120,"volume_ml":null,"nutrients":[198,37,0,4.3,1.2,0,0,0,0,0],"custom":null,"details":null,"l":0},{"item":"Broccoli","kind":null,"portion_g":100,"volume_ml":null,"nutrients":[35,2.4,7,0.4,0.1,3.7,3.3,1.4,0,0],"custom":null,"details":null,"l":[0,0,0,0,2.4,null]},{"item":"Olive oil","kind":null,"portion_g":10,"volume_ml":null,"nutrients":[90,0,0,10,1.4,0,0,0,0,0],"custom":null,"details":null,"l":0}]}}],"reply":null}`
 const compactFixGolden = `{"context_id":"cx_0123456789abcdef0123","clinical_topic":false,"operations":[{"op_id":"f","kind":"fix","payload":{"target":{"item_id":"it_0123456789abcdef0123","version":"v0123456789abcdef","disambiguator":null},"change":{"form":"share","value":1.5,"revised":null},"evidence":null}}],"reply":null}`
 
 func TestCompact3GoldenSizes(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw  string
 		max, foods int
-	}{{"text", compactTextGolden, 330, 1}, {"photo", compactPhotoGolden, 1300, 4}, {"fix", compactFixGolden, 300, 0}} {
+	}{{"text", compactTextGolden, 328, 1}, {"photo", compactPhotoGolden, 776, 4}, {"fix", compactFixGolden, 300, 0}} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := map[string]int{"text": 299, "photo": 706, "fix": len(compactFixGolden)}[tc.name]
+			t.Logf("before=%d after=%d bytes", before, len(tc.raw))
+			if len(tc.raw)*10 > before*11 {
+				t.Fatal("growth exceeds ten percent")
+			}
 			if len(tc.raw) > tc.max {
 				t.Fatalf("%d bytes exceeds %d", len(tc.raw), tc.max)
 			}
@@ -74,7 +79,7 @@ func TestCompact3Rules(t *testing.T) {
 		edit func(fields)
 		ok   bool
 	}{
-		{"defaults", func(fields) {}, true},
+		{"defaults", func(f fields) { f["l"] = nil }, true},
 		{"short nutrients", func(f fields) { f["nutrients"] = []any{1} }, false},
 		{"long nutrients", func(f fields) { f["nutrients"] = append(f["nutrients"].([]any), nil) }, false},
 		{"null required macro", func(f fields) { f["nutrients"].([]any)[0] = nil }, false},

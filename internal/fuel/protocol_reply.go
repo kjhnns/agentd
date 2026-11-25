@@ -336,6 +336,9 @@ func (r *protocolReplyRenderer) question(template string) string {
 				}
 				labels = append(labels, label)
 			}
+			if len(labels) < 2 {
+				return "Please identify the item and the change you want."
+			}
 			if len(labels) > 0 {
 				line += " " + strings.Join(labels, "; ") + "."
 			}

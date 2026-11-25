@@ -238,3 +238,16 @@ func targetValueSet(d *Disambiguator, c Context) bool {
 	}
 	return false
 }
+
+// VerifiedTwinPick checks only structural evidence against every candidate.
+func VerifiedTwinPick(it Item, d *Disambiguator, c Context) bool {
+	if d == nil || d.Kind == "order" {
+		return false
+	}
+	for _, candidate := range c.Items {
+		if !candidate.Hidden && candidate.When.Date == it.When.Date && NameKey(candidate.Food.Item) == NameKey(it.Food.Item) && checkTwin(candidate, d, c) == nil {
+			return true
+		}
+	}
+	return false
+}

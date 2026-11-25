@@ -335,12 +335,9 @@ func TestProtocolRound19ChangedValues(t *testing.T) {
 			var after turnproto.Food
 			_ = json.Unmarshal(data, &after)
 			got := strings.Join(protocolChangedValues(base, after), " ")
-			want := key
-			if key == "item" {
-				want = "Renamed"
-			}
-			if key == "custom" {
-				want = "x_test: 0.101 to 0.102"
+			want := map[string]string{"portion_g": "", "volume_ml": "", "kcal": "energy", "protein_g": "protein", "carbs_g": "carbohydrate", "net_carbs_g": "net carbohydrate", "fat_g": "fat", "sat_fat_g": "saturated fat", "fiber_g": "fibre", "sugar_g": "sugar", "caffeine_mg": "caffeine", "alcohol_g": "alcohol", "custom": "custom nutrient 0.101 to 0.102", "item": "renamed from Food"}[key]
+			if want == "" && got != "" {
+				t.Fatalf("amount repeated as a nutrient: %s", got)
 			}
 			if !strings.Contains(got, want) {
 				t.Fatalf("missing %s: %s", key, got)
@@ -352,8 +349,8 @@ func TestProtocolRound19ChangedValues(t *testing.T) {
 		change ProtocolChange
 		want   string
 	}{
-		{"count", ProtocolChange{BeforeCount: gp(1.0), AfterCount: gp(2.0)}, "Count: 1 to 2"},
-		{"time", ProtocolChange{BeforeAt: gp(time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)), AfterAt: gp(time.Date(2026, 11, 26, 13, 0, 0, 0, time.UTC))}, "2026-11-25T12:00:00Z to 2026-11-26T13:00:00Z"},
+		{"count", ProtocolChange{BeforeCount: gp(1.0), AfterCount: gp(2.0)}, "count 1 to 2"},
+		{"time", ProtocolChange{BeforeAt: gp(time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)), AfterAt: gp(time.Date(2026, 11, 26, 13, 0, 0, 0, time.UTC))}, "time 12:00 to 13:00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := strings.Join(protocolChangedPlacement(tc.change), " "); !strings.Contains(got, tc.want) {
@@ -403,7 +400,7 @@ func TestProtocolRound19InstructionsMatchSchema(t *testing.T) {
 			}
 			walk(root)
 			// These names describe supplied context, not answer fields.
-			for _, name := range []string{"fuel.turn.answer/1", "clock_time", "entry_id", "newest_entry", "unknown_items", "unresolved_reason", "staple_key"} {
+			for _, name := range []string{"fuel.turn.answer/1", "clock_time", "entry_id", "newest_entry", "unknown_items", "unresolved_reason", "staple_key", "lever_settings", "psyllium_g", "beta_glucan_g", "nuts_g", "pulses_g", "plant_protein_g", "brew_method"} {
 				names[name] = true
 			}
 			for _, name := range strings.Split(turnproto.NutrientOrder, ", ") {
@@ -479,7 +476,7 @@ func TestProtocolRound19StoredCorrectionSummary(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := strings.Join(textBlocks(out.Log.Blocks), " ")
-			want := map[string]string{"sugar zero": "sugar_g: 10 to 0", "sugar known": "sugar_g: unknown to 0", "custom precision": "x_nuts: 0.1234567890123 to 0.1234567890124", "rename": `Renamed "Nuts" to "Walnuts"`, "move time": "13:45:00"}[kind]
+			want := map[string]string{"sugar zero": "sugar 10 g to 0 g", "sugar known": "sugar unknown to 0 g", "custom precision": "Nuts 0.1234567890123 g to 0.1234567890124 g", "rename": `Changed Walnuts: renamed from Nuts`, "move time": "13:45"}[kind]
 			if !strings.Contains(got, want) {
 				t.Fatalf("stored summary missing %q: %s", want, got)
 			}

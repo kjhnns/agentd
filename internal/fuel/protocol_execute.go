@@ -88,6 +88,7 @@ type ProtocolResult struct {
 // Operation references in reply use local op_id; changes resolves stored IDs.
 // This receipt confirms local commit only. It makes no remote export claim.
 type ProtocolReceipt struct {
+	ReplyMetrics   map[string]goals.Metric      `json:"reply_metrics,omitempty"`
 	RevertBindings []protocolItemBinding        `json:"revert_bindings,omitempty"`
 	Confirm        *ProtocolConfirmBlock        `json:"confirm,omitempty"`
 	FixedReply     string                       `json:"fixed_reply,omitempty"`
@@ -124,6 +125,7 @@ type ProtocolDayTotals struct {
 	After  ProtocolTotals `json:"after"`
 }
 type ProtocolChange struct {
+	Proportional   bool            `json:"proportional,omitempty"`
 	BeforeBase     *turnproto.Food `json:"before_base,omitempty"`
 	AfterBase      *turnproto.Food `json:"after_base,omitempty"`
 	BeforeShare    *float64        `json:"before_share,omitempty"`
@@ -450,6 +452,12 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 				}
 			}
 			if len(issues) > 0 {
+				if proposed, context, ok := protocolGuardProposal(vc, answer, issues); ok {
+					answer, vc = proposed, context
+					normalized, issues = turnproto.Validate(answer, vc)
+				}
+			}
+			if len(issues) > 0 {
 				if guarded, ok := protocolGuardAnswer(vc, answer, issues); ok {
 					answer = guarded
 					normalized, issues = turnproto.Validate(answer, vc)
@@ -507,6 +515,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 				return errors.New("protocol: fresh clarification cannot be simulated")
 			}
 			built = fresh
+			vc = current
 			lastWrite, err = s.local.db.LocalMeta(ctx, "last_write")
 			if err != nil {
 				return err
@@ -517,7 +526,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			return er
 		}
 		receipt.StoredAnswer, _ = json.Marshal(answer)
-		if protocolNeedsConfirmation(answer, vc, e.newestEntry(), built.Context.Turn.Date) || duplicate && protocolHasIntakeChanges(receipt) {
+		if len(vc.ConfirmationTargets) > 0 || protocolNeedsConfirmation(answer, vc, e.newestEntry(), built.Context.Turn.Date) || duplicate && protocolHasIntakeChanges(receipt) {
 			pending, err := e.makePending(ctx, req, commit, receipt, journal, answer, vc, built.ItemKeys)
 			if err != nil {
 				return err
@@ -666,7 +675,7 @@ func protocolContextItem(it ProtocolItem, loc *time.Location) turnproto.Item {
 	} else if b.Kcal > 0 {
 		share = f.Kcal / b.Kcal
 	}
-	out := turnproto.Item{EntryID: it.EntryID, EatenAt: it.EatenAt, ID: it.ItemID, Version: it.Version, When: turnproto.When{Date: it.RecordDate, Time: &clock}, Base: b, Food: f, Share: share, FuelOwned: it.Source == "fuel", PhotoIDs: it.PhotoIDs, CanMove: true, CanRemove: true, AllowedForms: []string{"share", "portion_g", "volume_ml", "portion_g_delta", "volume_ml_delta", "count_delta"}}
+	out := turnproto.Item{CreatedAt: it.CreatedAt, EntryID: it.EntryID, EatenAt: it.EatenAt, ID: it.ItemID, Version: it.Version, When: turnproto.When{Date: it.RecordDate, Time: &clock}, Base: b, Food: f, Share: share, FuelOwned: it.Source == "fuel", PhotoIDs: it.PhotoIDs, CanMove: true, CanRemove: true, AllowedForms: []string{"share", "portion_g", "volume_ml", "portion_g_delta", "volume_ml_delta", "count_delta"}}
 	if it.Unit != nil && it.UnitCount != nil {
 		var u turnproto.Unit
 		_ = protocolCopyJSON(it.Unit, &u)
@@ -682,6 +691,14 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		return turnproto.Context{}, err
 	}
 	v := turnproto.Context{IncompleteDates: map[string]bool{}, ID: c.Turn.ContextID, Profile: turnproto.Minimum, Mode: c.Turn.Mode, Today: accountDate(c.Turn.ReceivedAt, loc), Message: strings.TrimSpace(c.Message.Text + " " + c.Message.Transcript), GoalsRevision: c.Goals.Revision, Metrics: map[string]turnproto.Metric{}, Items: map[string]turnproto.Item{}, Recent: map[string]turnproto.Source{}, Plans: map[string]turnproto.FrozenPlan{}, Staples: map[string]turnproto.Staple{}, Dates: map[string]turnproto.DateContext{}}
+	if cfg := c.Goals.LeverSettings; cfg != nil {
+		if cfg.CoffeeDefault != nil {
+			v.CoffeeDefaultBrew = *cfg.CoffeeDefault
+		}
+		if cfg.Estimator != nil {
+			v.PulsesDryToCooked = cfg.Estimator.PulsesDryToCooked
+		}
+	}
 	if c.PendingQuestion != nil {
 		v.PendingQuestionID = c.PendingQuestion.ID
 	}
@@ -992,6 +1009,10 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 		}
 	}
 	receipt := ProtocolReceipt{Turn: c.Turn, Schema: "fuel.turn.receipt/1", TurnID: t.ID, ContextID: c.Turn.ContextID, Changes: []ProtocolChange{}, Days: map[string]ProtocolDayTotals{}, Plans: []ProtocolPlanReceipt{}, Spreads: []Spread{}, Ask: []turnproto.Ask{}, Checks: r.Checks}
+	receipt.ReplyMetrics = map[string]goals.Metric{}
+	for _, m := range c.Goals.Metrics {
+		receipt.ReplyMetrics[m.ID] = goals.Metric{ID: m.ID, Label: m.Label, Unit: m.Unit}
+	}
 	receipt.ChoiceLabels = map[string]string{}
 	for _, day := range c.Days.Items {
 		for _, it := range day.Items {
@@ -1135,15 +1156,14 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			if intent.Kind == turnproto.RelogKind {
 				mi.StapleKey = nil
 			}
-			// The protocol assumes the photographed serving was eaten unless corrected.
-			items := s.buildItems(&ModelOutput{Items: []ModelItem{mi}}, localEntry)
-			it := items[0]
-			if intent.Kind == turnproto.RelogKind {
-				var data map[string]any
-				if err := protocolCopyJSON(ni.Item.Food, &data); err != nil {
-					return fail(err)
-				}
-				it = Item{SpreadItem: mi.spread, ID: newID("it_"), EntryID: entry.ID, Date: localEntry.Date, Name: mi.Item, PortionG: mi.PortionG, Basis: mi.PortionBasis, Kind: mi.Kind, Orig: macrosFromData(data), EatenAt: localEntry.EatenAt, levers: mi.Levers.vals(), brew: mi.Levers.brew()}
+			// Store the normalized simulation without legacy name-based estimation.
+			var data map[string]any
+			if err := protocolCopyJSON(ni.Item.Food, &data); err != nil {
+				return fail(err)
+			}
+			it := Item{SpreadItem: mi.spread, ID: newID("it_"), EntryID: entry.ID, Date: localEntry.Date, Name: mi.Item, PortionG: mi.PortionG, Basis: mi.PortionBasis, Kind: mi.Kind, Orig: macrosFromData(data), EatenAt: localEntry.EatenAt, levers: mi.Levers.vals(), brew: mi.Levers.brew()}
+			if mi.StapleKey != nil {
+				it.StapleKey = *mi.StapleKey
 			}
 			it.ItemMetrics = protocolFoodMetrics(ni.Item.Food)
 			if err := it.ItemMetrics.validate(ni.Item.Food.CarbsG); err != nil {
@@ -1212,6 +1232,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			var op *Op
 			switch intent.Kind {
 			case turnproto.FixKind:
+				change.Proportional = m.Change.Form != "revised"
 				if err := protocolRejectUnstoredMetrics(m.After.Food, m.Change.Form); err != nil {
 					return fail(err)
 				}

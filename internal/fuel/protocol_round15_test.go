@@ -271,7 +271,7 @@ func TestProtocolRound15QuestionWording(t *testing.T) {
 			text := liveText(replyRender(t, *got.Receipt, replySnapshot(t, h, *got.Receipt)).Log.Blocks)
 			switch kind {
 			case "twins":
-				if len(got.Receipt.Ask) != 1 || strings.Count(text, "Rice") != 2 || !strings.Contains(text, "100 g") || !strings.Contains(text, "at ") {
+				if got.Receipt.Confirm == nil || got.Receipt.Confirm.Question != "Remove Rice (100 g) logged at 12:01?" {
 					t.Fatal(text)
 				}
 			case "week":

@@ -148,7 +148,7 @@ func TestProtocolRound20RevisionBase(t *testing.T) {
 			}, &calls)
 			result := executorRun(t, e, executorRequest(h, "revision", "restated"))
 			summary := protocolConfirmation(*result.Receipt)
-			if strings.Contains(summary, "revision base") != (share != 1) {
+			if strings.Contains(summary, "serving to") != (share != 1) {
 				t.Fatal(summary)
 			}
 		})

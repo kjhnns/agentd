@@ -267,27 +267,46 @@ func (e *ProtocolExecutor) wasReverted(ctx context.Context, id string) (bool, er
 }
 
 func protocolRevertSummary(r ProtocolReceipt) string {
-	lines := []string{"Reverted the changes from this turn."}
+	lines := []string{}
+	roots := map[string]string{}
+	seen := map[string]bool{}
 	for _, c := range r.Changes {
 		if len(c.RowIDs) == 0 {
 			continue
 		}
+		root := c.ItemID
+		if c.PreviousItemID != "" {
+			root = c.PreviousItemID
+		}
+		if original := roots[root]; original != "" {
+			root = original
+		}
+		if root != "" {
+			roots[c.ItemID] = root
+			if seen[root] {
+				continue
+			}
+			seen[root] = true
+		}
 		if c.Before != nil {
-			line := "Restored " + protocolReplyLabel(c.Before.Item) + " to " + protocolFoodAmount(*c.Before) + " (" + protocolReplyNumber(c.Before.Kcal) + " kcal)"
+			line := "Restored " + protocolItemLabel(c.Before.Item) + " to " + protocolAmountEnergy(*c.Before)
 			date := c.Date
 			if c.PreviousDate != "" {
 				date = c.PreviousDate
 			}
 			if date != "" {
-				line += " on " + date
+				line += " for " + protocolDayWords(date, r.Turn.Date)
 			}
 			lines = append(lines, line+".")
 		} else if c.After != nil {
-			lines = append(lines, "Removed "+protocolReplyLabel(c.After.Item)+" ("+protocolFoodAmount(*c.After)+").")
+			lines = append(lines, "Removed "+protocolItemLabel(c.After.Item)+" ("+protocolFoodAmount(*c.After)+").")
 		}
 		if c.PlanID != "" && c.Kind == "relog" {
-			lines = append(lines, "The plan is available again.")
+			lines[len(lines)-1] = strings.TrimSuffix(lines[len(lines)-1], ".") + "; the plan is available again."
 		}
+	}
+	if len(lines) == 0 {
+		return "Reverted the changes from this turn."
 	}
 	return strings.Join(lines, " ")
 }

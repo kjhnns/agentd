@@ -276,9 +276,13 @@ func (e Issue) Error() string { return e.Path + ": " + e.Code + ": " + e.Message
 // Candidate construction, natural-language evidence and target evaluation
 // belong to the caller. Absent authorization fails closed.
 type Context struct {
-	PendingQuestionID  string
-	ProposedOperations []Operation
-	CurrentOperationID string
+	// ConfirmationTargets permits simulation only for a code-owned pending action.
+	ConfirmationTargets map[string]string
+	CoffeeDefaultBrew   string
+	PulsesDryToCooked   float64
+	PendingQuestionID   string
+	ProposedOperations  []Operation
+	CurrentOperationID  string
 
 	IncompleteDates map[string]bool
 	ID              string
@@ -328,6 +332,7 @@ type Association struct {
 	Count    float64
 }
 type Item struct {
+	CreatedAt    time.Time
 	EntryID      string
 	EatenAt      time.Time
 	ID           string

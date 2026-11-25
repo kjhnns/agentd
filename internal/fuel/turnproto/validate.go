@@ -108,7 +108,7 @@ func selected(r ItemRef, c Context, group bool) (Item, error) {
 	if strings.TrimSpace(c.Message) == "" && len(c.PhotoIDs) == 0 {
 		return Item{}, issue("target", "target_guard", "stored items need user text")
 	}
-	if err := checkTwin(it, r.Disambiguator, c); err != nil {
+	if err := checkTwin(it, r.Disambiguator, c); err != nil && c.ConfirmationTargets[it.ID] != it.Version {
 		return Item{}, err
 	}
 	return it, nil
@@ -187,7 +187,7 @@ func validateSequence(n *Normalized) []Issue {
 				for _, id := range p.Evidence.PhotoIDs {
 					current = current || contains(c.PhotoIDs, id)
 				}
-				if !current {
+				if !current && c.ConfirmationTargets[p.Target.ItemID] != p.Target.Version {
 					return fail(o.OpID, issue("evidence", "target_guard", "correction needs the current photo as evidence"))
 				}
 			}

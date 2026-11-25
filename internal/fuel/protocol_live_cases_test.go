@@ -217,12 +217,12 @@ func TestProtocolLiveWording(t *testing.T) {
 			text := liveText(out.Log.Blocks)
 			switch tc {
 			case "photo":
-				want := "Logged roast chicken (240 g, 576 kcal), roasted lemon (20 g, 6 kcal) and roasting oil (3 g, 27 kcal)."
+				want := "Logged roast chicken (240 g, 576 kcal). Logged roasted lemon (20 g, 6 kcal). Logged roasting oil (3 g, 27 kcal)."
 				if text != want {
 					t.Fatalf("%q != %q", text, want)
 				}
 			case "mixed":
-				if strings.Contains(text, "Saved") || strings.Count(text, ".") > 2 || !strings.Contains(text, " and ") {
+				if strings.Contains(text, "Saved") || strings.Count(text, ".") != 3 {
 					t.Fatal(text)
 				}
 			case "later":

@@ -215,16 +215,23 @@ type ProtocolMetric struct {
 	Active bool `json:"active"`
 }
 
+type ProtocolLeverSettings struct {
+	Estimator     *EstimatorCfg `json:"estimator,omitempty"`
+	CoffeeDefault *string       `json:"coffee_default_brew_method,omitempty"`
+}
+
 type ProtocolGoalsData struct {
-	Ineligible  bool
-	SafetyFacts *goals.Facts
-	Metrics     []ProtocolMetric
-	Raw         []byte
-	Revision    string
-	Inputs      ProtocolCollection[ProtocolGoalInput]
-	Legacy      *ProtocolLegacyGoals
+	LeverSettings *ProtocolLeverSettings
+	Ineligible    bool
+	SafetyFacts   *goals.Facts
+	Metrics       []ProtocolMetric
+	Raw           []byte
+	Revision      string
+	Inputs        ProtocolCollection[ProtocolGoalInput]
+	Legacy        *ProtocolLegacyGoals
 }
 type ProtocolGoals struct {
+	LeverSettings *ProtocolLeverSettings                `json:"lever_settings,omitempty"`
 	Metrics       []ProtocolMetric                      `json:"metrics"`
 	Revision      string                                `json:"revision"`
 	Document      *goals.Doc                            `json:"document"`
@@ -376,7 +383,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 	if err != nil {
 		return out, fmt.Errorf("protocol goals: %w", err)
 	}
-	c.Goals = ProtocolGoals{Revision: gd.Revision, Inputs: gd.Inputs, Metrics: gd.Metrics}
+	c.Goals = ProtocolGoals{LeverSettings: gd.LeverSettings, Revision: gd.Revision, Inputs: gd.Inputs, Metrics: gd.Metrics}
 	if len(gd.Raw) == 0 {
 		c.Goals.RequiresSetup = true
 		if gd.Legacy != nil {
@@ -1103,6 +1110,12 @@ func (r *ProtocolServiceReader) protocolLegacySnapshot(date string) (Snapshot, e
 func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) (ProtocolGoalsData, error) {
 	s := r.Service
 	out := ProtocolGoalsData{Inputs: protocolCollection([]ProtocolGoalInput{})}
+	if targets, err := r.protocolTargets(); err == nil && targets != nil && targets.V2 != nil {
+		cfg := targets.V2.Levers
+		if cfg.Estimator != nil || cfg.CoffeeDefaultBrew != nil {
+			out.LeverSettings = &ProtocolLeverSettings{Estimator: cfg.Estimator, CoffeeDefault: cfg.CoffeeDefaultBrew}
+		}
+	}
 	if !s.o.Consumer {
 		s.stateMu.RLock()
 		snap, err := r.protocolLegacySnapshot(date)

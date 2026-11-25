@@ -129,7 +129,7 @@ func TestProtocolReplyQuestionPredicates(t *testing.T) {
 				if strings.Contains(text, "99999") {
 					t.Fatal("used model choice label")
 				}
-				if match && template == "choose_item" && !strings.Contains(text, "\"Rice\" (100 g)") {
+				if match && template == "choose_item" && text != "Please identify the item and the change you want." {
 					t.Fatal(text)
 				}
 			})
@@ -172,7 +172,7 @@ func TestProtocolReplyMalformedParts(t *testing.T) {
 			f := executorFood("Rice")
 			r.Changes = []ProtocolChange{{Kind: turnproto.AddKind, Date: r.Entry.Date, After: &f}}
 			out := replyRender(t, r, s)
-			if out.Log.Blocks[0].Text != "Logged \"Rice\" (100 g, 100 kcal)." {
+			if out.Log.Blocks[0].Text != "Logged Rice (100 g, 100 kcal)." {
 				t.Fatal("optional fault lost confirmation")
 			}
 		})

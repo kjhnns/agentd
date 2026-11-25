@@ -84,6 +84,9 @@ func protocolProviderContext(_ ProtocolContextRequest, c ProtocolContext) ([]byt
 		history = append(history, map[string]any{"entry_id": h.EntryID, "role": h.Role, "text": text, "truncated": truncated})
 	}
 	goals := map[string]any{"requires_setup": c.Goals.RequiresSetup}
+	if c.Goals.LeverSettings != nil {
+		goals["lever_settings"] = c.Goals.LeverSettings
+	}
 	if len(c.Goals.Metrics) > 0 {
 		goals["metrics"] = c.Goals.Metrics
 	}

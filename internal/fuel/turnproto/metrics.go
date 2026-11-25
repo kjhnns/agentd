@@ -104,6 +104,7 @@ func normalizedFood(in Food, c Context) (Food, error) {
 		}
 		label = scaleFood(label, factor)
 		f.Nutrients = label.Nutrients
+		f.Kind = label.Kind
 		for id := range f.Custom {
 			if value, ok := label.Custom[id]; ok && value != nil {
 				f.Custom[id] = value
@@ -134,9 +135,13 @@ func normalizedFood(in Food, c Context) (Food, error) {
 	if f.ScaleG != nil && (f.PortionG == nil || *f.PortionG > *f.ScaleG) {
 		return Food{}, issue("scale_g", "scale", "edible portion exceeds or omits the scale reading")
 	}
+	normalizeLevers(&f, c)
 	f = scaleFood(f, 1)
 	if f.ScaleG != nil {
 		f.ScaleG = ptr(round(*f.ScaleG))
+	}
+	if f.VolumeML != nil && *f.VolumeML <= 0 {
+		return Food{}, issue("volume_ml", "rounding", "known volume must round to a positive amount; use null for absent volume")
 	}
 	if f.PortionG != nil && *f.PortionG <= 0 {
 		return Food{}, issue("portion_g", "rounding", "portion rounds to zero")
@@ -155,6 +160,9 @@ func foodBounds(f Food, c Context, activeOnly bool) error {
 		if !bound(v, 0, 300) {
 			return issue("nutrients", "bounds", "nutrient grams out of bounds")
 		}
+	}
+	if f.SugarG != nil && *f.SugarG > f.CarbsG {
+		return issue("sugar_g", "bounds", "sugar cannot exceed total carbohydrate")
 	}
 	for _, v := range []*float64{f.NetCarbsG, f.FiberG, f.SugarG, f.AlcoholG} {
 		if v != nil && !bound(*v, 0, 300) {
@@ -341,4 +349,34 @@ func cleanName(name, assumption string) (string, string) {
 		assumption = strings.TrimSpace(string(detail))
 	}
 	return name, assumption
+}
+
+// Apply legacy lever checks before storage without inspecting the item name.
+func normalizeLevers(f *Food, c Context) {
+	l := f.Levers
+	if l == nil {
+		return
+	}
+	if f.PortionG != nil {
+		for _, p := range []**float64{&l.PsylliumG, &l.NutsG} {
+			if *p != nil && **p > *f.PortionG*1.05 {
+				*p = nil
+			}
+		}
+		if l.PulsesG != nil && *l.PulsesG > *f.PortionG*math.Max(1.05, c.PulsesDryToCooked*1.1) {
+			l.PulsesG = nil
+		}
+	}
+	if l.BetaGlucanG != nil && f.FiberG != nil && *l.BetaGlucanG > *f.FiberG+.5 {
+		l.BetaGlucanG = nil
+	}
+	if l.PlantProteinG != nil && *l.PlantProteinG > f.ProteinG+.5 {
+		l.PlantProteinG = nil
+	}
+	if f.Kind != "drink" {
+		l.BrewMethod = nil
+	} else if l.BrewMethod != nil && *l.BrewMethod == "unknown" && c.CoffeeDefaultBrew != "" {
+		method := c.CoffeeDefaultBrew
+		l.BrewMethod = &method
+	}
 }

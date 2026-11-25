@@ -622,18 +622,18 @@ func TestProtocolRound18ChangedValues(t *testing.T) {
 			switch kind {
 			case "protein":
 				after.ProteinG = before.ProteinG + 10
-				expected = "protein_g:"
+				expected = "protein 10 g to 20 g"
 			case "custom":
 				before.Custom = map[string]*float64{"x_nuts_g": protocolFloat(10)}
 				after.Custom = map[string]*float64{"x_nuts_g": protocolFloat(20)}
-				expected = "x_nuts_g: 10 to 20"
+				expected = "custom nutrient 10 to 20"
 			case "name":
 				after.Item = "Beans"
-				expected = "Renamed"
+				expected = "renamed from Rice"
 			case "unknown":
 				before.FiberG = nil
 				after.FiberG = protocolFloat(10)
-				expected = "fiber_g: unknown to 10"
+				expected = "fibre unknown to 10 g"
 			}
 			reply := protocolConfirmation(ProtocolReceipt{Changes: []ProtocolChange{{Kind: turnproto.FixKind, Before: &before, After: &after, RowIDs: []string{"row"}}}})
 			if !strings.Contains(reply, expected) {

@@ -321,6 +321,47 @@ Ranking, a pure function `RankButtons(uses, prefs, now, limit)`:
   background of another photo of the same message.
 - No prompt names a person. The model gets the goals of the account as data.
 
+### C5.1 Compact/3 food turns
+
+With `turn_protocol_optimized = true`, food answers use compact/3. The model reads
+language and supplies structured operations; code never infers nutrients or levers
+from item names. The legacy path keeps its existing behaviour.
+
+- A food has `item`, `kind`, `portion_g`, `volume_ml`, `nutrients`, `custom`,
+  `details`, and `l`. An add groups foods sharing `when` and `duplicate` in `foods`.
+- Nutrient columns are kcal, protein_g, carbs_g, fat_g, sat_fat_g, net_carbs_g,
+  fiber_g, sugar_g, caffeine_mg, alcohol_g. The first five are numbers; the others
+  allow null for unknown. Zero is valid for food, drink and supplement alike.
+  Volume does not require grams; a supplied volume must round to a positive
+  tenth of a millilitre, otherwise a named issue requests repair. Use null for
+  absent volume. Sugar cannot exceed total carbohydrate.
+- `l` is null when all legacy levers are unknown, `0` for five known zero
+  amounts and no brew method, otherwise six columns:
+  psyllium_g, beta_glucan_g, nuts_g, pulses_g, plant_protein_g, brew_method.
+  The five amounts allow numbers or null. Known absence is zero. Brew method is
+  filtered, unfiltered, espresso, instant, unknown, or null for noncoffee.
+  Definitions and structural checks are those of the older contract section 18.6.
+  The model supplies preparation meaning, including unfiltered for moka/Bialetti.
+  Supplied `lever_settings` carry estimator factors and the coffee default.
+  A missing `l` in a recorded older compact/3 answer means unknown.
+- `details` is null for defaults, otherwise holds portion_basis, food_class,
+  scale_g, staple_key and assumption. Defaults are unspecified, other, null, null
+  and empty text. Null kind means food; null when means the admitted turn time.
+  A configured staple replaces its known nutrient and lever values before commit.
+  Null custom means unknown for each active goal metric; custom metrics never
+  substitute for legacy levers. Dish `per_unit` uses the nutrient columns with
+  sugar null, and dishes also carry `l`.
+- Code validates and normalizes storage requirements before commit, so repairable
+  errors have named issue paths. Storage writes the normalized values directly.
+- Code renders one sentence per changed item. Portion changes show old and new
+  amount and energy once. Scaled nutrients are omitted; direct nutrient changes
+  use labels and units. Moves use relative days or weekday, day and month.
+- A guarded photo fix with one candidate can become a code-owned confirmation.
+  A failed twin pick without a verifiable amount or time proposes the uniquely
+  newest logged candidate for confirmation. A time tie keeps the open choice.
+  All other guards still apply. No confirmation writes food before acceptance;
+  refusal leaves food unchanged. A Which item question lists at least two choices.
+
 ## C6. Multi-account dispatch (config `accounts_enabled`, default false)
 
 With `accounts_enabled = false` fueld behaves exactly as before: one Service, the tokens of

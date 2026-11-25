@@ -1,6 +1,7 @@
 package turnproto
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -28,8 +29,9 @@ func ProviderSchema(profile Profile, customIDs []string) (map[string]any, error)
 	nutrients := array(nullable(number(0, 3000)), 10, 10)
 	nutrients["description"] = "Columns: " + NutrientOrder + ". First five must be numbers; null means unknown for the rest."
 	custom := fields{"anyOf": []any{ref("custom"), fields{"type": "null"}}}
-	// Active goals metrics carry lever estimates under their account-specific IDs.
-	d["food"] = obj(fields{"item": food["item"], "kind": nullable(food["kind"].(fields)), "portion_g": food["portion_g"], "volume_ml": food["volume_ml"], "nutrients": nutrients, "custom": custom, "details": nullable(obj(details))})
+	// Keep legacy levers independent of account-defined custom metrics.
+	levers := fields{"anyOf": []any{fields{"type": "null"}, number(0, 0), array(fields{"anyOf": []any{number(0, 5000), enum("filtered", "unfiltered", "espresso", "instant", "unknown"), fields{"type": "null"}}}, 6, 6)}}
+	d["food"] = obj(fields{"item": food["item"], "kind": nullable(food["kind"].(fields)), "portion_g": food["portion_g"], "volume_ml": food["volume_ml"], "nutrients": nutrients, "custom": custom, "details": nullable(obj(details)), "l": levers})
 	d["add"] = obj(fields{"foods": array(ref("food"), 1, 12), "when": fields{"anyOf": []any{ref("when"), fields{"type": "null"}}}, "duplicate": fields{"anyOf": []any{ref("duplicate"), fields{"type": "null"}}}})
 	d["fix"].(fields)["properties"].(fields)["evidence"] = fields{"anyOf": []any{ref("evidence"), fields{"type": "null"}}}
 	for _, kind := range []string{"relog", "move"} {
@@ -37,6 +39,7 @@ func ProviderSchema(profile Profile, customIDs []string) (map[string]any, error)
 	}
 	dish := d["dish"].(fields)["properties"].(fields)
 	delete(dish, "levers")
+	dish["l"] = levers
 	dish["kind"] = nullable(dish["kind"].(fields))
 	dish["per_unit"] = nutrients
 	d["dish"].(fields)["required"] = sortedKeys(dish)
@@ -89,6 +92,28 @@ func expandCompact3(m fields, profile Profile, ids []string, now When) error {
 	schema, err := ProviderSchema(profile, ids)
 	if err != nil {
 		return err
+	}
+	for _, v := range ops {
+		p := v.(fields)["payload"].(fields)
+		for _, key := range []string{"foods", "items", "dishes"} {
+			if xs, ok := p[key].([]any); ok {
+				for _, x := range xs {
+					f, ok := x.(fields)
+					if ok {
+						if _, exists := f["l"]; !exists {
+							f["l"] = nil
+						}
+					}
+				}
+			}
+		}
+		if ch, ok := p["change"].(fields); ok {
+			if f, ok := ch["revised"].(fields); ok {
+				if _, exists := f["l"]; !exists {
+					f["l"] = nil
+				}
+			}
+		}
 	}
 	if err := check(m, schema, schema["$defs"].(fields), "$"); err != nil {
 		return err
@@ -162,7 +187,9 @@ func expandCompact3(m fields, profile Profile, ids []string, now When) error {
 				if d["kind"] == nil {
 					d["kind"] = "food"
 				}
-				d["levers"] = nil
+				if err := expandCompactLevers(d); err != nil {
+					return err
+				}
 				nutrients, err := expandNutrients(d["per_unit"])
 				if err != nil {
 					return err
@@ -224,6 +251,31 @@ func expandCompactFood(f fields, ids []string) error {
 		}
 		f["custom"] = custom
 	}
+	return expandCompactLevers(f)
+}
+
+// Null retains unknown lever values; zero records a known absence.
+func expandCompactLevers(f fields) error {
+	v := f["l"]
+	delete(f, "l")
 	f["levers"] = nil
+	if v == nil {
+		return nil
+	}
+	if zero, ok := v.(json.Number); ok {
+		if n, err := zero.Float64(); err != nil || n != 0 {
+			return issue("l", "bounds", "lever shorthand must be zero")
+		}
+		v = []any{float64(0), float64(0), float64(0), float64(0), float64(0), nil}
+	}
+	xs, ok := v.([]any)
+	if !ok || len(xs) != 6 {
+		return issue("l", "count", "levers need six columns")
+	}
+	out := fields{}
+	for i, key := range []string{"psyllium_g", "beta_glucan_g", "nuts_g", "pulses_g", "plant_protein_g", "brew_method"} {
+		out[key] = xs[i]
+	}
+	f["levers"] = out
 	return nil
 }

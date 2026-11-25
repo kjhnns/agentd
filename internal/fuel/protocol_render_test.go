@@ -207,7 +207,7 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			}
 			replyEqual(t, "item cards", old.Items, out.Log.Items)
 			lead := out.Log.Blocks[0].Text
-			expected := map[string]string{"add": "Logged \"Rice\" (100 g, 100 kcal).", "fix": "Changed \"Rice\" from 100 g (100 kcal) to 50 g (50 kcal). \"Rice\" carbs_g: 10 to 5, fat_g: 2 to 1, fiber_g: 2 to 1, kcal: 100 to 50, net_carbs_g: 8 to 4, portion_g: 100 to 50, protein_g: 10 to 5 and sat_fat_g: 1 to 0.5.", "remove": "Removed \"Rice\" (100 g, 100 kcal) from 2026-10-01.", "move": "Moved \"Rice\" from 2026-10-01 to 2026-09-30. Date and time: 2026-10-01T10:00:00Z to 2026-09-30T12:00:00+02:00.", "relog": "Relogged \"Rice\" (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
+			expected := map[string]string{"add": "Logged Rice (100 g, 100 kcal).", "fix": "Changed Rice from 100 g (100 kcal) to 50 g (50 kcal).", "remove": "Removed Rice (100 g, 100 kcal).", "move": "Moved Rice to yesterday.", "relog": "Relogged Rice (150 g, 150 kcal).", "save_dishes": "Saved 1 dish for later.", "save_add": "Logged Rice (100 g, 100 kcal)."}[kind]
 			if lead != expected {
 				t.Fatalf("lead %q != %q", lead, expected)
 			}
@@ -250,7 +250,7 @@ func TestProtocolRenderPlanAndRouting(t *testing.T) {
 			r.Reply = replyRawParts(t, replyTextPart("note", "values"))
 			out := replyRender(t, r, replySnapshot(t, h, r))
 			text := strings.Join(textBlocks(out.Log.Blocks), " ")
-			want := map[string]string{"plan": "Nothing logged.", "mixed": "The planned items were not logged.", "answer": protocolNoAnswerText, "clarify": "What amount?", "scope": protocolScopeText, "identity": "This turn uses \"fake\" model \"test\".", "no_food": noFoodText, "clinical": chatClinicalNoLog, "clinical_food": "Logged \"Rice\" (100 g, 100 kcal)."}[tc]
+			want := map[string]string{"plan": "Nothing logged.", "mixed": "The planned items were not logged.", "answer": protocolNoAnswerText, "clarify": "What amount?", "scope": protocolScopeText, "identity": "This turn uses \"fake\" model \"test\".", "no_food": noFoodText, "clinical": chatClinicalNoLog, "clinical_food": "Logged Rice (100 g, 100 kcal)."}[tc]
 			if !strings.Contains(text, want) {
 				t.Fatalf("%q missing %q", text, want)
 			}
@@ -310,7 +310,7 @@ func TestProtocolRenderLanguageAndNumbers(t *testing.T) {
 			r.Changes = []ProtocolChange{{Kind: turnproto.AddKind, OpID: "add", ItemID: "rice", Date: r.Entry.Date, After: &f}}
 			r.Reply = json.RawMessage(`{"parts":[{"kind":"note","template":"values","text":"Logged 999999 kcal.","refs":[]}],"widgets":[]}`)
 			out := replyRender(t, r, s)
-			if out.Log.Blocks[0].Text != "Logged \"Rice\" (100 g, 100 kcal)." {
+			if out.Log.Blocks[0].Text != "Logged Rice (100 g, 100 kcal)." {
 				t.Fatal(out.Log.Blocks)
 			}
 			if len(out.Dropped) == 0 {
@@ -409,7 +409,7 @@ func TestProtocolRenderUnchangedAndUnknown(t *testing.T) {
 			if strings.HasPrefix(tc, "unchanged") && !strings.Contains(text, "unchanged") {
 				t.Fatal(text)
 			}
-			if tc == "other_day" && !strings.Contains(text, "for 2026-09-30") {
+			if tc == "other_day" && !strings.Contains(text, "for yesterday") {
 				t.Fatal(text)
 			}
 			if tc == "multiple_saved" && text != "Saved 2 dishes for later." {
@@ -442,7 +442,7 @@ func TestProtocolConfirmationAmounts(t *testing.T) {
 			f.Kind, f.PortionG, f.VolumeML = tc.kind, tc.grams, tc.ml
 			for _, kind := range []turnproto.Kind{turnproto.AddKind, turnproto.RelogKind} {
 				text := protocolConfirmation(ProtocolReceipt{Changes: []ProtocolChange{{Kind: kind, After: &f}}})
-				for _, want := range []string{`"Food"`, tc.amount, "100 kcal"} {
+				for _, want := range []string{"Food", tc.amount, "100 kcal"} {
 					if !strings.Contains(text, want) {
 						t.Fatalf("missing %q: %s", want, text)
 					}

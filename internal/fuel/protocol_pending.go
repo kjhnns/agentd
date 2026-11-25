@@ -129,7 +129,7 @@ func (e *ProtocolExecutor) makePending(ctx context.Context, req ProtocolExecuteR
 	p := &protocolPendingAction{ID: newID("pa_"), CreatedAt: now, ExpiresAt: now.Add(30 * time.Minute), InputHash: protocolInputHash(req), Commit: commit, Receipt: receipt, Journal: journal}
 	p.Commit.Checks = nil
 	p.Commit.Outcome = nil
-	p.Question = ProtocolConfirmBlock{Type: "confirm", PendingID: p.ID, Question: "Apply these changes? " + protocolConfirmation(receipt), AcceptLabel: "Apply", RefuseLabel: "Cancel"}
+	p.Question = ProtocolConfirmBlock{Type: "confirm", PendingID: p.ID, Question: protocolPendingQuestionText(receipt), AcceptLabel: "Yes", RefuseLabel: "No"}
 	var err error
 	p.Goals, err = e.Service.local.db.LocalMeta(ctx, consumerGoalsKey)
 	if err != nil {
@@ -506,4 +506,50 @@ func protocolPendingTotals(rows []Value) ProtocolTotals {
 	}
 	out.Unknown = accountUnknown(totals, metrics)
 	return out
+}
+
+func protocolPendingQuestionText(r ProtocolReceipt) string {
+	parts := []string{}
+	for _, c := range r.Changes {
+		switch c.Kind {
+		case turnproto.FixKind:
+			if c.Before == nil || c.After == nil {
+				continue
+			}
+			line := "Change " + protocolItemLabel(c.Before.Item)
+			if protocolFoodAmount(*c.Before) != protocolFoodAmount(*c.After) {
+				line += " from " + protocolFoodAmount(*c.Before) + " to " + protocolFoodAmount(*c.After)
+			} else if values := protocolChangeValues(c, r.ReplyMetrics); len(values) > 0 {
+				line += ": " + protocolNaturalList(values)
+			}
+			parts = append(parts, line+"?")
+		case turnproto.RemoveKind:
+			if c.Before == nil {
+				continue
+			}
+			line := "Remove " + protocolItemLabel(c.Before.Item)
+			if amount := protocolFoodAmount(*c.Before); amount != "" {
+				line += " (" + amount + ")"
+			}
+			if c.BeforeAt != nil {
+				loc, err := protocolLoadLocation(r.Turn.TZ)
+				if err == nil {
+					line += " logged at " + c.BeforeAt.In(loc).Format("15:04")
+				}
+			}
+			parts = append(parts, line+"?")
+		case turnproto.AddKind, turnproto.RelogKind:
+			if c.After != nil {
+				parts = append(parts, "Log "+protocolItemLabel(c.After.Item)+" ("+protocolFoodSummary(*c.After)+")?")
+			}
+		case turnproto.MoveKind:
+			if c.Before != nil {
+				parts = append(parts, "Move "+protocolItemLabel(c.Before.Item)+" to "+protocolDayWords(c.Date, r.Turn.Date)+"?")
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "Apply these changes?"
+	}
+	return strings.Join(parts, " ")
 }
