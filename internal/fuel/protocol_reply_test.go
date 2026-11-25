@@ -357,3 +357,27 @@ func TestProtocolReplyAdviceAndLineBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolReplyLabelsStayLiteral(t *testing.T) {
+	for _, name := range []string{"{1}", "{0}", "{kcal} bar", "100% cacao", "%s", "{{x}}"} {
+		for _, template := range []string{"consider", "compare"} {
+			t.Run(template+"/"+name, func(t *testing.T) {
+				r, s := replyFixture(t)
+				f := s.Foods["rice"]
+				f.Item = name
+				s.Foods["rice"] = f
+				refs := []turnproto.ClaimRef{{Kind: "item", Key: "rice", Field: "name"}}
+				want := "Consider " + protocolReplyLabel(name) + "."
+				if template == "compare" {
+					refs = append(refs, turnproto.ClaimRef{Kind: "item", Key: "beans", Field: "name"})
+					want = "Compare " + protocolReplyLabel(name) + " with " + protocolReplyLabel("Beans") + "."
+				}
+				r.Reply = replyRawParts(t, replyTextPart("advice", template, refs...))
+				out := replyRender(t, r, s)
+				if len(out.Dropped) != 0 || !strings.HasPrefix(out.Log.Blocks[0].Text, want) {
+					t.Fatalf("literal label: %+v, want %s", out, want)
+				}
+			})
+		}
+	}
+}

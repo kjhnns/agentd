@@ -350,9 +350,14 @@ func TestProtocolProjectionPublishesAndPreservesAdmission(t *testing.T) {
 }
 
 func TestProtocolRecoveryRepairsLegacyFinalization(t *testing.T) {
-	for _, kind := range []string{"plan", "fix"} {
-		t.Run(kind, func(t *testing.T) {
-			h, e := executorHarness(t)
+	for _, tc := range []struct {
+		kind   string
+		legacy bool
+	}{{"plan", true}, {"fix", true}, {"plan", false}, {"fix", false}} {
+		t.Run(fmt.Sprintf("%s/legacy=%v", tc.kind, tc.legacy), func(t *testing.T) {
+			kind := tc.kind
+			h, e := executorHarness(t, func(o *Options) { o.Consumer = true })
+			c7PutGoals(t, h, `{"schema":"fuel.goals/1","targets":[{"metric":"kcal","kind":"range","value":{"abs":2200}}]}`, nil, 200)
 			req := executorRequest(h, "repair-final", "plan nuts")
 			if kind == "fix" {
 				seed := executorLegacyLog(t, h, executorFood("Food"))
@@ -370,16 +375,30 @@ func TestProtocolRecoveryRepairsLegacyFinalization(t *testing.T) {
 			if result.Receipt.Entry.Chat != protocolChat {
 				t.Fatal("missing journal marker")
 			}
-			// Reproduce startup finalizing the journal without reading the receipt.
-			h.svc.materializeFeed(context.Background(), 0)
-			old, ok := h.svc.lookupIdem(req.ClientID)
-			if !ok || len(old.Response) == 0 {
-				t.Fatal("legacy finalization did not run")
-			}
 			want := replyRender(t, *result.Receipt, replySnapshot(t, h, *result.Receipt))
 			raw, _ := json.Marshal(want.Log)
-			if bytes.Equal(old.Response, raw) {
-				t.Fatal("fixture already has receipt reply")
+			if tc.legacy {
+				// Seed the durable pre-rule finalization without invoking modern startup.
+				oldReply := want.Log
+				oldReply.Blocks = []Block{textBlock("Legacy finalization without receipt.")}
+				oldRaw, _ := json.Marshal(oldReply)
+				old := idemRec{ClientID: req.ClientID, Hash: result.Receipt.Entry.ReqHash, Kind: "log", EntryID: result.TurnID, At: h.clk.Now(), Status: 200, Response: oldRaw}
+				idem, _ := json.Marshal(old)
+				feed, _ := json.Marshal(FeedItem{Seq: 99, ID: "f99", Role: "fuel", At: h.clk.Now(), EntryID: &result.TurnID, Key: "r:" + result.TurnID, PhotoIDs: []string{}, Blocks: oldReply.Blocks})
+				if err := h.svc.local.db.CommitLocal(context.Background(), []sqlstore.LocalEvent{{Stream: "feed", Data: feed}, {Stream: "idem", Data: idem}}, nil, false); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.RebuildProtocolMemory(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				h.svc.materializeFeed(context.Background(), 0)
+				if old, ok := h.svc.lookupIdem(req.ClientID); ok && len(old.Response) != 0 {
+					t.Fatal("startup finalized protocol entry")
+				}
+				if h.svc.feed.HasKey("r:" + result.TurnID) {
+					t.Fatal("startup rendered protocol reply")
+				}
 			}
 			for i := 0; i < 2; i++ {
 				if i == 1 {
@@ -389,6 +408,11 @@ func TestProtocolRecoveryRepairsLegacyFinalization(t *testing.T) {
 				}
 				if _, err := e.Recover(context.Background(), result.TurnID); err != nil {
 					t.Fatal(err)
+				}
+				if !tc.legacy {
+					if _, err := PollProtocolTurn(context.Background(), h.svc, result.TurnID); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if err := e.RebuildProtocolMemory(context.Background()); err != nil {
 					t.Fatal(err)
@@ -508,6 +532,41 @@ func TestProtocolRecoveryPreservesOtherRequest(t *testing.T) {
 			turn, err := e.Store.GetTurn(context.Background(), r.TurnID)
 			if !reflect.DeepEqual(old, got) || err != nil || turn.Receipt.ProjectedAt != nil {
 				t.Fatal("recovery replaced another request")
+			}
+		})
+	}
+}
+
+func TestProtocolFailedReplyProjectionResumes(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		t.Run(fmt.Sprint(interrupted), func(t *testing.T) {
+			h := newConsumerHarness(t)
+			calls := 0
+			req := ProtocolTurnRequest{Request: executorRequest(h, "failed-projection", "meal")}
+			req.Transport = protocolTransportFunc(func(context.Context, TransportRequest) (json.RawMessage, TransportUsage, error) {
+				calls++
+				h.svc.feed.mu.Lock()
+				h.svc.feed.broken = interrupted
+				h.svc.feed.mu.Unlock()
+				return json.RawMessage(`{`), TransportUsage{}, nil
+			})
+			first, err := RunProtocolTurn(context.Background(), h.svc, req)
+			if (err != nil) != interrupted {
+				t.Fatalf("first error %v", err)
+			}
+			h.svc.feed.mu.Lock()
+			h.svc.feed.broken = false
+			h.svc.feed.mu.Unlock()
+			h.clk.Add(time.Minute)
+			out, err := RunProtocolTurn(context.Background(), h.svc, req)
+			if err != nil || out.State != sqlstore.TurnFailed || calls != 1 || len(h.svc.journal.Ops()) != 0 {
+				t.Fatalf("retry state %s calls %d error %v", out.State, calls, err)
+			}
+			if !interrupted && !bytes.Equal(first.LogJSON, out.LogJSON) {
+				t.Fatal("failed response changed")
+			}
+			if len(h.svc.feed.items) != 2 || !h.svc.feed.HasKey("r:"+out.TurnID) {
+				t.Fatal("failed reply missing or duplicated")
 			}
 		})
 	}
