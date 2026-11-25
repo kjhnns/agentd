@@ -1956,6 +1956,16 @@ type Block struct {
 	Date     string     `json:"date,omitempty"`
 	Revision *int       `json:"revision,omitempty"`
 	Data     any        `json:"data,omitempty"`
+
+	PendingID    string          `json:"pending_id,omitempty"`
+	Question     string          `json:"question,omitempty"`
+	AcceptLabel  string          `json:"accept_label,omitempty"`
+	RefuseLabel  string          `json:"refuse_label,omitempty"`
+	ProposalID   string          `json:"proposal_id,omitempty"`
+	BaseRevision *string         `json:"base_revision,omitempty"`
+	Document     json.RawMessage `json:"document,omitempty"`
+	Summary      []string        `json:"summary,omitempty"`
+	TurnID       string          `json:"turn_id,omitempty"`
 }
 
 func textBlock(t string) Block { return Block{Type: "text", Text: t} }

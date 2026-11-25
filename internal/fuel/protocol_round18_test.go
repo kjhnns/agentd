@@ -281,7 +281,7 @@ func TestProtocolRound18HTTPConfirmDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	encoded, _ := json.Marshal(LogResponse{Blocks: []Block{block}})
-	if !bytes.Contains(encoded, []byte(`"confirm":{"type":"confirm"`)) {
+	if !bytes.Contains(encoded, []byte(`"blocks":[{"type":"confirm","pending_id":"p"}]`)) || bytes.Contains(encoded, []byte(`"confirm":`)) {
 		t.Fatal(string(encoded))
 	}
 }

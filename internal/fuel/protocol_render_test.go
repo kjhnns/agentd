@@ -187,7 +187,14 @@ func TestProtocolRenderLegacyEquivalence(t *testing.T) {
 			legacyEntry := decode[entryResponse](t, legacy.get("/fuel/entry/"+entry.ID))
 			old, _ := legacy.svc.buildLogResponse(entry)
 			replyGuard(t, ProtocolRenderedReply{Log: old, Entry: legacyEntry})
-			if len(old.Blocks) != len(out.Log.Blocks) {
+			blocks := out.Log.Blocks
+			if kind != "save_dishes" {
+				if last := blocks[len(blocks)-1]; last.Type != "undo" || last.TurnID != result.TurnID {
+					t.Fatalf("missing undo block: %+v", last)
+				}
+				blocks = blocks[:len(blocks)-1]
+			}
+			if len(old.Blocks) != len(blocks) {
 				t.Fatalf("block lengths %v != %v", old.Blocks, out.Log.Blocks)
 			}
 			for i, b := range old.Blocks {
@@ -253,7 +260,8 @@ func TestProtocolRenderPlanAndRouting(t *testing.T) {
 						t.Errorf("%q missing %q", text, wanted)
 					}
 				}
-				if got := out.Log.Blocks[len(out.Log.Blocks)-1].Text; got != want {
+				texts := textBlocks(out.Log.Blocks)
+				if got := texts[len(texts)-1]; got != want {
 					t.Fatalf("plan ending %q", got)
 				}
 			}

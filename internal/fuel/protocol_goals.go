@@ -81,57 +81,6 @@ type ProtocolGoalsReceipt struct {
 	Operations   []turnproto.GoalsOperation `json:"operations"`
 }
 
-// MarshalJSON keeps the new proposal fields at the block root.
-func (b Block) MarshalJSON() ([]byte, error) {
-	type plain Block
-	if _, ok := b.Data.(protocolRevertID); ok {
-		b.Data = nil
-	}
-	if b.Type == "confirm" {
-		if p, ok := b.Data.(*ProtocolConfirmBlock); ok {
-			return json.Marshal(p)
-		}
-	}
-	if b.Type == "goals_proposal" {
-		if p, ok := b.Data.(*ProtocolGoalsProposal); ok {
-			copy := *p
-			copy.CreatedAt = time.Time{}
-			return json.Marshal(struct {
-				Type     string          `json:"type"`
-				ID       string          `json:"proposal_id"`
-				Base     *string         `json:"base_revision"`
-				Document json.RawMessage `json:"document"`
-				Summary  []string        `json:"summary"`
-			}{b.Type, copy.ID, copy.BaseRevision, copy.Document, copy.Summary})
-		}
-	}
-	return json.Marshal(plain(b))
-}
-
-func (b *Block) UnmarshalJSON(raw []byte) error {
-	type plain Block
-	var out plain
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return err
-	}
-	*b = Block(out)
-	if b.Type == "confirm" {
-		var p ProtocolConfirmBlock
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return err
-		}
-		b.Data = &p
-	}
-	if b.Type == "goals_proposal" {
-		var p ProtocolGoalsProposal
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return err
-		}
-		b.Data = &p
-	}
-	return nil
-}
-
 func (s *Service) admitHTTPGoals(w http.ResponseWriter, r *http.Request, in logInput) {
 	transport, _, _ := s.protocolGoalsTransport()
 	if s.local == nil || transport == nil {
@@ -712,7 +661,8 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 				out.Log.Blocks = append(out.Log.Blocks, textBlock(r.Reply))
 			}
 			if r.Proposal != nil {
-				out.Log.Blocks = append(out.Log.Blocks, Block{Type: "goals_proposal", Data: r.Proposal})
+				p := r.Proposal
+				out.Log.Blocks = append(out.Log.Blocks, Block{Type: "goals_proposal", ProposalID: p.ID, BaseRevision: p.BaseRevision, Document: p.Document, Summary: p.Summary})
 			}
 		}
 		out.LogJSON, err = json.Marshal(out.Log)

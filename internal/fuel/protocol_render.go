@@ -60,7 +60,8 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		blocks = append(blocks, textBlock(receipt.FixedReply))
 	}
 	if receipt.Confirm != nil {
-		blocks = append(blocks, Block{Type: "confirm", Data: receipt.Confirm})
+		c := receipt.Confirm
+		blocks = append(blocks, Block{Type: "confirm", PendingID: c.PendingID, Question: c.Question, AcceptLabel: c.AcceptLabel, RefuseLabel: c.RefuseLabel})
 	}
 
 	if line := protocolConfirmation(receipt); line != "" {
@@ -163,7 +164,7 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		blocks = append(blocks, textBlock(line))
 	}
 	if protocolHasIntakeChanges(receipt) && receipt.RevertedTurnID == "" {
-		protocolAttachRevert(blocks, receipt.TurnID)
+		blocks = append(blocks, Block{Type: "undo", TurnID: receipt.TurnID})
 	}
 	photos := append([]string{}, receipt.Entry.PhotoIDs...)
 	log := LogResponse{Status: StatusDone, EntryID: receipt.Entry.ID, Intent: receipt.Entry.Intent, Transcript: receipt.Entry.Transcript, PhotoIDs: photos, Items: cards, Blocks: blocks, Snapshot: current.Snapshot}

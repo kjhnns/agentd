@@ -109,7 +109,7 @@ func goalRun(t *testing.T, h *harness, id, text string, tr Transport) ProtocolTu
 func goalProposal(out ProtocolTurnResponse) *ProtocolGoalsProposal {
 	for _, b := range out.Log.Blocks {
 		if b.Type == "goals_proposal" {
-			return b.Data.(*ProtocolGoalsProposal)
+			return &ProtocolGoalsProposal{Type: b.Type, ID: b.ProposalID, BaseRevision: b.BaseRevision, Document: b.Document, Summary: b.Summary}
 		}
 	}
 	return nil

@@ -465,6 +465,7 @@ GET /fuel/week
 POST /fuel/items
 POST /fuel/move
 POST /fuel/preview
+POST /fuel/turn/{turn_id}/revert
 GET /fuel/goals
 PUT /fuel/goals
 DELETE /fuel/goals
@@ -675,11 +676,11 @@ func consumerRegistrations(t *testing.T) []string {
 func TestC6SQLWriterCallSites(t *testing.T) {
 	allowed := map[string]string{
 		"Backup": "export protocolSnapshot",
-		// The goals turn functions run inside the executor guard (e.guarded), which is the account write guard.
+		// The goals turn functions and the client offset write of Execute and executeGoals run inside the executor guard (e.guarded), which is the account write guard.
 		"ConsumerTransact": "consumerPutGoals consumerDeleteGoals consumerPostWorkout consumerPostWeight applyGoalsReceipt",
 		"CommitLocal":      "initLocal projectProtocolFailure goalsTurnResponse", // projectProtocolFailure commits inside the executor guard
 		// protocolRequestLocation stores the client's UTC offset inside withAccountWrites.
-		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals protocolRequestLocation goalContext applyGoalsReceipt",
+		"SetLocalMeta":   "initLocal importOnce localSync consumerRemember consumerPutGoals consumerDeleteGoals protocolRequestLocation goalContext applyGoalsReceipt Execute executeGoals",
 		"RegisterMetric": "consumerPutGoals", "UpsertButton": "consumerPutButton",
 		"UpsertWorkoutButton": "consumerPostWorkoutButton", "UpsertWorkout": "consumerPostWorkout",
 		"UpsertWeight": "consumerPostWeight", "DeleteWorkoutButton": "consumerDeleteWorkoutButton",

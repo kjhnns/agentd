@@ -53,6 +53,8 @@ func (s *Service) registerConsumerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /fuel/weights", s.consumerRoute(s.consumerPostWeight))
 	mux.HandleFunc("GET /fuel/weights", s.consumerRoute(s.consumerGetWeights))
 	mux.HandleFunc("DELETE /fuel/weights/{id}", s.consumerRoute(s.consumerDeleteWeight))
+	// The undo of a chat turn (contract C9). Registered here, not in the pinned legacy route table.
+	mux.HandleFunc("POST /fuel/turn/{turn_id}/revert", s.handleProtocolRevert)
 }
 
 func (s *Service) consumerRoute(handler consumerHandler) http.HandlerFunc {
