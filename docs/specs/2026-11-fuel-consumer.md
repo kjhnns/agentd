@@ -186,6 +186,18 @@ Behaviour:
   job.
 - `AccountDir(root, id)` returns `root/accounts/<id>` and refuses an id that does not match
   the id format.
+- Invites: table `invites(code_hash BLOB PRIMARY KEY, created_at, used_by_sub, used_at)`.
+  Redeeming an invite and creating the account are ONE transaction; a retry with the same
+  verified subject after a crash finds its own redemption and succeeds. Invite codes use
+  the link code alphabet with 12 characters; only hashes are stored.
+- Owner: exactly one process serves the accounts of a root. `AcquireOwner(root)` takes an
+  exclusive advisory file lock (flock) on `root/owner.lock` and fails at once when another
+  process holds it. Status changes (disable, enable, delete, bind) run only in the owner.
+- Admin requests: a command line tool that is not the owner writes a row into
+  `admin_requests(id, kind, account_id, argument, created_at, done_at, error)`; the owner
+  executes open requests through the lifecycle within a second and writes the result; the
+  tool waits for it. With no owner running the tool takes the owner lock and executes
+  directly. Every status change advances the lifecycle generation of the account.
 - Connections: reads (Resolve, lookups) use their own read-only connection pool. Writes go
   through one writer connection. A slow or blocked writer never delays a read.
 - Lifecycle: `Lifecycle` gives one lock per account that every commit of account data and
@@ -351,8 +363,62 @@ Admin commands of the binary (no HTTP): `fueld admin create-account [--import-st
 (creates an account and, with the flag, moves a legacy state directory into it),
 `bind-apple ACCOUNT SUB`, `list`, `disable`, `enable`, `usage`.
 
+Rules added after the review of round 2:
+
+- Every mutation in account mode commits under a lifecycle lease (C3) that is taken with
+  the token of the request: the Service write path, token creation and deletion, link
+  codes, goals, buttons, workouts, weights. A request whose account was disabled or deleted
+  or whose token was revoked while it ran (also while a model call ran) writes nothing and
+  answers 401. Account mode refuses to start while any writer does not use the lease.
+- Deletion is recoverable: `Lifecycle.Delete` marks the account and records a cleanup
+  obligation in one transaction; then drain, close the Service, remove the directory,
+  clear the obligation. At startup the owner finishes every open obligation without
+  opening the Service of that account.
+- Quota is charged only when a NEW turn is admitted (after the replay check of the
+  Service). A replay of a known client id costs nothing; concurrent retries of one client
+  id charge once; a request that fails validation charges nothing.
+- `trusted_proxies` (a list of addresses or CIDR ranges, default empty): the client address
+  for rate limits is the last untrusted address of `X-Forwarded-For` only when the peer is
+  a trusted proxy; else the peer address. Static files are not rate limited.
+- Legacy state: fueld takes an exclusive lock on `<state_dir>/owner.lock` at start, in
+  every mode. `fueld admin create-account --import-state DIR` refuses while that lock is
+  held, has `--dry-run` (prints what it would move and the sizes, changes nothing), writes
+  a migration record before the move and can resume after a crash from that record.
+- Stable account id for clients: `GET /fuel/account` exists in legacy mode too and returns
+  `{account_id}` from the file `<state_dir>/account-id` (created at first start with the id
+  format of C3). `create-account --import-state` gives the new account that same id. A
+  client can so bind its local queues to an account before and after the migration.
+
 Isolation rule and its test: for every route of the service, a request with a token of
 account B that names an object id of account A (item, entry, photo, spread, record, token)
 gets the same answer as for an id that does not exist, and list routes return only B's
-data. One table-driven test walks every registered route.
+data. One table-driven test walks every registered route. For every mutation route the
+test also runs a control that succeeds on B's own object, and it compares the stores of A
+before and after (no change).
+
+## C7. Consumer routes (Service option `Consumer`, off by default)
+
+All routes need a token; scope `read` may call the GET routes. Errors use the existing
+error body. Bodies are JSON. A body over 64 KiB is refused.
+
+- `GET /fuel/goals` -> `{goals, revision, warnings}`; `goals` is null when none is set;
+  `revision` is a hash of the stored document.
+- `PUT /fuel/goals` `{goals, base_revision}`: decoded with `goals.Decode`, validated,
+  checked with `goals.CompatibleWith` against the metric registry of the store (C4);
+  422 with the issues on an error; 409 when `base_revision` is not the stored revision
+  (null means "no document yet"); on success the document is stored atomically in the
+  account store, new custom metrics enter the registry, 200 `{revision, warnings}`.
+  `DELETE /fuel/goals` `{base_revision}` removes the document (targets off).
+- `GET /fuel/buttons?limit=N` (default 12, max 40) -> `{pinned, suggested, workouts}`: the
+  result of `RankButtons` over the logged items of the last 400 days and the stored
+  preferences, plus the workout buttons. `PUT /fuel/buttons/{key}` `{pin_rank, hidden,
+  label, scale}` (each optional; null clears). `POST /fuel/workout-buttons` `{label, kcal,
+  minutes}` -> the button; `DELETE /fuel/workout-buttons/{id}`.
+- `POST /fuel/workouts` `{client_id, date, label, kcal, minutes, button_id, source,
+  source_id}` (date defaults to today in the account zone; idempotent by `client_id`, and
+  by `source` plus `source_id` when given) -> the workout. `GET /fuel/workouts?date=`,
+  `DELETE /fuel/workouts/{id}`.
+- `POST /fuel/weights` `{client_id, date, kg, source, source_id}` -> the entry.
+  `GET /fuel/weights?days=N` (default 30, max 400), `DELETE /fuel/weights/{id}`.
+- These routes do not change the snapshot or any existing response in this version.
 

@@ -25,6 +25,9 @@ import (
 // Options configures a Service. Durations left zero take the spec defaults;
 // tests shorten them.
 type Options struct {
+	// Consumer turns on the consumer routes (contract C7: goals, buttons,
+	// workouts, weights). Off by default. It needs the consumer schema.
+	Consumer bool
 	// DisableRemote uses local storage without remote imports or exports.
 	DisableRemote bool
 	// AccountID requires the authenticated principal to name this account.
