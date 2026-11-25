@@ -344,6 +344,9 @@ func (s *Service) finishMove(ctx context.Context, w http.ResponseWriter, out *Mo
 		kind, _ := g.orig.Data["kind"].(string)
 		ni := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), Date: date, Name: d.Item, PortionG: portion, Basis: basis, Kind: kind,
 			Orig: requiredKnown(eff), EatenAt: at}
+		if s.o.Consumer {
+			ni.ItemMetrics = itemMetricsForGroup(g)
+		}
 		// The new row carries the item's CURRENT lever amounts (tagged levers
 		// only) and its brew method (spec 18.6).
 		ls := reduceLevers(g)

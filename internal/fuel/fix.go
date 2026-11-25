@@ -83,6 +83,11 @@ func (s *Service) absoluteCorrection(it Item, rows []Value, tgt FixTarget, reaso
 	for _, d := range levDelta {
 		any = any || (d.OK && d.V != 0)
 	}
+	var metricDelta ItemMetrics
+	if s.o.Consumer {
+		metricDelta = itemMetricScaleDelta(g, share)
+		any = any || metricDelta.nonzero()
+	}
 	if !any {
 		// The rounded amounts may be unchanged while the portion or volume
 		// is not (a zero-macro supplement by grams): then the row still
@@ -103,6 +108,7 @@ func (s *Service) absoluteCorrection(it Item, rows []Value, tgt FixTarget, reaso
 	// The delta of each lever the item is tagged for, by the same arithmetic
 	// as the macros; no key for an untagged lever (spec 18.6).
 	levDelta.putInto(op.Data)
+	metricDelta.putInto(op.Data)
 	op.Data["share_after"] = math.Round(share*1000) / 1000
 	if origPortion != nil {
 		op.Data["portion_g_after"] = round1(*origPortion * share)
@@ -535,7 +541,12 @@ func (s *Service) planChatCorrections(ctx context.Context, cs []ModelCorrection,
 				f.note = "I could not re-estimate " + cleanText(f.c.Revised.Item, 120) + " reliably (" + why + "). Nothing was changed for it; tell me the amount again."
 				continue
 			}
-			f.op, f.lead = s.reviseOp(f.it, g, *f.c.Revised)
+			if s.o.Consumer && hasItemMetrics(g.rows) {
+				f.op = s.reviseItemMetrics(f.it, g, itemMetricRevised{ModelRevised: *f.c.Revised})
+				f.lead = describeFix(f.it, f.op)
+			} else {
+				f.op, f.lead = s.reviseOp(f.it, g, *f.c.Revised)
+			}
 			if f.op == nil {
 				f.lead = f.it.Name + " is already counted like that."
 			} else if additive && f.op.Macros.Kcal.OK && f.op.Macros.Kcal.V < 0 {
