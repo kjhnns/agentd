@@ -2109,7 +2109,7 @@ func TestC6ProtocolPhotoGoalsIsolation(t *testing.T) {
 			payload := add.Payload.(turnproto.Add)
 			payload.Dish = &turnproto.DishRef{SaveOpID: "save", DishIndex: 0, UnitCount: 1}
 			add.Payload = payload
-			dish := turnproto.Dish{Name: food.Item, Kind: food.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients, Custom: map[string]*float64{}}
+			dish := turnproto.Dish{Name: food.Item, Kind: food.Kind, PhotoIndex: 0, Unit: turnproto.Unit{Label: "serving", Plural: "servings", G: protocolFloat(100)}, PerUnit: food.Nutrients.DishValues()}
 			return []turnproto.Operation{{OpID: "save", Kind: turnproto.SaveDishesKind, Payload: turnproto.SaveDishes{Title: "Lunch", PhotoIndexes: []int{0}, Dishes: []turnproto.Dish{dish}}}, add}
 		}, &calls)
 	})
@@ -2280,8 +2280,13 @@ func TestC6SnapshotGoalsHook(t *testing.T) {
 			requireCode(t, get, 200)
 			for _, snapshot := range []Snapshot{embedded, decode[Snapshot](t, get)} {
 				protein := macroByKey(snapshot, "protein_g")
-				if protein.Target == nil || (*protein.Target == 123) != (mode == "set") {
-					t.Fatal(mode, protein)
+				// An account has no built-in targets: only a stored goals document sets one.
+				if mode == "set" {
+					if protein.Target == nil || *protein.Target != 123 {
+						t.Fatal(mode, protein)
+					}
+				} else if protein.Target != nil {
+					t.Fatal(mode, "an account without goals must have no target", protein)
 				}
 			}
 		})
