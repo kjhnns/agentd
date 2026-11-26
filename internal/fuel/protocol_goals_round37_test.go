@@ -102,3 +102,34 @@ func TestGoalsPutRefusesInvalidUTF8AndNewbornYear(t *testing.T) {
 		t.Fatal("mid year both are the same year")
 	}
 }
+
+// Review 17: a multipart goals turn can carry text with an invalid UTF-8 byte.
+// The scan read nothing from it while the paste decoder accepted the document
+// (birth_year 2010), so a proposal was made and no flag was stored.
+func TestGoalsTurnRefusesTextThatIsNotUTF8(t *testing.T) {
+	h := newConsumerHarness(t)
+	text := "{\"schema\":\"fuel.goals/1\",\"profile\":{\"birth_year\":2010},\"notes\":\"a\xffb\"}"
+	req := executorRequest(h, "bad-utf8", text)
+	req.Context.Turn.Mode = "goals"
+	calls := 0
+	tr := goalFake(t, func(ProtocolGoalsContext) turnproto.GoalsAnswer { calls++; return turnproto.GoalsAnswer{} })
+	_, err := RunProtocolTurn(context.Background(), h.svc, ProtocolTurnRequest{Request: req, Transport: tr})
+	if err == nil {
+		t.Fatal("a goals turn with invalid UTF-8 text was accepted")
+	}
+	if calls != 0 {
+		t.Fatalf("the model was called %d times for a refused request", calls)
+	}
+	if raw, _, err := h.svc.consumerGoals(context.Background()); err != nil || raw != nil {
+		t.Fatalf("goals stored: %+v %v", raw, err)
+	}
+	if proposal, err := h.svc.local.db.LocalMeta(context.Background(), goalProposalKey); err != nil || proposal != "" {
+		t.Fatalf("a proposal was stored: %q %v", proposal, err)
+	}
+	// The same document with valid bytes is evidence, as before.
+	valid := `{"schema":"fuel.goals/1","profile":{"birth_year":2010},"notes":"ab"}`
+	goalRun(t, h, "valid", valid, goalFake(t, func(ProtocolGoalsContext) turnproto.GoalsAnswer { return turnproto.GoalsAnswer{} }))
+	if !round21Safety(t, h).Ineligible {
+		t.Fatal("valid minor evidence was not stored")
+	}
+}

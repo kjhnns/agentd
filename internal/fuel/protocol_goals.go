@@ -270,6 +270,12 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 	if e.Service == nil || !e.Service.o.Consumer || e.Service.local == nil || e.Store == nil || e.Transport == nil || req.ClientID == "" || req.Context.Message.Transcript != "" || len(req.Context.CurrentPhotos) > 0 || utf8.RuneCountInString(req.Context.Message.Text) > 16000 || strings.TrimSpace(req.Context.Message.Text) == "" {
 		return ProtocolResult{}, ErrProtocolTurnRequest
 	}
+	// Text that is not valid UTF-8 is refused before the evidence scan and the
+	// paste decoding (a multipart request can carry such bytes): the scan reads
+	// nothing from them, and the decoder would replace them and accept the rest.
+	if !utf8.ValidString(req.Context.Message.Text) {
+		return ProtocolResult{}, ErrProtocolTurnRequest
+	}
 	ctx = context.WithValue(ctx, protocolExecutionKey{}, &protocolExecutionClock{start: time.Now(), profile: turnproto.GoalsProfile})
 	s := e.Service
 	now := s.o.Now()
