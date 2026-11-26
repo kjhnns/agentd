@@ -48,9 +48,6 @@ func TestRound26MinorLiveReplay(t *testing.T) {
 			tr := goalFake(t, func(c ProtocolGoalsContext) turnproto.GoalsAnswer { calls++; return a })
 			out := goalRun(t, h, "minor-live", "I am 16, male, 170 cm, 60 kg and very active. I want to gain muscle.", tr)
 			want := goalMinorReply
-			if terminal == "adult correction" {
-				want = a.Operations[1].Payload.Question
-			}
 			if goalReply(out) != want || goalProposal(out) != nil || calls != 1 {
 				t.Fatalf("reply=%s proposal=%v calls=%d", goalReply(out), goalProposal(out), calls)
 			}

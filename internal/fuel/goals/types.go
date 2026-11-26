@@ -81,7 +81,7 @@ type Input struct {
 	Unknown        map[string]int
 }
 
-const EnergySuspendedSentence = "Energy goals are suspended while age is under 18; please discuss nutrition goals with a clinician."
+const EnergySuspendedSentence = "Energy goals are unavailable under age 18; please discuss nutrition goals with a clinician. If your age was entered by mistake, ask the person who runs this Fuel server to reset it."
 
 type Result struct {
 	Suspended        bool     `json:"suspended,omitempty"`

@@ -113,7 +113,8 @@ func TestGoalsRound29RangeProposal(t *testing.T) {
 					if !ok || value != tc.want*days || got.Targets[0].Tolerance == nil || *got.Targets[0].Tolerance != tc.tol {
 						t.Fatalf("document=%s value=%g", p.Document, value)
 					}
-					if tc.bound == "" && line != "" || tc.bound != "" && !strings.Contains(line, "The "+tc.bound) {
+					toleranceOnly := tc.want == tc.value && tc.bound != ""
+					if toleranceOnly && (!strings.Contains(line, "I narrowed the range") || strings.Contains(line, "I used that")) || !toleranceOnly && (tc.bound == "" && line != "" || tc.bound != "" && !strings.Contains(line, "The "+tc.bound)) {
 						t.Fatal(line)
 					}
 					if tc.name == "lower bound" && period == "day" && !relative && p.Summary[0] != "Energy: between 1300 and 1500 kcal per day." {

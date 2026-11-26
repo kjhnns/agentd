@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -229,6 +230,7 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		value           float64
 	}
 	adjustments := []adjustment{}
+	rangeLines := []string{}
 	clamp := func(value, low, high, days float64, quantity string) float64 {
 		adjusted := math.Max(low, math.Min(high, value))
 		if adjusted == value {
@@ -292,13 +294,11 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 			_, narrowed := goals.ClampEnergyRange(adjusted, tolerance, low, rangeHigh)
 			doc.Targets[i].Tolerance = &narrowed
 			if narrowed != tolerance && adjusted == value && originalValue == adjusted {
-				bound, limit := "lowest", low
-				if adjusted*(1-tolerance) >= low {
-					bound, limit = "highest", rangeHigh
+				period := "day"
+				if days == 7 {
+					period = "week"
 				}
-				if adjusted*(1-tolerance) < low || adjusted*(1+tolerance) > rangeHigh {
-					adjustments = append(adjustments, adjustment{quantity, bound, limit / days})
-				}
+				rangeLines = append(rangeLines, fmt.Sprintf("I narrowed the range so that it stays inside the allowed limits: %.0f to %.0f kcal per %s. The centre stayed at %.0f kcal per %s.", math.Round(adjusted*(1-narrowed)/10)*10, math.Round(adjusted*(1+narrowed)/10)*10, period, adjusted, period))
 			}
 		}
 	}
@@ -316,6 +316,11 @@ func protocolAdjustGoalEnergy(doc *goals.Doc, facts goals.Facts, input goals.Inp
 		if !seen[a] {
 			lines = append(lines, fmt.Sprintf("The %s %s I can propose for you is %.0f kcal per day. I used that.", a.bound, a.quantity, a.value))
 			seen[a] = true
+		}
+	}
+	for _, line := range rangeLines {
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
 		}
 	}
 	return strings.Join(lines, " ")
