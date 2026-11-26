@@ -1154,7 +1154,7 @@ func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) 
 	}
 	out.Metrics = []ProtocolMetric{}
 	for _, m := range definitions {
-		metric := ProtocolMetric{Metric: goals.Metric{ID: m.ID, Label: m.ID, Unit: m.Unit, Describe: m.Describe}}
+		metric := ProtocolMetric{Metric: goals.Metric{ID: m.ID, Label: protocolMetricWords(m.ID), Unit: m.Unit, Describe: m.Describe}}
 		if a, ok := active[m.ID]; ok {
 			if a.Unit != m.Unit || a.Describe != m.Describe {
 				return out, errors.New("protocol: goals differ from retained metric meaning")

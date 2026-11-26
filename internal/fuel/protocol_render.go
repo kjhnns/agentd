@@ -620,9 +620,14 @@ func protocolChangedValues(before, after turnproto.Food, metrics ...map[string]g
 			}
 			number := protocolReplyNumber(*v)
 			if strings.HasPrefix(key, "x_") {
-				number = strconv.FormatFloat(*v, 'f', -1, 64)
+				number = protocolCustomNumber(*v)
 			}
 			return strings.TrimSpace(number + " " + unit)
+		}
+		if strings.HasPrefix(key, "x_") && old != nil && next != nil {
+			before, after := protocolCustomPair(*old, *next)
+			parts = append(parts, label+" "+strings.TrimSpace(before+" "+unit)+" to "+strings.TrimSpace(after+" "+unit))
+			continue
 		}
 		parts = append(parts, label+" "+value(old)+" to "+value(next))
 	}
@@ -659,4 +664,35 @@ func protocolChangedPlacement(c ProtocolChange) []string {
 		parts = append(parts, "time "+c.BeforeAt.In(c.AfterAt.Location()).Format("15:04")+" to "+c.AfterAt.Format("15:04"))
 	}
 	return parts
+}
+
+// protocolCustomNumber shows a custom metric value: one decimal from 1 up,
+// two significant digits below 1, so a small value does not read as 0 and a
+// long float never reaches the user.
+func protocolCustomNumber(v float64) string {
+	if math.Abs(v) >= 1 || v == 0 {
+		return protocolReplyNumber(v)
+	}
+	return strconv.FormatFloat(v, 'g', 2, 64)
+}
+
+// protocolCustomPair shows a change of a custom value with the fewest digits
+// that still tell the old value from the new one: a change must read as a
+// change, and a long float appears only when the difference is that small.
+func protocolCustomPair(before, after float64) (string, string) {
+	a, b := protocolCustomNumber(before), protocolCustomNumber(after)
+	for digits := 3; a == b && before != after && digits <= 15; digits++ {
+		a, b = strconv.FormatFloat(before, 'g', digits, 64), strconv.FormatFloat(after, 'g', digits, 64)
+	}
+	return a, b
+}
+
+// protocolMetricWords makes a readable name from a custom metric id when its
+// label is gone with the goals that defined it ("x_servings" reads "Servings").
+func protocolMetricWords(id string) string {
+	words := strings.TrimSpace(strings.ReplaceAll(strings.TrimPrefix(id, "x_"), "_", " "))
+	if words == "" {
+		return "Custom metric"
+	}
+	return strings.ToUpper(words[:1]) + words[1:]
 }

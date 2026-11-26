@@ -280,7 +280,11 @@ func (r *protocolReplyRenderer) numbers(s turnproto.NumberSource) string {
 			if s.Kind == "week" {
 				period = "this week"
 			} else if s.Key != r.receipt.Turn.Date {
-				period = "on " + s.Key
+				// A day in words, never an ISO date.
+				period = protocolDayWords(s.Key, r.receipt.Turn.Date)
+				if period != "yesterday" && period != "tomorrow" {
+					period = "on " + period
+				}
 			}
 			line = "You have had " + protocolReplyNumber(value) + " " + unit + " of " + strings.ToLower(label) + " " + period + "."
 			if unknown > 0 {
