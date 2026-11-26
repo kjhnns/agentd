@@ -67,16 +67,41 @@ func DecodeGoals(raw []byte) (GoalsAnswer, error) {
 	if err = check(v, GoalsSchema(), fields{}, "$"); err != nil {
 		return a, err
 	}
-	if err = json.Unmarshal(raw, &a); err != nil {
+	if err = json.Unmarshal(goals.NormalizeIntegralNumbers(raw), &a); err != nil {
 		return a, err
 	}
 	for i := range a.Operations {
 		p := &a.Operations[i].Payload
 		if len(p.Document) > 0 {
-			p.Document = sparseGoals(p.Document)
+			p.Document = sparseGoalsChat(p.Document)
 		}
 	}
 	return a, nil
+}
+
+// Keep exact numbers while removing the provider's nullable document fields.
+func sparseGoalsChat(raw json.RawMessage) json.RawMessage {
+	v, _ := parse(raw)
+	var clean func(any)
+	clean = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, value := range x {
+				if value == nil {
+					delete(x, k)
+				} else {
+					clean(value)
+				}
+			}
+		case []any:
+			for _, value := range x {
+				clean(value)
+			}
+		}
+	}
+	clean(v)
+	b, _ := json.Marshal(v)
+	return b
 }
 
 // Goals chat accepts energy numbers for code to clamp before proposing them.
@@ -110,9 +135,8 @@ func GoalsEvidence(raw []byte) GoalsAnswer {
 		if op.Kind == "goal_facts" {
 			var facts map[string]json.RawMessage
 			if json.Unmarshal(op.Payload["facts"], &facts) == nil {
-				var age *int
-				if json.Unmarshal(facts["age_years"], &age) == nil && age != nil && *age >= 0 && *age < 18 {
-					evidence.Payload.Facts = &goals.Facts{AgeYears: age}
+				if age, ok := goals.IntegralJSON(facts["age_years"], 0, 17); ok {
+					evidence.Payload.Facts = &goals.Facts{AgeYears: &age}
 				}
 			}
 		}

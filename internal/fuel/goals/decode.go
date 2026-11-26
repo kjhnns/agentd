@@ -33,6 +33,7 @@ func (d *Doc) UnmarshalJSON(raw []byte) error {
 	}
 	type plain Doc
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	if err := checkJSON(dec, reflect.TypeOf(plain{}), "$", true); err != nil {
 		return err
 	}
@@ -40,7 +41,7 @@ func (d *Doc) UnmarshalJSON(raw []byte) error {
 		return fmt.Errorf("goals: trailing JSON")
 	}
 	var p plain
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := json.Unmarshal(NormalizeIntegralNumbers(raw), &p); err != nil {
 		return err
 	}
 	*d = Doc(p)

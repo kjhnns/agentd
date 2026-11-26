@@ -200,9 +200,8 @@ func protocolGoalAgeDocument(raw []byte) goals.Doc {
 	if json.Unmarshal(fields["profile"], &profile) != nil {
 		return doc
 	}
-	var year *int
-	if json.Unmarshal(profile["birth_year"], &year) == nil && year != nil {
-		doc.Profile = &goals.Profile{BirthYear: year}
+	if year, ok := goals.IntegralJSON(profile["birth_year"], 1900, 9999); ok {
+		doc.Profile = &goals.Profile{BirthYear: &year}
 	}
 	return doc
 }

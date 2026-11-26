@@ -502,6 +502,9 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
   Before validation or revision checks, PUT scans the document for a valid minor birth
   year. It persists the restriction and invalidates pending energy proposals in one
   guarded transaction, even if the request later fails. Invalid ages are not evidence.
+  Age and birth-year evidence accepts every in-range integral JSON number, including
+  decimal and exponent spellings. Strings, null, fractions and containers are not
+  evidence. Typed goals decoding normalizes integral spellings before decoding integers.
 - `GET /fuel/buttons?limit=N` (default 12, max 40) -> `{pinned, suggested, workouts}`: the
   result of `RankButtons` over the logged items of the last 400 days and the stored
   preferences, plus the workout buttons. `PUT /fuel/buttons/{key}` `{pin_rank, hidden,
@@ -610,6 +613,10 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   a later goals turn the model may send `accept_proposal` when the user agrees in words;
   code then stores the document with the same checks as the PUT route. A proposal expires
   after 24 hours or when the stored revision changes.
+  Receipt application and response rendering recheck the safety record under the account
+  guard, including delayed publication after restart and cached replay. If the account
+  is restricted, an energy proposal or save is suppressed with the fixed minor sentence;
+  no energy proposal block is returned and no pending energy proposal is restored.
   Range summaries show absolute bounds only for absolute values; relative values retain their dependency in words, no number has more than one decimal, and zero tolerance shows one value.
 - Pasted material is user text of a goals turn (at most 16,000 characters there). It is
   data: the model may take facts and targets from it and must still pass every guard.
