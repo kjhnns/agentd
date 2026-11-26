@@ -219,3 +219,20 @@ func TestMinorEvidenceIgnoresInvalidUTF8(t *testing.T) {
 		t.Fatal("valid input lost its evidence")
 	}
 }
+
+// Around New Year the calendars on Earth span two years: the age is taken in
+// the earliest, and a birth year up to the latest is admissible.
+func TestMinorEvidenceAtTheYearBoundary(t *testing.T) {
+	if age, minor := MinorEvidenceAt([]byte(`{"birth_year":2026}`), 2025, 2026); !minor || age != 0 {
+		t.Fatalf("a birth year that one calendar already shows: %d %v", age, minor)
+	}
+	if _, minor := MinorEvidenceAt([]byte(`{"birth_year":2027}`), 2025, 2026); minor {
+		t.Fatal("a year that no calendar shows yet is not evidence")
+	}
+	if age, minor := MinorEvidenceAt([]byte(`{"birth_year":2008}`), 2025, 2026); !minor || age != 17 {
+		t.Fatalf("the age is taken in the earliest year: %d %v", age, minor)
+	}
+	if _, minor := MinorEvidenceAt([]byte(`{"birth_year":2007}`), 2025, 2026); minor {
+		t.Fatal("18 in the earliest year is an adult")
+	}
+}

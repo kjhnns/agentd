@@ -65,3 +65,40 @@ func TestGoalsBirthYearEvidenceUsesTheEarliestYear(t *testing.T) {
 		})
 	}
 }
+
+// Review 16: (1) an invalid UTF-8 byte in a string made the scan give no
+// evidence while the decoders accepted the document, and with an incomplete
+// basis the PUT saved energy for birth_year 2010; (2) at 2026-01-01 01:00 UTC
+// birth_year 2026 was outside the scan's admissible years (2025 at UTC-12).
+func TestGoalsPutRefusesInvalidUTF8AndNewbornYear(t *testing.T) {
+	t.Run("invalid UTF-8", func(t *testing.T) {
+		h := newConsumerHarness(t)
+		body := "{\"goals\":{\"schema\":\"fuel.goals/1\",\"notes\":\"a\xffb\",\"profile\":{\"birth_year\":2010},\"targets\":[{\"metric\":\"kcal\",\"kind\":\"cap\",\"value\":{\"abs\":2000}}]},\"base_revision\":null}"
+		rec := h.do("PUT", "/fuel/goals", strings.NewReader(body), "application/json")
+		if rec.Code == 200 {
+			t.Fatalf("a body with invalid UTF-8 was saved: %s", rec.Body)
+		}
+		if raw, _, err := h.svc.consumerGoals(context.Background()); err != nil || raw != nil {
+			t.Fatalf("goals stored: %+v %v", raw, err)
+		}
+	})
+	t.Run("newborn year at the boundary", func(t *testing.T) {
+		h := newConsumerHarness(t)
+		h.clk.Set(time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC))
+		body := `{"goals":{"schema":"fuel.goals/1","tz":"UTC","profile":{"birth_year":2026},"targets":[{"metric":"kcal","kind":"cap","value":{"abs":2000}}]},"base_revision":null}`
+		rec := h.do("PUT", "/fuel/goals", strings.NewReader(body), "application/json")
+		if rec.Code == 200 {
+			t.Fatalf("energy for birth_year 2026 was saved: %s", rec.Body)
+		}
+		if !round21Safety(t, h).Ineligible {
+			t.Fatal("the under-18 evidence was not stored")
+		}
+	})
+	at := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	if protocolEarliestYear(at) != 2025 || protocolLatestYear(at) != 2026 {
+		t.Fatalf("years at the boundary: %d %d", protocolEarliestYear(at), protocolLatestYear(at))
+	}
+	if mid := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC); protocolEarliestYear(mid) != 2026 || protocolLatestYear(mid) != 2026 {
+		t.Fatal("mid year both are the same year")
+	}
+}

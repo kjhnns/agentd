@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
@@ -110,6 +111,12 @@ func consumerCheckRevision(ctx context.Context, db consumerMetaReader, base json
 // Callers supply the arrival instant before taking any request write locks.
 func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []byte, at time.Time) (any, error) {
 	ctx := r.Context()
+	// Bytes that are not valid UTF-8 are not JSON. The decoders below would
+	// replace them and accept the rest, while the evidence scan gives nothing
+	// for such input: refuse the request before either runs.
+	if !utf8.Valid(raw) {
+		return nil, consumerInvalid("$", "The request body is not valid UTF-8.")
+	}
 	// Retain derived safety facts before a successful save clears the draft.
 	if err := protocolEnsureGoalSafetyStore(ctx, db); err != nil {
 		return nil, err

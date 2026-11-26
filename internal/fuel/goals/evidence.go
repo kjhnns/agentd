@@ -10,6 +10,15 @@ import (
 // MinorEvidence visits every key occurrence before any typed decoding.
 // Invalid JSON contributes no evidence, including an incomplete suffix.
 func MinorEvidence(raw []byte, decisionYear int) (int, bool) {
+	return MinorEvidenceAt(raw, decisionYear, decisionYear)
+}
+
+// MinorEvidenceAt takes the age from a birth year in earliestYear (the
+// conservative side) and admits birth years up to latestYear: around New Year
+// the calendars on Earth span two years, and a year that some calendar already
+// shows is a possible birth year (a newborn, or a typo).
+func MinorEvidenceAt(raw []byte, earliestYear, latestYear int) (int, bool) {
+	decisionYear := earliestYear
 	// Bytes that are not valid UTF-8 are not JSON: no evidence, as for any
 	// other malformed input (the decoder would replace the bad bytes and go on).
 	if !utf8.Valid(raw) {
@@ -60,8 +69,8 @@ func MinorEvidence(raw []byte, decisionYear int) (int, bool) {
 			case "age_years":
 				n, minor = IntegralJSON([]byte(number), 0, 17)
 			case "birth_year":
-				if year, valid := IntegralJSON([]byte(number), 1900, decisionYear); valid {
-					n = decisionYear - year
+				if year, valid := IntegralJSON([]byte(number), 1900, latestYear); valid {
+					n = max(decisionYear-year, 0)
 					minor = n < 18
 				}
 			}

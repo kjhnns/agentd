@@ -233,9 +233,15 @@ func protocolEarliestYear(at time.Time) int {
 	return at.UTC().Add(-12 * time.Hour).Year()
 }
 
+// protocolLatestYear is the calendar year of the first time zone on Earth to
+// enter the new year (UTC+14): the largest year any calendar shows at that instant.
+func protocolLatestYear(at time.Time) int {
+	return at.UTC().Add(14 * time.Hour).Year()
+}
+
 // Callers hold the account write guard. Retain age even when the document is refused.
 func (s *Service) rememberGoalDocument(ctx context.Context, raw []byte, at time.Time) error {
-	age, minor := goals.MinorEvidence(raw, protocolEarliestYear(at))
+	age, minor := goals.MinorEvidenceAt(raw, protocolEarliestYear(at), protocolLatestYear(at))
 	if !minor {
 		return nil
 	}
