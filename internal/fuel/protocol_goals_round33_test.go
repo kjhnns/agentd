@@ -78,8 +78,8 @@ func TestGoalsRound33BirthYearEvidence(t *testing.T) {
 					c7PutGoals(t, h, raw, nil, 422)
 				} else if source == "model" {
 					e := ProtocolExecutor{Service: h.svc}
-					evidence := turnproto.GoalsEvidence([]byte(`{"operations":[{"kind":"propose_goals","payload":{"document":` + raw + `}}]}`))
-					if err := e.rememberGoalEvidence(context.Background(), evidence, "UTC", h.clk.Now()); err != nil {
+					evidence := []byte(`{"operations":[{"kind":"propose_goals","payload":{"document":` + raw + `}}]}`)
+					if err := e.rememberGoalEvidence(context.Background(), evidence, h.clk.Now()); err != nil {
 						t.Fatal(err)
 					}
 				} else {
@@ -88,7 +88,7 @@ func TestGoalsRound33BirthYearEvidence(t *testing.T) {
 						t.Fatal(err)
 					}
 					err = e.guarded(context.Background(), func() error {
-						return h.svc.rememberGoalDocument(context.Background(), protocolGoalAgeDocument([]byte(raw)), h.clk.Now())
+						return h.svc.rememberGoalDocument(context.Background(), []byte(raw), h.clk.Now())
 					})
 					if err != nil {
 						t.Fatal(err)

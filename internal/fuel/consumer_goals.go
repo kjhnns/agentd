@@ -118,14 +118,9 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 		Goals json.RawMessage `json:"goals"`
 		Base  json.RawMessage `json:"base_revision"`
 	}
-	// Extract evidence before strict envelope and document validation.
-	var evidence struct {
-		Goals json.RawMessage `json:"goals"`
-	}
-	if json.Unmarshal(raw, &evidence) == nil {
-		if err := s.rememberGoalDocument(ctx, protocolGoalAgeDocument(evidence.Goals), at); err != nil {
-			return nil, err
-		}
+	// Scan the whole body before decoding can overwrite duplicate fields.
+	if err := s.rememberGoalDocument(ctx, raw, at); err != nil {
+		return nil, err
 	}
 	if err := consumerDecode(raw, &in); err != nil {
 		return nil, err

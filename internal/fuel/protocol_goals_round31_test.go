@@ -259,7 +259,7 @@ func TestGoalsRound31InvalidDocumentAges(t *testing.T) {
 					c7PutGoals(t, h, string(raw), nil, 422)
 				} else {
 					e := ProtocolExecutor{Service: h.svc}
-					if err := e.rememberGoalEvidence(context.Background(), turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{Document: raw})}}, "UTC", h.clk.Now()); err != nil {
+					if err := e.rememberGoalEvidence(context.Background(), []byte(`{"operations":[{"kind":"propose_goals","payload":{"document":`+string(raw)+`}}]}`), h.clk.Now()); err != nil {
 						t.Fatal(err)
 					}
 				}

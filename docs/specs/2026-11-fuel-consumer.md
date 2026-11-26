@@ -499,9 +499,10 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
   PUT, acceptance or DELETE clears it. Only the operator can reset a mistaken entry by
   hand outside the server code.
 
-  Before validation or revision checks, PUT scans the document for a valid minor birth
-  year. It persists the restriction and invalidates pending energy proposals in one
-  guarded transaction, even if the request later fails. Invalid ages are not evidence.
+  Before decoding, validation or revision checks, PUT scans the raw bytes of the whole
+  body with the same token walk as goals chat (C8). It persists any minor evidence and
+  invalidates pending energy proposals in one guarded transaction, even if the request
+  later fails. Duplicate keys and duplicate containing objects cannot hide evidence.
   Age and birth-year evidence accepts every in-range integral JSON number, including
   decimal and exponent spellings. Strings, null, fractions and containers are not
   evidence. Typed goals decoding normalizes integral spellings before decoding integers.
@@ -555,11 +556,20 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   `gain`. `diet`, `constraints` and `notes` are never asked for; the user may state them at
   any time); `propose_goals {base_revision, document}`; `accept_proposal {proposal_id}`.
   (Revised 2026-11-25: the first version asked one fact per turn, nine turns.)
-- Minor evidence comes first: code scans the whole decoded answer for every `goal_facts`
-  age and every proposed or pasted document's `profile.birth_year`, before ordering,
-  validation, early returns or repair. A valid age from 0 to 17 persists the restriction
-  and invalidates pending energy proposals in one guarded transaction. Invalid sibling
-  fields do not hide valid age evidence. Later errors and repairs cannot undo this write.
+- Minor evidence comes first: one shared function walks the raw JSON tokens of the
+  whole model answer, including every proposed document, and of a pasted JSON document,
+  before typed decoding, ordering, validation, early returns or repair. It visits every
+  object key at every depth, including objects inside arrays and every duplicate key or
+  containing object. Every `age_years` with an integral value from 0 to 17 is evidence.
+  Every `birth_year` with an integral value from 1900 to the decision year that gives an
+  age from 0 to 17 is evidence. The decision date for this scan uses the existing account
+  calendar at acceptance, or at the PUT request. Candidate timezone fields do not change
+  that date. The integer reader accepts exact decimal and exponent spellings.
+  String contents are never interpreted as keys or embedded JSON. Invalid or truncated
+  JSON gives no evidence; normal validation reports its error. The walk returns no error.
+  Any evidence persists the restriction and invalidates pending energy proposals in one
+  guarded transaction. Invalid sibling fields do not hide valid evidence in valid JSON.
+  Later errors and repairs cannot undo this write.
 
   The restriction is sticky across facts, documents, PUT, acceptance and DELETE. Adult
   ages from the model are ignored and get the fixed minor sentence. Only the operator
@@ -603,7 +613,7 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   No clinical advice: the existing clinical rule applies.
 - These energy guards also apply to `PUT /fuel/goals` when the account has a complete basis; without a basis the PUT route retains its C7 behavior, including the unconditional minor restriction.
   A document's age is the decision year minus its valid birth year, even if other fields
-  are invalid. An invalid candidate timezone uses the account calendar for this scan.
+  are invalid. The raw evidence scan uses the account calendar as specified above.
   No route may propose or save energy targets or an energy block while restricted.
   The number scan cannot tell 900 mg from 900 kcal; every outcome stays inside the guards.
 - The answer of a goals turn: the entry response carries, besides the reply text, a block
