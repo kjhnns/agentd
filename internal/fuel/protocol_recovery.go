@@ -158,7 +158,8 @@ func (e *ProtocolExecutor) publishProtocolEvent(event sqlstore.LocalEvent) {
 		_ = json.Unmarshal(event.Data, &r)
 		s.idem.recs[r.ClientID] = &r
 		entry := s.journal.entries[r.EntryID]
-		if entry != nil && entry.Chat == protocolChat && len(r.Response) > 0 {
+		if entry != nil && entry.Chat == protocolChat && r.Kind == "log" &&
+			r.ClientID == entry.ClientID && r.Hash == entry.ReqHash && len(r.Response) > 0 {
 			var reply LogResponse
 			if json.Unmarshal(r.Response, &reply) == nil && reply.EntryID == entry.ID {
 				for i := range s.feed.items {
@@ -200,6 +201,11 @@ func (e *ProtocolExecutor) RebuildProtocolMemory(ctx context.Context) error {
 	defer s.stateMu.Unlock()
 	unlock := e.lockProtocolMemory()
 	events := []sqlstore.LocalEvent{}
+	reverted, err := e.protocolRevertedReceipts(ctx)
+	if err != nil {
+		unlock()
+		return err
+	}
 	for _, stream := range []string{"journal", "feed", "idem"} {
 		raws, err := s.local.db.LocalEvents(ctx, stream)
 		if err != nil {
@@ -223,6 +229,9 @@ func (e *ProtocolExecutor) RebuildProtocolMemory(ctx context.Context) error {
 	s.idem.recs = map[string]*idemRec{}
 	for _, event := range events {
 		e.publishProtocolEvent(event)
+	}
+	for _, receipt := range reverted {
+		protocolRevertJournal(s.journal, receipt)
 	}
 	unlock()
 	return s.cache.refreshLocalLocked(ctx, s.today())

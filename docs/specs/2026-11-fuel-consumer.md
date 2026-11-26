@@ -624,6 +624,12 @@ change is visible and reversible, and risky changes need a confirmation that cod
   turn added, changed, moved or removed to its state before the turn, in one transaction.
   It answers 409 and changes nothing when an affected item changed afterwards. A turn is
   reverted at most once. A revert cannot be reverted.
+  Restored items retain usable row keys and current item versions for button actions and
+  later chat turns. Day rows, feed item state and snapshots agree, including after restart.
+  Reverted additions disappear; reverted moves remove the destination and restore the
+  source. A later button undo changes the item and therefore conflicts with an earlier
+  turn's revert. Reversion updates the current journal projection as well as stored rows;
+  historical operations and replay responses remain intact.
 - `undo_last` selects the newest committed item-changing receipt in this account,
   ordered by receipt insertion, skipping reverts and turns already reverted.
   It uses the same atomic restoration, item-version checks, one-revert limit,
@@ -639,6 +645,9 @@ change is visible and reversible, and risky changes need a confirmation that cod
   operation, including another `undo_last`; an answering `ask` may accompany it.
   Telegram `/undo` currently restricts selection to its linked chat and skips changed
   candidates; chat `undo_last` is account-wide and stops on a conflict.
+  Use `undo_last` only for a request to undo, revert or take back the last change itself.
+  Requests to delete or remove foods, including pronoun references, use `remove` with the
+  intended entry's item ids and the existing guards; code does not classify the user's words.
 - A turn that needs a confirmation writes nothing and returns a block `{"type":
   "confirm", "pending_id", "question", "accept_label", "refuse_label"}`. The client
   answers with `POST /fuel/log` `{client_id, confirm: {pending_id, accept}}` (no text, no

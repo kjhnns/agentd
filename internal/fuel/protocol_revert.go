@@ -291,10 +291,78 @@ func (e *ProtocolExecutor) revertTurn(ctx context.Context, id, clientID string, 
 		result = ProtocolResult{TurnID: turnID, State: sqlstore.TurnCommitted, Receipt: &receipt, ReceiptJSON: raw}
 		s.journal.mu.Lock()
 		s.journal.apply(journal)
+		protocolRevertJournal(s.journal, old)
 		s.journal.mu.Unlock()
 		return s.cache.refreshLocalLocked(ctx, receipt.Entry.Date)
 	})
 	return result, err
+}
+
+// protocolRevertJournal projects row tombstones into the item operation index.
+// Keep historical operations and request identities for audit and replay.
+// The caller holds the journal lock.
+func protocolRevertJournal(j *Journal, receipt ProtocolReceipt) {
+	for _, change := range receipt.Changes {
+		for _, rowID := range change.RowIDs {
+			op := j.ops[rowID]
+			if op == nil {
+				continue
+			}
+			reason := "turn_revert"
+			if op.Kind == "original" {
+				reason = "undo"
+			}
+			// This memory-only marker advances the revision once per hidden row.
+			// Reverted additions also stay removed in feed cards and row actions.
+			j.apply(journalRec{T: "txn", Ops: []Op{{ID: "reverted:" + op.ID, ItemID: op.ItemID,
+				EntryID: op.EntryID, Date: op.Date, Kind: "correction", Reason: reason,
+				State: OpDone, Macros: zeroMacros()}}})
+			if op.Kind == "original" {
+				continue
+			}
+			ids := j.itemOps[op.ItemID]
+			kept := ids[:0]
+			for _, id := range ids {
+				if id != op.ID {
+					kept = append(kept, id)
+				}
+			}
+			j.itemOps[op.ItemID] = kept
+			if op.PairOp != "" {
+				delete(j.pairUndo, op.PairOp)
+			}
+		}
+	}
+}
+
+// protocolRevertedReceipts reads durable reversals, including older server writes.
+func (e *ProtocolExecutor) protocolRevertedReceipts(ctx context.Context) ([]ProtocolReceipt, error) {
+	u := url.URL{Scheme: "file", Path: e.Service.o.StorePath, RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT original.outcome FROM turn_receipts reverted
+ JOIN turn_receipts original ON original.turn_id=json_extract(reverted.outcome,'$.reverted_turn_id')
+ ORDER BY reverted.rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var receipts []ProtocolReceipt
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var receipt ProtocolReceipt
+		if err := json.Unmarshal(raw, &receipt); err != nil {
+			return nil, err
+		}
+		receipts = append(receipts, receipt)
+	}
+	return receipts, rows.Err()
 }
 
 func (e *ProtocolExecutor) wasReverted(ctx context.Context, id string) (bool, error) {

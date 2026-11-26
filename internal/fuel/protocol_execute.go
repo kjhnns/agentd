@@ -1277,7 +1277,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 					}
 				}
 				if op != nil {
-					if isExternalKey(it.ID) {
+					if isExternalKey(it.ID) && (!s.o.Consumer || s.local.export) {
 						state := []string{}
 						for _, row := range g.rows {
 							state = append(state, row.ID)
@@ -1301,7 +1301,8 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 				undo := s.newCorrectionOp(it, requiredKnown(g.c.cancel()), "undo", nil)
 				itemMetricsForGroup(g).scale(-1).putInto(undo.Data)
 				leverCancel(reduceLevers(g)).putInto(undo.Data)
-				if isExternalKey(it.ID) {
+				// Local consumer reverts can restore this source for another removal.
+				if isExternalKey(it.ID) && (!s.o.Consumer || s.local.export) {
 					s.deterministicOp(&undo, "op_undo_"+strings.TrimPrefix(it.ID, "v:"))
 				}
 				if intent.Kind == turnproto.MoveKind {
