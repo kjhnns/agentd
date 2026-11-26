@@ -1077,7 +1077,20 @@ func (b *TelegramAccountsBot) telegramAction(w http.ResponseWriter, r *http.Requ
 	}
 	if !j.actionTarget.Valid {
 		err := s.withAccountWrites(r.Context(), func(ctx context.Context) error {
-			target, err := s.telegramActionTarget(ctx, j.principal, command)
+			var target string
+			var err error
+			if command == "/undo" {
+				s.stateMu.Lock()
+				selection, selectErr := (&ProtocolExecutor{Service: s}).selectUndo(ctx)
+				s.stateMu.Unlock()
+				err = selectErr
+				if err == nil {
+					raw, marshalErr := json.Marshal(selection)
+					target, err = string(raw), marshalErr
+				}
+			} else {
+				target, err = s.telegramActionTarget(ctx, j.principal, command)
+			}
 			if err != nil {
 				return err
 			}
@@ -1095,7 +1108,7 @@ func (b *TelegramAccountsBot) telegramAction(w http.ResponseWriter, r *http.Requ
 	if j.actionTarget.String == "" {
 		message := "There is no pending food confirmation in this chat."
 		if command == "/undo" {
-			message = "There is no turn in this chat that can be undone."
+			message = protocolNothingToUndo
 		}
 		writeErr(w, errf(409, "unavailable", false, message))
 		return
@@ -1103,7 +1116,21 @@ func (b *TelegramAccountsBot) telegramAction(w http.ResponseWriter, r *http.Requ
 	body := map[string]any{"client_id": tgClientID(j.msgs[0])}
 	path := "/fuel/log"
 	if command == "/undo" {
-		path = "/fuel/turn/" + j.actionTarget.String + "/revert"
+		var selection protocolUndoSelection
+		if err := json.Unmarshal([]byte(j.actionTarget.String), &selection); err != nil {
+			// An older queued command lacks a food snapshot. Never retarget it.
+			selection.Refusal = protocolUndoConflict
+		}
+		if selection.Refusal != "" || selection.TurnID == "" {
+			message := selection.Refusal
+			if message == "" {
+				message = protocolNothingToUndo
+			}
+			writeErr(w, errf(409, "unavailable", false, message))
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), protocolUndoKey{}, selection))
+		path = "/fuel/turn/" + selection.TurnID + "/revert"
 	} else {
 		body["confirm"] = ProtocolConfirm{PendingID: j.actionTarget.String, Accept: command == "/yes"}
 	}

@@ -681,8 +681,11 @@ func protocolCustomNumber(v float64) string {
 // change, and a long float appears only when the difference is that small.
 func protocolCustomPair(before, after float64) (string, string) {
 	a, b := protocolCustomNumber(before), protocolCustomNumber(after)
-	for digits := 3; a == b && before != after && digits <= 15; digits++ {
+	for digits := 3; a == b && before != after && digits <= 17; digits++ {
 		a, b = strconv.FormatFloat(before, 'g', digits, 64), strconv.FormatFloat(after, 'g', digits, 64)
+	}
+	if a == b && before != after {
+		a, b = strconv.FormatFloat(before, 'g', -1, 64), strconv.FormatFloat(after, 'g', -1, 64)
 	}
 	return a, b
 }

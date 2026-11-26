@@ -49,17 +49,17 @@ func TestRound30UndoSequence(t *testing.T) {
 					return []turnproto.Operation{{OpID: "u", Kind: turnproto.UndoLastKind}}
 				}, &calls)
 			}
-			for i, want := range []string{"Removed skyr (125 g).", "Removed skyr (250 g).", protocolNothingToUndo} {
+			for i, want := range []string{"Removed skyr (125 g).", protocolUndoConflict, protocolUndoConflict} {
 				req := executorRequest(h, fmt.Sprint("undo", i), "undo that")
 				r := executorRun(t, e, req)
 				if r.Receipt.FixedReply != want {
 					t.Fatalf("reply=%q", r.Receipt.FixedReply)
 				}
-				if i < 2 && r.Receipt.RevertedTurnID != seeds[1-i].TurnID {
+				if i == 0 && r.Receipt.RevertedTurnID != seeds[1].TurnID {
 					t.Fatal("wrong target", r.Receipt.RevertedTurnID)
 				}
 				rows, err := e.protocolRows(context.Background(), h.svc.today())
-				if err != nil || len(rows) != max(1-i, 0) {
+				if err != nil || len(rows) != 1 {
 					t.Fatalf("rows=%d err=%v", len(rows), err)
 				}
 				if i == 0 && rows[0].Data["portion_g"] != float64(250) {
@@ -182,6 +182,9 @@ func TestRound30UndoRefusalsAndRepair(t *testing.T) {
 			default:
 				want := protocolNothingToUndo
 				if name == "changed after" {
+					want = protocolUndoUnsupported
+				}
+				if name == "already undone" {
 					want = protocolUndoConflict
 				}
 				if name == "unavailable" {

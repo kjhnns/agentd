@@ -630,21 +630,26 @@ change is visible and reversible, and risky changes need a confirmation that cod
   source. A later button undo changes the item and therefore conflicts with an earlier
   turn's revert. Reversion updates the current journal projection as well as stored rows;
   historical operations and replay responses remain intact.
-- `undo_last` selects the newest committed item-changing receipt in this account,
-  ordered by receipt insertion, skipping reverts and turns already reverted.
-  It uses the same atomic restoration, item-version checks, one-revert limit,
-  result shape and code-rendered undo sentence as the turn revert route.
-  A second `undo_last` selects the preceding remaining turn; it never reverts a revert.
-  Selection stops at a changed newest turn rather than falling back to an older one.
-  No candidate returns "There is no turn that can be undone."; a selected turn
-  that fails the revert checks returns "The last change cannot be undone because
-  its items changed afterward or it was already undone."
+- `undo_last` undoes the last change to this account's food items or does nothing.
+  Code pins the candidate while building context, before the model call. It considers
+  every food change, including chat, button logs, relogs, fixes, moves, removals through
+  any route and reverts. Only a revertible chat turn committed at most 24 hours ago is
+  a candidate. Goals, plans without logging, workouts and weights are not food changes.
+  At execution the pinned turn must still be the newest food change and still be
+  revertible. Code never selects another turn or searches back past a newer change.
+  A concurrent revert or change returns "The last change was already undone or changed meanwhile."
+  A newest change outside chat returns "The last change cannot be undone by a chat message."
+  No food change or a chat turn older than 24 hours returns "There is no recent change to undo."
+  A completed revert returns "The last change was already undone or changed meanwhile."
   A store that cannot support turn reversion returns "Undo is unavailable for this store."
+  Reversion uses the explicit turn route's atomic restoration, item-version checks,
+  one-revert limit, result shape and code-rendered success sentence.
   No refusal changes food; the admitted chat turn and its reply remain durable.
+  The same client id replays its stored result without selecting again.
   `undo_last` is refused with repair in every photo turn and beside any other write
   operation, including another `undo_last`; an answering `ask` may accompany it.
-  Telegram `/undo` currently restricts selection to its linked chat and skips changed
-  candidates; chat `undo_last` is account-wide and stops on a conflict.
+  Telegram `/undo` uses the same account-wide selection, execution checks and sentences.
+  It pins its selection before dispatch and retains it across command retries.
   Use `undo_last` only for a request to undo, revert or take back the last change itself.
   Requests to delete or remove foods, including pronoun references, use `remove` with the
   intended entry's item ids and the existing guards; code does not classify the user's words.

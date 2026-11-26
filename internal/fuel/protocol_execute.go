@@ -45,6 +45,7 @@ type ProtocolExecutor struct {
 }
 
 type ProtocolExecuteRequest struct {
+	undo         protocolUndoSelection
 	fixedReply   string
 	Confirm      *ProtocolConfirm `json:"confirm,omitempty"`
 	ClientOffset *int             `json:"client_offset,omitempty"`
@@ -322,6 +323,10 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 		defer s.stateMu.Unlock()
 		var err error
 		duplicate, req.Context.PendingQuestion, err = e.duplicateQuestion(ctx, req)
+		if err != nil {
+			return err
+		}
+		req.undo, err = e.selectUndo(ctx)
 		if err != nil {
 			return err
 		}
