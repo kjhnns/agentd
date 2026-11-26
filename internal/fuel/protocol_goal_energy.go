@@ -9,7 +9,6 @@ import (
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
-	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 const goalSafetyKey = "consumer.goal_safety/1"
@@ -161,73 +160,11 @@ func protocolMarkGoalMinor(safety *protocolGoalSafety, age int, at time.Time) {
 	}
 }
 
-// Retain all minor evidence before checking operations or repairing an answer.
-func (e *ProtocolExecutor) rememberGoalEvidence(ctx context.Context, a turnproto.GoalsAnswer, tz string, at time.Time) error {
-	var age *int
-	for _, op := range a.Operations {
-		if op.Kind == "goal_facts" && op.Payload.Facts != nil {
-			n := op.Payload.Facts.AgeYears
-			if n != nil && *n >= 0 && *n < 18 {
-				age = n
-			}
-		}
-		if len(op.Payload.Document) > 0 {
-			doc := protocolGoalAgeDocument(op.Payload.Document)
-			n, err := e.Service.protocolGoalDocumentAge(ctx, doc, at)
-			if err != nil {
-				return err
-			}
-			if n != nil && *n < 18 {
-				age = n
-			}
-		}
-	}
-	if age == nil {
-		return nil
-	}
-	return e.rememberGoalSafety(ctx, goals.Facts{AgeYears: age}, tz)
-}
-
-// Ignore unrelated document errors while extracting age evidence.
-func protocolGoalAgeDocument(raw []byte) goals.Doc {
-	var fields map[string]json.RawMessage
-	var profile map[string]json.RawMessage
-	var doc goals.Doc
-	if json.Unmarshal(raw, &fields) != nil {
-		return doc
-	}
-	_ = json.Unmarshal(fields["tz"], &doc.TZ)
-	if json.Unmarshal(fields["profile"], &profile) != nil {
-		return doc
-	}
-	if year, ok := goals.IntegralJSON(profile["birth_year"], 1900, 9999); ok {
-		doc.Profile = &goals.Profile{BirthYear: &year}
-	}
-	return doc
-}
-
-func (s *Service) protocolGoalDocumentAge(ctx context.Context, doc goals.Doc, at time.Time) (*int, error) {
-	if doc.Profile == nil || doc.Profile.BirthYear == nil {
-		return nil, nil
-	}
-	// An invalid candidate zone cannot hide otherwise valid evidence.
-	if _, err := time.LoadLocation(doc.TZ); err != nil {
-		doc.TZ = ""
-	}
-	date, err := protocolGoalDecisionDate(ctx, s.local.db, doc, at)
-	if err != nil {
-		return nil, err
-	}
-	day, err := time.Parse("2006-01-02", date)
-	if err != nil {
-		return nil, err
-	}
-	year := *doc.Profile.BirthYear
-	if year < 1900 || year > day.Year() {
-		return nil, nil
-	}
-	age := day.Year() - year
-	return &age, nil
+// Retain raw evidence under the account guard before validation or repair.
+func (e *ProtocolExecutor) rememberGoalEvidence(ctx context.Context, raw []byte, at time.Time) error {
+	return e.guarded(ctx, func() error {
+		return e.Service.rememberGoalDocument(ctx, raw, at)
+	})
 }
 
 // Merge only this turn's statements into the latest stored facts.
@@ -288,18 +225,26 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 }
 
 // Callers hold the account write guard. Retain age even when the document is refused.
-func (s *Service) rememberGoalDocument(ctx context.Context, doc goals.Doc, at time.Time) error {
-	age, err := s.protocolGoalDocumentAge(ctx, doc, at)
-	if err != nil || age == nil || *age >= 18 {
+func (s *Service) rememberGoalDocument(ctx context.Context, raw []byte, at time.Time) error {
+	date, err := protocolGoalDecisionDate(ctx, s.local.db, goals.Doc{}, at)
+	if err != nil {
 		return err
+	}
+	day, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		return err
+	}
+	age, minor := goals.MinorEvidence(raw, day.Year())
+	if !minor {
+		return nil
 	}
 	return s.local.db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
 		safety, err := protocolReadGoalSafety(ctx, tx)
 		if err != nil {
 			return err
 		}
-		protocolMarkGoalMinor(&safety, *age, at)
-		safety.Facts.AgeYears = age
+		protocolMarkGoalMinor(&safety, age, at)
+		safety.Facts.AgeYears = &age
 		return protocolWriteGoalSafety(ctx, tx, safety)
 	})
 }

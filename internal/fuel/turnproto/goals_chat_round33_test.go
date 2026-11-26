@@ -3,6 +3,8 @@ package turnproto
 import (
 	"fmt"
 	"testing"
+
+	"github.com/kjhnns/agentd/internal/fuel/goals"
 )
 
 func TestGoalsRound33IntegralAge(t *testing.T) {
@@ -16,8 +18,8 @@ func TestGoalsRound33IntegralAge(t *testing.T) {
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			raw := []byte(fmt.Sprintf(`{"context_id":"cx_test","clinical_topic":false,"reply":"","operations":[{"op_id":"facts","kind":"goal_facts","payload":{"facts":{"aim":null,"sex":null,"age_years":%s,"height_cm":null,"weight_kg":null,"activity":null,"training_minutes_week":4.5e1,"pace":null,"diet":null,"constraints":null,"notes":null}}}]}`, tc.value))
-			evidence := GoalsEvidence(raw)
-			if got := evidence.Operations[0].Payload.Facts != nil; got != tc.minor {
+			_, got := goals.MinorEvidence(raw, 2026)
+			if got != tc.minor {
 				t.Fatalf("minor=%t", got)
 			}
 			a, err := DecodeGoals(raw)

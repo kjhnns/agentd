@@ -327,7 +327,7 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 		return e.fail(ctx, t, "context", nil, err)
 	}
 	if err := e.guarded(ctx, func() error {
-		return s.rememberGoalDocument(ctx, protocolGoalAgeDocument([]byte(c.Message)), t.AcceptedAt)
+		return s.rememberGoalDocument(ctx, []byte(c.Message), t.AcceptedAt)
 	}); err != nil {
 		return e.fail(ctx, t, "age_evidence", nil, err)
 	}
@@ -357,7 +357,7 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 			if callErr != nil {
 				return e.fail(ctx, t, "transport", nil, callErr)
 			}
-			if evidenceErr := e.rememberGoalEvidence(ctx, turnproto.GoalsEvidence(raw), req.Context.Turn.TZ, t.AcceptedAt); evidenceErr != nil {
+			if evidenceErr := e.rememberGoalEvidence(ctx, raw, t.AcceptedAt); evidenceErr != nil {
 				return e.fail(ctx, t, "age_evidence", nil, evidenceErr)
 			}
 			answer, err = turnproto.DecodeGoals(raw)
@@ -462,9 +462,6 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 }
 
 func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoalsContext, a turnproto.GoalsAnswer, tz string, pasted bool, at time.Time) (*ProtocolGoalsReceipt, error) {
-	if err := e.rememberGoalEvidence(ctx, a, tz, at); err != nil {
-		return nil, err
-	}
 	safety, err := protocolReadGoalSafety(ctx, e.Service.local.db)
 	if err != nil {
 		return nil, err

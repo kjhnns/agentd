@@ -302,6 +302,13 @@ func TestGoalsRound28DocumentAgeBeforeEarlyReturn(t *testing.T) {
 			h.clk.Set(time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC))
 			e := ProtocolExecutor{Service: h.svc}
 			a := turnproto.GoalsAnswer{ClinicalTopic: tc.clinical, Operations: []turnproto.GoalsOperation{goalOp("propose_goals", turnproto.GoalsPayload{BaseRevision: tc.revision, Document: json.RawMessage(`{"schema":"fuel.goals/1","profile":{"birth_year":2010},"targets":[{"metric":"kcal","kind":"cap","value":{"abs":2000}}]}`)})}}
+			raw, err := json.Marshal(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.rememberGoalEvidence(context.Background(), raw, h.clk.Now()); err != nil {
+				t.Fatal(err)
+			}
 			r, err := e.checkGoalsAnswer(context.Background(), ProtocolGoalsContext{}, a, "UTC", false, h.clk.Now())
 			if !round21Safety(t, h).Ineligible || (err == nil) != tc.clinical {
 				t.Fatal(r, err)
@@ -339,7 +346,7 @@ func TestGoalsRound28OverlayUsesDatedSafetyFacts(t *testing.T) {
 	}
 }
 
-func TestGoalsRound28DocumentDecisionAge(t *testing.T) {
+func TestGoalsRound28AccountDecisionAge(t *testing.T) {
 	for _, tc := range []struct {
 		name, zone string
 		minor      bool
@@ -351,10 +358,12 @@ func TestGoalsRound28DocumentDecisionAge(t *testing.T) {
 			t.Run(tc.name+"/"+source, func(t *testing.T) {
 				h := newConsumerHarness(t)
 				h.clk.Set(time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC))
-				doc := goals.Doc{Schema: goals.Schema, TZ: tc.zone, Profile: &goals.Profile{BirthYear: gp(2008)}}
+				base := c7PutGoals(t, h, fmt.Sprintf(`{"schema":"fuel.goals/1","tz":%q}`, tc.zone), nil, 200)
+				// Raw evidence uses the existing account calendar even if the candidate changes it.
+				doc := goals.Doc{Schema: goals.Schema, TZ: "UTC", Profile: &goals.Profile{BirthYear: gp(2008)}}
 				raw, _ := json.Marshal(doc)
 				if source == "PUT" {
-					c7PutGoals(t, h, string(raw), nil, 200)
+					c7PutGoals(t, h, string(raw), base.Revision, 200)
 				} else {
 					goalRun(t, h, "paste", string(raw), goalFake(t, func(ProtocolGoalsContext) turnproto.GoalsAnswer { return turnproto.GoalsAnswer{} }))
 				}
@@ -395,9 +404,9 @@ func TestGoalsRound28SafetyAndInvalidationAreAtomic(t *testing.T) {
 			if source == "facts" {
 				err = e.rememberGoalSafety(ctx, goals.Facts{AgeYears: gp(16)}, "UTC")
 			} else if source == "document" {
-				err = h.svc.rememberGoalDocument(ctx, goals.Doc{Schema: goals.Schema, Profile: &goals.Profile{BirthYear: gp(2010)}}, h.clk.Now())
+				err = h.svc.rememberGoalDocument(ctx, []byte(`{"schema":"fuel.goals/1","profile":{"birth_year":2010}}`), h.clk.Now())
 			} else {
-				err = e.rememberGoalEvidence(ctx, turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &goals.Facts{AgeYears: gp(16), HeightCM: gp(900.0)}})}}, "UTC", h.clk.Now())
+				err = e.rememberGoalEvidence(ctx, []byte(`{"operations":[{"kind":"goal_facts","payload":{"facts":{"age_years":16,"height_cm":900}}}]}`), h.clk.Now())
 			}
 			if err == nil {
 				t.Fatal("invalidation failure ignored")

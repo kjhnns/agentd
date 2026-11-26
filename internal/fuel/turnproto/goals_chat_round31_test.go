@@ -3,6 +3,8 @@ package turnproto
 import (
 	"fmt"
 	"testing"
+
+	"github.com/kjhnns/agentd/internal/fuel/goals"
 )
 
 func TestGoalsEvidenceAgeNumbers(t *testing.T) {
@@ -14,11 +16,7 @@ func TestGoalsEvidenceAgeNumbers(t *testing.T) {
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			raw := []byte(fmt.Sprintf(`{"operations":[{"kind":"accept_proposal","payload":{}},{"kind":"goal_facts","payload":{"facts":{"age_years":%s,"height_cm":"invalid"}}}]}`, tc.value))
-			a := GoalsEvidence(raw)
-			if len(a.Operations) != 2 {
-				t.Fatal(a)
-			}
-			got := a.Operations[1].Payload.Facts != nil
+			_, got := goals.MinorEvidence(raw, 2026)
 			if got != tc.minor {
 				t.Fatalf("minor=%t want=%t", got, tc.minor)
 			}
