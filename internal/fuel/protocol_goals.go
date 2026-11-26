@@ -801,9 +801,26 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 			return err
 		}
 		out.State = current.State
+		var receipt *ProtocolGoalsReceipt
+		suppressed := false
+		if current.Receipt != nil && current.Receipt.Goals != nil {
+			copy := *current.Receipt.Goals
+			receipt = &copy
+			suppressed, err = s.protocolRestrictGoalReceipt(ctx, receipt)
+			if err != nil {
+				return err
+			}
+		}
 		if old, ok := s.idem.Get(t.ClientID); ok && old.EntryID == t.ID && len(old.Response) > 0 {
 			out.LogJSON = old.Response
 			err := json.Unmarshal(old.Response, &out.Log)
+			if err != nil {
+				return err
+			}
+			if suppressed {
+				out.Log.Blocks = []Block{textBlock(goalMinorReply)}
+				out.LogJSON, err = json.Marshal(out.Log)
+			}
 			if out.Log.Status == StatusFailed {
 				out.State = sqlstore.TurnFailed
 			}
@@ -838,11 +855,11 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 			}
 			out.Log.Blocks = []Block{textBlock(line)}
 		case sqlstore.TurnCommitted:
-			r := current.Receipt.Goals
+			r := receipt
 			if r == nil {
 				return errors.New("goals receipt missing")
 			}
-			if err = e.applyGoalsReceipt(ctx, t, *r); err != nil {
+			if err = e.applyGoalsReceipt(ctx, t, *current.Receipt.Goals); err != nil {
 				if !errors.Is(err, errGoalReceiptDate) {
 					return err
 				}
@@ -892,6 +909,14 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 		return errGoalReceiptDate
 	}
 	s := e.Service
+	suppressed, err := s.protocolRestrictGoalReceipt(ctx, &r)
+	if err != nil {
+		return err
+	}
+	if suppressed {
+		// Publish only the refusal when safety invalidates a receipt's effects.
+		r.DraftChanged = false
+	}
 	marker := "consumer.goal_applied/" + t.ID
 	applied, err := s.local.db.LocalMeta(ctx, marker)
 	if err != nil || applied != "" {
@@ -952,7 +977,7 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 		if err != nil {
 			return err
 		}
-		if r.Save == nil && (current != r.GoalsBefore || draft != r.DraftBefore) {
+		if !suppressed && r.Save == nil && (current != r.GoalsBefore || draft != r.DraftBefore) {
 			return errf(409, "revision_conflict", false, "goals or draft changed before publication")
 		}
 		put := func(key string, v any) error {
@@ -1010,6 +1035,33 @@ func (e *ProtocolExecutor) applyGoalsReceipt(ctx context.Context, t sqlstore.Tur
 		}
 		return db.SetLocalMeta(ctx, marker, "1")
 	})
+}
+
+// Callers hold the account guard through receipt application and rendering.
+// Recheck even applied receipts because replay can follow new minor evidence.
+func (s *Service) protocolRestrictGoalReceipt(ctx context.Context, r *ProtocolGoalsReceipt) (bool, error) {
+	safety, err := protocolReadGoalSafety(ctx, s.local.db)
+	if err != nil || !safety.Ineligible {
+		return false, err
+	}
+	suppressed := false
+	for _, p := range []**ProtocolGoalsProposal{&r.Proposal, &r.Save} {
+		if *p == nil {
+			continue
+		}
+		doc, err := goals.Decode((*p).Document)
+		if err != nil {
+			return false, err
+		}
+		if goalHasEnergy(doc) {
+			*p = nil
+			suppressed = true
+		}
+	}
+	if suppressed {
+		r.Reply = goalMinorReply
+	}
+	return suppressed, nil
 }
 
 func protocolGoalEnergy(d goals.Doc, t goals.Target, in goals.Input) (float64, bool) {
