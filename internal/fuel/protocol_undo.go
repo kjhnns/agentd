@@ -43,7 +43,7 @@ func (e *ProtocolExecutor) selectUndo(ctx context.Context) (protocolUndoSelectio
 	return protocolSelectUndo(ctx, tx, s.o.Now())
 }
 
-// Food writes append rows and journal operations. Reverts append a journal entry.
+// Food changes include fraction choices and imported edits without new rows.
 // Ignore feed publication, goals, plans, workouts and weights.
 func protocolSelectUndo(ctx context.Context, db protocolUndoReader, now time.Time) (protocolUndoSelection, error) {
 	var out protocolUndoSelection
@@ -56,12 +56,13 @@ func protocolSelectUndo(ctx context.Context, db protocolUndoReader, now time.Tim
 	var committed string
 	err = db.QueryRowContext(ctx, `SELECT e.seq,COALESCE(r.outcome,'null'),COALESCE(r.committed_at,'')
  FROM local_events e LEFT JOIN turn_receipts r ON r.turn_id=json_extract(e.payload,'$.entry.id')
- WHERE e.stream='journal' AND (
+ WHERE e.stream='food_import' OR (e.stream='journal' AND (
+ json_type(e.payload,'$.fraction')='object' OR
  EXISTS (SELECT 1 FROM json_each(e.payload,'$.ops') op JOIN local_values v
  ON v.id=json_extract(op.value,'$.op_id') WHERE v.food=1)
  OR (json_extract(r.outcome,'$.reverted_turn_id') IS NOT NULL
  AND e.seq=(SELECT min(first.seq) FROM local_events first
- WHERE first.stream='journal' AND json_extract(first.payload,'$.entry.id')=r.turn_id)))
+ WHERE first.stream='journal' AND json_extract(first.payload,'$.entry.id')=r.turn_id))))
  ORDER BY e.seq DESC LIMIT 1`).Scan(&out.Event, &raw, &committed)
 	if errors.Is(err, sql.ErrNoRows) {
 		out.Refusal = protocolNothingToUndo

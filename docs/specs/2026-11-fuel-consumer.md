@@ -640,7 +640,15 @@ change is visible and reversible, and risky changes need a confirmation that cod
 - `undo_last` undoes the last change to this account's food items or does nothing.
   Code pins the candidate while building context, before the model call. It considers
   every food change, including chat, button logs, relogs, fixes, moves, removals through
-  any route and reverts. Only a revertible chat turn committed at most 24 hours ago is
+  any route and reverts. Fraction choices count even without a correction row, including
+  choosing fraction 1. Imported additions, updates and deletions count even when the
+  row sequence stays the same. The consumer store records an import food-change event
+  in the same transaction when its active external food rows change. An unchanged scan
+  and non-food imports do not record that event. Selection reads these durable events
+  together with journal food operations and fraction choices. It pins their sequence
+  and compares it again inside the revert transaction, so restart and changes during
+  the model call cannot expose an older chat turn.
+  Only a revertible chat turn committed at most 24 hours ago is
   a candidate. Goals, plans without logging, workouts and weights are not food changes.
   At execution the pinned turn must still be the newest food change and still be
   revertible. Code never selects another turn or searches back past a newer change.

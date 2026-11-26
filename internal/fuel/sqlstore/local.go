@@ -221,6 +221,13 @@ func (s *Store) ImportLocal(ctx context.Context, values []LocalValue, date strin
 		return err
 	}
 	defer tx.Rollback()
+	var foodBefore map[string][5]string
+	if s.consumerSchema {
+		foodBefore, err = importedFoodState(ctx, tx)
+		if err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE local_values SET deleted=1 WHERE own=0 AND (?='' OR record_date=?)`, date, date); err != nil {
 		return err
 	}
@@ -298,7 +305,38 @@ func (s *Store) ImportLocal(ctx context.Context, values []LocalValue, date strin
 	if _, err = tx.ExecContext(ctx, `INSERT INTO import_cursor(source,cursor,updated_at) VALUES('local:'||?, ?, ?) ON CONFLICT(source) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at`, date, stamp(at), stamp(at)); err != nil {
 		return err
 	}
+	if s.consumerSchema {
+		foodAfter, err := importedFoodState(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(foodBefore, foodAfter) {
+			// The event sequence fences undo even when an older row keeps its sequence.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO local_events(stream,payload) VALUES('food_import','{}')`); err != nil {
+				return err
+			}
+		}
+	}
 	return tx.Commit()
+}
+
+// Compare committed food state, ignoring the scan's temporary tombstones.
+func importedFoodState(ctx context.Context, tx *sql.Tx) (map[string][5]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,variable,record_date,created_at,coalesce(op_id,''),raw FROM local_values WHERE own=0 AND food=1 AND deleted=0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][5]string{}
+	for rows.Next() {
+		var id string
+		var value [5]string
+		if err := rows.Scan(&id, &value[0], &value[1], &value[2], &value[3], &value[4]); err != nil {
+			return nil, err
+		}
+		out[id] = value
+	}
+	return out, rows.Err()
 }
 
 // LocalPayloadEqual compares all semantic fields, including fields present on
