@@ -214,7 +214,7 @@ func TestProtocolRound21FindingsReplay(t *testing.T) {
 					h.restart()
 					check(true)
 					round21FactTurn(t, h, "adult", goals.Facts{AgeYears: gp(40), Aim: gp("maintain")})
-					check(false)
+					check(true)
 					after, _ := h.svc.local.db.LocalMeta(context.Background(), consumerGoalsKey)
 					if stored != after {
 						t.Fatal("evaluation changed saved document")

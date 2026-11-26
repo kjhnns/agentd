@@ -9,6 +9,7 @@ import (
 
 	"github.com/kjhnns/agentd/internal/fuel/goals"
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
+	"github.com/kjhnns/agentd/internal/fuel/turnproto"
 )
 
 const goalSafetyKey = "consumer.goal_safety/1"
@@ -87,11 +88,10 @@ func protocolLoadGoalSafety(ctx context.Context, db consumerMetaReader) (protoco
 			safety.Facts.WeightDate = safety.StatedDates["weight_kg"]
 		}
 		if draft.Facts.AgeYears != nil {
-			safety.Ineligible = *draft.Facts.AgeYears < 18
-			safety.AgeStatedAt = draft.UpdatedAt
-		} else if draft.Ineligible {
-			safety.Ineligible = true
-			safety.AgeStatedAt = draft.UpdatedAt
+			protocolMarkGoalMinor(&safety, *draft.Facts.AgeYears, draft.UpdatedAt)
+		}
+		if draft.Ineligible {
+			protocolMarkGoalMinor(&safety, 0, draft.UpdatedAt)
 		}
 	}
 	return safety, false, nil
@@ -153,6 +153,84 @@ func completeSafetyFacts(f goals.Facts) bool {
 	return goals.Basis(f).Complete
 }
 
+// protocolMarkGoalMinor is the only function that sets the sticky restriction.
+func protocolMarkGoalMinor(safety *protocolGoalSafety, age int, at time.Time) {
+	if age >= 0 && age < 18 {
+		safety.Ineligible = true
+		safety.AgeStatedAt = at
+	}
+}
+
+// Retain all minor evidence before checking operations or repairing an answer.
+func (e *ProtocolExecutor) rememberGoalEvidence(ctx context.Context, a turnproto.GoalsAnswer, tz string, at time.Time) error {
+	var age *int
+	for _, op := range a.Operations {
+		if op.Kind == "goal_facts" && op.Payload.Facts != nil {
+			n := op.Payload.Facts.AgeYears
+			if n != nil && *n >= 0 && *n < 18 {
+				age = n
+			}
+		}
+		if len(op.Payload.Document) > 0 {
+			doc := protocolGoalAgeDocument(op.Payload.Document)
+			n, err := e.Service.protocolGoalDocumentAge(ctx, doc, at)
+			if err != nil {
+				return err
+			}
+			if n != nil && *n < 18 {
+				age = n
+			}
+		}
+	}
+	if age == nil {
+		return nil
+	}
+	return e.rememberGoalSafety(ctx, goals.Facts{AgeYears: age}, tz)
+}
+
+// Ignore unrelated document errors while extracting age evidence.
+func protocolGoalAgeDocument(raw []byte) goals.Doc {
+	var fields map[string]json.RawMessage
+	var profile map[string]json.RawMessage
+	var doc goals.Doc
+	if json.Unmarshal(raw, &fields) != nil {
+		return doc
+	}
+	_ = json.Unmarshal(fields["tz"], &doc.TZ)
+	if json.Unmarshal(fields["profile"], &profile) != nil {
+		return doc
+	}
+	var year *int
+	if json.Unmarshal(profile["birth_year"], &year) == nil && year != nil {
+		doc.Profile = &goals.Profile{BirthYear: year}
+	}
+	return doc
+}
+
+func (s *Service) protocolGoalDocumentAge(ctx context.Context, doc goals.Doc, at time.Time) (*int, error) {
+	if doc.Profile == nil || doc.Profile.BirthYear == nil {
+		return nil, nil
+	}
+	// An invalid candidate zone cannot hide otherwise valid evidence.
+	if _, err := time.LoadLocation(doc.TZ); err != nil {
+		doc.TZ = ""
+	}
+	date, err := protocolGoalDecisionDate(ctx, s.local.db, doc, at)
+	if err != nil {
+		return nil, err
+	}
+	day, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		return nil, err
+	}
+	year := *doc.Profile.BirthYear
+	if year < 1900 || year > day.Year() {
+		return nil, nil
+	}
+	age := day.Year() - year
+	return &age, nil
+}
+
 // Merge only this turn's statements into the latest stored facts.
 func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.Facts, tz string) error {
 	return e.guarded(ctx, func() error {
@@ -161,16 +239,24 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 			if err != nil {
 				return err
 			}
+			if safety.Ineligible && patch.AgeYears != nil && *patch.AgeYears >= 18 {
+				patch.AgeYears = nil
+			}
 			if patch.AgeYears != nil {
-				safety.Ineligible = *patch.AgeYears < 18
-				safety.AgeStatedAt = e.Service.o.Now()
+				protocolMarkGoalMinor(&safety, *patch.AgeYears, e.Service.o.Now())
 			}
 			valid := patch
 			if valid.AgeYears != nil && *valid.AgeYears >= 0 && *valid.AgeYears < 18 {
 				valid.AgeYears = nil
 			}
 			if len(goals.CheckFacts(valid)) != 0 {
+				if patch.AgeYears != nil && *patch.AgeYears >= 0 && *patch.AgeYears < 18 {
+					return protocolWriteGoalSafety(ctx, tx, safety)
+				}
 				return nil
+			}
+			if patch.AgeYears != nil {
+				safety.AgeStatedAt = e.Service.o.Now()
 			}
 			if safety.StatedDates == nil {
 				safety.StatedDates = map[string]string{}
@@ -203,38 +289,18 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 }
 
 // Callers hold the account write guard. Retain age even when the document is refused.
-func (s *Service) rememberGoalDocument(ctx context.Context, doc goals.Doc, at time.Time, put bool) error {
-	if doc.Profile == nil || doc.Profile.BirthYear == nil {
-		return nil
+func (s *Service) rememberGoalDocument(ctx context.Context, doc goals.Doc, at time.Time) error {
+	age, err := s.protocolGoalDocumentAge(ctx, doc, at)
+	if err != nil || age == nil || *age >= 18 {
+		return err
 	}
 	return s.local.db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
-		date, err := protocolGoalDecisionDate(ctx, tx, doc, at)
-		if err != nil {
-			return err
-		}
-		day, err := time.Parse("2006-01-02", date)
-		if err != nil {
-			return err
-		}
-		year := *doc.Profile.BirthYear
-		if year < 1900 || year > day.Year() {
-			return nil
-		}
-		age := day.Year() - year
-		if age >= 18 && !put {
-			return nil
-		}
 		safety, err := protocolReadGoalSafety(ctx, tx)
 		if err != nil {
 			return err
 		}
-		safety.Ineligible = age < 18
-		safety.AgeStatedAt = at
-		safety.Facts.AgeYears = &age
-		if safety.StatedDates == nil {
-			safety.StatedDates = map[string]string{}
-		}
-		safety.StatedDates["age_years"] = date
+		protocolMarkGoalMinor(&safety, *age, at)
+		safety.Facts.AgeYears = age
 		return protocolWriteGoalSafety(ctx, tx, safety)
 	})
 }

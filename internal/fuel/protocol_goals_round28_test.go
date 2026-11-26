@@ -123,9 +123,9 @@ func TestGoalsRound28DocumentAgePersists(t *testing.T) {
 			if goalReply(out) != goalMinorReply || !round21Safety(t, h).Ineligible {
 				t.Fatal("adult chat document cleared eligibility")
 			}
-			c7PutGoals(t, h, adult, revision, 200)
-			if round21Safety(t, h).Ineligible {
-				t.Fatal("adult PUT failed to clear eligibility")
+			c7PutGoals(t, h, adult, revision, 422)
+			if !round21Safety(t, h).Ineligible {
+				t.Fatal("adult PUT cleared eligibility")
 			}
 		})
 	}
@@ -368,7 +368,7 @@ func TestGoalsRound28DocumentDecisionAge(t *testing.T) {
 							goalAsk("aim"),
 						}}
 					}))
-					if round21Safety(t, h).Ineligible || goalReply(out) == goalMinorReply {
+					if !round21Safety(t, h).Ineligible || goalReply(out) != goalMinorReply {
 						t.Fatal(goalReply(out))
 					}
 				}
@@ -378,7 +378,7 @@ func TestGoalsRound28DocumentDecisionAge(t *testing.T) {
 }
 
 func TestGoalsRound28SafetyAndInvalidationAreAtomic(t *testing.T) {
-	for _, source := range []string{"facts", "document"} {
+	for _, source := range []string{"facts", "document", "answer"} {
 		t.Run(source, func(t *testing.T) {
 			h := newConsumerHarness(t)
 			h.clk.Set(time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC))
@@ -394,8 +394,10 @@ func TestGoalsRound28SafetyAndInvalidationAreAtomic(t *testing.T) {
 			var err error
 			if source == "facts" {
 				err = e.rememberGoalSafety(ctx, goals.Facts{AgeYears: gp(16)}, "UTC")
+			} else if source == "document" {
+				err = h.svc.rememberGoalDocument(ctx, goals.Doc{Schema: goals.Schema, Profile: &goals.Profile{BirthYear: gp(2010)}}, h.clk.Now())
 			} else {
-				err = h.svc.rememberGoalDocument(ctx, goals.Doc{Schema: goals.Schema, Profile: &goals.Profile{BirthYear: gp(2010)}}, h.clk.Now(), false)
+				err = e.rememberGoalEvidence(ctx, turnproto.GoalsAnswer{Operations: []turnproto.GoalsOperation{goalOp("goal_facts", turnproto.GoalsPayload{Facts: &goals.Facts{AgeYears: gp(16), HeightCM: gp(900.0)}})}}, "UTC", h.clk.Now())
 			}
 			if err == nil {
 				t.Fatal("invalidation failure ignored")

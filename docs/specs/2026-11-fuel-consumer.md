@@ -493,9 +493,15 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
   account store, new custom metrics enter the registry, 200 `{revision, warnings}`.
   `DELETE /fuel/goals` `{base_revision}` removes the document (targets off).
   No route may propose or save energy targets or an energy block for an account known to be under 18.
-  A valid document whose `profile.birth_year` gives an age under 18 at the decision date durably marks the safety record through the guarded writer, even when energy makes the PUT fail.
-  Such a PUT with energy is refused with "Energy goals are unavailable under age 18; please discuss nutrition goals with a clinician."; without energy, it stores the document and marks the account.
-  Only an explicit adult age in `goal_facts`, or a valid document with an adult birth year sent through PUT, clears this ineligibility.
+  Such a PUT with energy is refused with "Energy goals are unavailable under age 18; please discuss nutrition goals with a clinician. If your age was entered by mistake, ask the person who runs this Fuel server to reset it."; without energy, it may store the document.
+
+  Once an account is known to be under 18, the restriction is sticky. No fact, document,
+  PUT, acceptance or DELETE clears it. Only the operator can reset a mistaken entry by
+  hand outside the server code.
+
+  Before validation or revision checks, PUT scans the document for a valid minor birth
+  year. It persists the restriction and invalidates pending energy proposals in one
+  guarded transaction, even if the request later fails. Invalid ages are not evidence.
 - `GET /fuel/buttons?limit=N` (default 12, max 40) -> `{pinned, suggested, workouts}`: the
   result of `RankButtons` over the logged items of the last 400 days and the stored
   preferences, plus the workout buttons. `PUT /fuel/buttons/{key}` `{pin_rank, hidden,
@@ -546,8 +552,19 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   `gain`. `diet`, `constraints` and `notes` are never asked for; the user may state them at
   any time); `propose_goals {base_revision, document}`; `accept_proposal {proposal_id}`.
   (Revised 2026-11-25: the first version asked one fact per turn, nine turns.)
-- Facts come first: code validates and merges the turn's `goal_facts` and persists their safety effect before a clinical reply, refusal or failed proposal; an under-18 age invalidates a pending energy proposal in the same guarded write.
-  The reply for that turn is the clinical sentence when `clinical_topic` is set, otherwise the fixed minor sentence when an under-18 age was supplied.
+- Minor evidence comes first: code scans the whole decoded answer for every `goal_facts`
+  age and every proposed or pasted document's `profile.birth_year`, before ordering,
+  validation, early returns or repair. A valid age from 0 to 17 persists the restriction
+  and invalidates pending energy proposals in one guarded transaction. Invalid sibling
+  fields do not hide valid age evidence. Later errors and repairs cannot undo this write.
+
+  The restriction is sticky across facts, documents, PUT, acceptance and DELETE. Adult
+  ages from the model are ignored and get the fixed minor sentence. Only the operator
+  can reset a mistaken entry by hand outside the server code. Goals without energy may
+  still be proposed and saved; code asks no energy interview questions while restricted.
+  The reply when a minor age is supplied is the clinical sentence if `clinical_topic`
+  is set, otherwise the fixed minor sentence from C7.
+
   A `goal_facts` with every fact null is a no-op accepted beside any operation and may be omitted when the message states no fact.
 - When a turn completes the last group and carries no other request, CODE makes the proposal in that same turn from the starting document (`goals.Template`), with no extra turn or model arithmetic.
   A completing turn's requested targets and custom metric definitions overlay that template by metric and period, using the same dated inputs and safety facts as proposal validation.
@@ -574,12 +591,17 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   Clamp sentences name each adjusted quantity, such as "daily energy target" or "energy baseline", use its final adjustment, and deduplicate identical adjustments.
   When the baseline and target move to the same number for the same reason, code uses one sentence: "The lowest energy target I can propose for you is 1300 kcal per day. I used that."
   Different resulting numbers keep separate sentences.
+  A tolerance-only change describes the final range and unchanged centre, using the
+  summary's rounded bounds: "I narrowed the range so that it stays inside the allowed
+  limits: 1300 to 1500 kcal per day. The centre stayed at 1400 kcal per day."
+  "I used that" appears only when the centre, cap, floor or baseline moved to that number.
   "I used your requested targets for ..." lists only metrics whose requested targets remain unchanged; code omits that sentence when none remain.
   PUT and acceptance validate the exact document without clamping, including both range bounds, and refuse an out-of-bounds target with the fixed refusal sentence and nearest allowed limit.
   No clinical advice: the existing clinical rule applies.
 - These energy guards also apply to `PUT /fuel/goals` when the account has a complete basis; without a basis the PUT route retains its C7 behavior, including the unconditional minor restriction.
-  A goals-chat document whose valid `profile.birth_year` gives an age under 18 at the decision date durably marks the safety record through the guarded writer, even if the proposal is refused.
-  No route may propose or save energy targets or an energy block while that record is ineligible; only an explicit adult age in `goal_facts` or a valid adult birth-year document through PUT clears it.
+  A document's age is the decision year minus its valid birth year, even if other fields
+  are invalid. An invalid candidate timezone uses the account calendar for this scan.
+  No route may propose or save energy targets or an energy block while restricted.
   The number scan cannot tell 900 mg from 900 kcal; every outcome stays inside the guards.
 - The answer of a goals turn: the entry response carries, besides the reply text, a block
   `{"type": "goals_proposal", "proposal_id", "base_revision", "document", "summary"}` when

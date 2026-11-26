@@ -86,3 +86,37 @@ func goalsProposalSchema() fields {
 	energy["properties"].(fields)["baseline_kcal"] = number(0, 7000000)
 	return schema
 }
+
+// GoalsEvidence extracts independent fields before envelope validation.
+// Invalid siblings cannot conceal a valid numeric age.
+func GoalsEvidence(raw []byte) GoalsAnswer {
+	var envelope struct {
+		Operations []json.RawMessage `json:"operations"`
+	}
+	var answer GoalsAnswer
+	if json.Unmarshal(raw, &envelope) != nil {
+		return answer
+	}
+	for _, rawOp := range envelope.Operations {
+		var op struct {
+			Kind    string                     `json:"kind"`
+			Payload map[string]json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(rawOp, &op) != nil {
+			continue
+		}
+		evidence := GoalsOperation{Kind: op.Kind}
+		evidence.Payload.Document = op.Payload["document"]
+		if op.Kind == "goal_facts" {
+			var facts map[string]json.RawMessage
+			if json.Unmarshal(op.Payload["facts"], &facts) == nil {
+				var age *int
+				if json.Unmarshal(facts["age_years"], &age) == nil && age != nil && *age >= 0 && *age < 18 {
+					evidence.Payload.Facts = &goals.Facts{AgeYears: age}
+				}
+			}
+		}
+		answer.Operations = append(answer.Operations, evidence)
+	}
+	return answer
+}

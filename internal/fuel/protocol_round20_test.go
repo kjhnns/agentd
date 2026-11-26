@@ -106,11 +106,11 @@ func TestProtocolRound20SafetyReplay(t *testing.T) {
 						// A new interview also needs its conversation-only aim.
 						facts.Aim = gp("maintain")
 						corrected := goalRun(t, h, "adult-correction", "actually 40", tr)
-						if goalProposal(corrected) == nil {
-							t.Fatal("adult correction failed", goalReply(corrected))
+						if goalProposal(corrected) != nil || goalReply(corrected) != goalMinorReply {
+							t.Fatal("adult correction accepted", goalReply(corrected))
 						}
 						safety, err := protocolReadGoalSafety(ctx, h.svc.local.db)
-						if err != nil || safety.Ineligible || *safety.Facts.AgeYears != 40 {
+						if err != nil || !safety.Ineligible || *safety.Facts.AgeYears >= 18 {
 							t.Fatal("adult flag", safety, err)
 						}
 					}
