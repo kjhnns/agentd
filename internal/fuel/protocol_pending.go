@@ -358,6 +358,11 @@ func (e *ProtocolExecutor) finishConfirmation(ctx context.Context, t sqlstore.Tu
 }
 func protocolPendingReference(a turnproto.Answer) (ProtocolConfirm, bool) {
 	for _, op := range a.Operations {
+		if op.Kind == turnproto.UndoLastKind {
+			return ProtocolConfirm{}, false
+		}
+	}
+	for _, op := range a.Operations {
 		if p, ok := op.Payload.(turnproto.Pending); ok {
 			if len(a.Operations) != 1 || a.ClinicalTopic {
 				return ProtocolConfirm{}, true
@@ -392,6 +397,11 @@ func protocolRawConfirmation(raw []byte) bool {
 		return false
 	}
 	for _, op := range envelope.Operations {
+		if op.Kind == "undo_last" {
+			return false
+		}
+	}
+	for _, op := range envelope.Operations {
 		if op.Kind == "accept_pending" || op.Kind == "reject_pending" {
 			return true
 		}
@@ -414,6 +424,11 @@ func protocolRawRefusal(raw []byte, photo bool) string {
 	}
 	if json.Unmarshal(raw, &envelope) != nil {
 		return ""
+	}
+	for _, op := range envelope.Operations {
+		if op.Kind == "undo_last" {
+			return ""
+		}
 	}
 	ids := map[string]bool{}
 	for _, op := range envelope.Operations {

@@ -79,6 +79,11 @@ func (s *Service) handleProtocolRevert(w http.ResponseWriter, r *http.Request) {
 // Revert hides exactly the receipt's appended rows, restoring the prior reducer state.
 // The receipt and tombstones commit under the same SQLite writer transaction.
 func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (ProtocolResult, error) {
+	return e.revertTurn(ctx, id, clientID, nil, ProtocolTurn{})
+}
+
+// Chat reverts finish the admitted turn in the same transaction as the restoration.
+func (e *ProtocolExecutor) revertTurn(ctx context.Context, id, clientID string, admitted *sqlstore.Turn, chat ProtocolTurn) (ProtocolResult, error) {
 	var result ProtocolResult
 	err := e.guarded(ctx, func() error {
 		s := e.Service
@@ -86,17 +91,6 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 		defer s.stateMu.Unlock()
 		if !s.o.Consumer || s.local.export {
 			return errf(409, "revert_unavailable", false, "this store cannot revert a turn")
-		}
-		original, err := e.Store.GetTurn(ctx, id)
-		if err != nil {
-			return err
-		}
-		if original.Receipt == nil {
-			return errf(409, "revert_unavailable", false, "turn has no committed receipt")
-		}
-		var old ProtocolReceipt
-		if err := json.Unmarshal(original.Receipt.Outcome, &old); err != nil {
-			return err
 		}
 		u := url.URL{Scheme: "file", Path: s.o.StorePath}
 		q := u.Query()
@@ -120,7 +114,7 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 		hash := protocolHash(struct{ Route, ID string }{"revert", id})
 		var priorID, priorHash string
 		err = conn.QueryRowContext(ctx, "SELECT id,request_hash FROM turns WHERE client_id=?", clientID).Scan(&priorID, &priorHash)
-		if err == nil {
+		if err == nil && admitted == nil {
 			if priorHash != hash {
 				return sqlstore.ErrConflict
 			}
@@ -135,7 +129,34 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 			result = ProtocolResult{TurnID: priorID, State: sqlstore.TurnCommitted, Replay: true, Receipt: &receipt, ReceiptJSON: raw}
 			return nil
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if admitted != nil {
+			if err != nil || priorID != admitted.ID || priorHash != admitted.RequestHash {
+				return sqlstore.ErrConflict
+			}
+			// Receipt order matches Telegram /undo; completed reverts are skipped.
+			err = conn.QueryRowContext(ctx, `SELECT r.turn_id FROM turn_receipts r
+ WHERE json_extract(r.outcome,'$.reverted_turn_id') IS NULL
+ AND json_array_length(r.outcome,'$.revert_bindings')>0
+ AND NOT EXISTS (SELECT 1 FROM turn_receipts used WHERE json_extract(used.outcome,'$.reverted_turn_id')=r.turn_id)
+ ORDER BY r.rowid DESC LIMIT 1`).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errProtocolNothingToUndo
+			}
+			if err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var outcome []byte
+		if err := conn.QueryRowContext(ctx, `SELECT r.outcome FROM turns t LEFT JOIN turn_receipts r ON r.turn_id=t.id WHERE t.id=?`, id).Scan(&outcome); err != nil {
+			return err
+		}
+		if outcome == nil {
+			return errf(409, "revert_unavailable", false, "turn has no committed receipt")
+		}
+		var old ProtocolReceipt
+		if err := json.Unmarshal(outcome, &old); err != nil {
 			return err
 		}
 		conflict := func() error {
@@ -188,7 +209,16 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 		now := s.o.Now()
 		turnID := newID("en_")
 		t := sqlstore.Turn{ID: turnID, ClientID: clientID, RequestHash: hash, AcceptedAt: now}
-		_, receipt, journal := protocolEmptyReceipt(t, old.Turn, protocolRevertSummary(old))
+		turn := old.Turn
+		if admitted != nil {
+			t = *admitted
+			turnID = t.ID
+			turn = chat
+		}
+		_, receipt, journal := protocolEmptyReceipt(t, turn, protocolRevertSummary(old))
+		if admitted != nil {
+			receipt.Execution = protocolExecution(ctx)
+		}
 		receipt.RevertedTurnID = id
 		receipt.RevertBindings = old.RevertBindings
 		for date, totals := range old.Days {
@@ -220,8 +250,22 @@ func (e *ProtocolExecutor) revert(ctx context.Context, id, clientID string) (Pro
 			Turn ProtocolTurn `json:"turn"`
 		}{receipt.Turn})
 		at := now.UTC().Format(time.RFC3339Nano)
-		if _, err := conn.ExecContext(ctx, `INSERT INTO turns(id,client_id,request_hash,state,backend,profile,accepted_at,updated_at,metadata) VALUES(?,?,?,'committed','code','revert/1',?,?,?)`, turnID, clientID, hash, at, at, metadata); err != nil {
-			return err
+		if admitted == nil {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO turns(id,client_id,request_hash,state,backend,profile,accepted_at,updated_at,metadata) VALUES(?,?,?,'committed','code','revert/1',?,?,?)`, turnID, clientID, hash, at, at, metadata); err != nil {
+				return err
+			}
+		} else {
+			res, err := conn.ExecContext(ctx, `UPDATE turns SET state='committed',updated_at=? WHERE id=? AND state='accepted' AND request_hash=?`, at, turnID, t.RequestHash)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return sqlstore.ErrConflict
+			}
 		}
 		if _, err := conn.ExecContext(ctx, `INSERT INTO turn_receipts(turn_id,outcome,committed_at) VALUES(?,?,?)`, turnID, raw, at); err != nil {
 			return err
@@ -309,4 +353,29 @@ func protocolRevertSummary(r ProtocolReceipt) string {
 		return "Reverted the changes from this turn."
 	}
 	return strings.Join(lines, " ")
+}
+
+var errProtocolNothingToUndo = errors.New("protocol: nothing to undo")
+
+const protocolNothingToUndo = "There is no turn that can be undone."
+const protocolUndoUnavailable = "Undo is unavailable for this store."
+const protocolUndoConflict = "The last change cannot be undone because its items changed afterward or it was already undone."
+
+func (e *ProtocolExecutor) undoLast(ctx context.Context, turn sqlstore.Turn, req ProtocolExecuteRequest) (ProtocolResult, error) {
+	result, err := e.revertTurn(ctx, "", turn.ClientID, &turn, req.Context.Turn)
+	if err == nil || result.State == sqlstore.TurnCommitted {
+		return result, err
+	}
+	var api *apiError
+	switch {
+	case errors.Is(err, errProtocolNothingToUndo):
+		req.fixedReply = protocolNothingToUndo
+	case errors.As(err, &api) && api.code == "revert_unavailable":
+		req.fixedReply = protocolUndoUnavailable
+	case errors.As(err, &api) && api.code == "revert_conflict":
+		req.fixedReply = protocolUndoConflict
+	default:
+		return e.fail(ctx, turn, "commit_rejected", nil, err)
+	}
+	return e.finishConfirmation(ctx, turn, req, ProtocolConfirm{})
 }

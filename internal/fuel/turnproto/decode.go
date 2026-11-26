@@ -103,6 +103,8 @@ func decodePayload(k Kind, b []byte) (any, error) {
 		p = &Add{}
 	case FixKind:
 		p = &Fix{}
+	case UndoLastKind:
+		return nil, nil
 	case RemoveKind:
 		p = &Remove{}
 	case MoveKind:

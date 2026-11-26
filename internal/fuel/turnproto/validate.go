@@ -53,7 +53,7 @@ func Validate(a Answer, c Context) (*Normalized, []Issue) {
 	c = clone(c)
 	c.ProposedOperations = a.Operations
 	n := &Normalized{validated: true, operations: a.Operations, context: c, clinical: a.ClinicalTopic}
-	if errs := validateSequence(n); len(errs) > 0 {
+	if errs := validateSequence(n, a.Reply); len(errs) > 0 {
 		return nil, errs
 	}
 	if _, errs := run(n, true); len(errs) > 0 {
@@ -113,13 +113,25 @@ func selected(r ItemRef, c Context, group bool) (Item, error) {
 	}
 	return it, nil
 }
-func validateSequence(n *Normalized) []Issue {
+func validateSequence(n *Normalized, reply json.RawMessage) []Issue {
 	c := n.context
 	seen := map[string]bool{}
 	stages := map[string]int{}
 	saves := 0
 	answeringAsks := 0
 	fail := func(op string, e error) []Issue { return []Issue{pathError(op, e)} }
+	for _, o := range n.operations {
+		if o.Kind == UndoLastKind {
+			if len(c.PhotoIDs) > 0 {
+				return fail(o.OpID, issue("photo", "undo_photo", "Send undo_last as text without a photo."))
+			}
+			for _, other := range n.operations {
+				if other.OpID != o.OpID && other.Kind != AskKind {
+					return fail(o.OpID, issue("kind", "undo_exclusive", "undo_last cannot accompany another write operation."))
+				}
+			}
+		}
+	}
 	for _, o := range n.operations {
 		c.CurrentOperationID = o.OpID
 		if seen[o.OpID] {

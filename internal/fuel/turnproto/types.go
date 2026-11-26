@@ -26,6 +26,7 @@ const (
 	AddKind           Kind = "add"
 	FixKind           Kind = "fix"
 	RemoveKind        Kind = "remove"
+	UndoLastKind      Kind = "undo_last"
 	MoveKind          Kind = "move"
 	RelogKind         Kind = "relog"
 	SaveDishesKind    Kind = "save_dishes"
@@ -43,11 +44,12 @@ type Answer struct {
 }
 
 // Payload is a value of Add, Fix, Remove, Move, Relog, SaveDishes, Plan,
-// ProposeGoals or Ask. Decode and Validate check its kind and shape.
+// ProposeGoals or Ask. UndoLastKind has no payload.
+// Decode and Validate check its kind and shape.
 type Operation struct {
 	OpID    string `json:"op_id"`
 	Kind    Kind   `json:"kind"`
-	Payload any    `json:"payload"`
+	Payload any    `json:"payload,omitempty"`
 }
 type Disambiguator struct {
 	Kind     string `json:"kind"`

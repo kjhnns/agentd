@@ -481,6 +481,11 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 		providerRequest.Context = append(providerRequest.Context, '}')
 		err = nil
 	}
+	for _, op := range normalized.Operations() {
+		if op.Kind == turnproto.UndoLastKind {
+			return e.undoLast(ctx, turn, req)
+		}
+	}
 	var result ProtocolResult
 	err = e.guarded(ctx, func() error {
 		s.stateMu.Lock()

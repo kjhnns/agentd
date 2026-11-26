@@ -1569,6 +1569,25 @@
             "payload"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "undo_last"
+              ],
+              "type": "string"
+            },
+            "op_id": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "required": [
+            "kind",
+            "op_id"
+          ],
+          "type": "object"
         }
       ]
     },

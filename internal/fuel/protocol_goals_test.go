@@ -299,7 +299,7 @@ func TestGoalsGuards(t *testing.T) {
 }
 
 func TestGoalsFoodPrefixFrozen(t *testing.T) {
-	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "18c7ae2db5956e0501bf3fe283eb86e929e0fba1976eed0f8595b3e43edd0273"}, {ProtocolOptimizedInstructions, "f8f8be9c663593c4d084ec6a974a7f4c48ae8ce96ddec61ecd90daa6873acc3a"}} {
+	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "4bea312da6514f28c2ac061296efb8ee51d749e85481f08bd9c30e86675164b3"}, {ProtocolOptimizedInstructions, "f13f9816e88f5eef8be5576c9d5f9927e01e2dd6f47f0fbf143e196e1cb4d6b7"}} {
 		if fmt.Sprintf("%x", sha256.Sum256([]byte(tc.text))) != tc.sha {
 			t.Fatal("food prefix instructions changed")
 		}

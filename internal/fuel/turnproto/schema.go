@@ -92,6 +92,7 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 		"reject_pending": obj(fields{"pending_id": ref("id")}),
 		"add":            obj(fields{"when": ref("when"), "item": ref("food"), "dish": nullable(d["dish_ref"].(fields)), "duplicate": ref("duplicate")}),
 		"fix":            obj(fields{"target": ref("item_ref"), "change": ref("change"), "evidence": ref("evidence")}),
+		"undo_last":      obj(fields{}),
 		"remove":         obj(fields{"target": ref("item_ref")}),
 		"move":           obj(fields{"targets": array(ref("item_ref"), 1, 12), "when": ref("when")}),
 		"relog":          obj(fields{"source": ref("relog_source"), "scale": number(0.5, 2), "when": ref("when"), "duplicate": ref("duplicate")}),
@@ -110,6 +111,10 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	kinds := sortedKeys(payloads)
 	variants := []any{}
 	for _, kind := range kinds {
+		if kind == string(UndoLastKind) {
+			variants = append(variants, obj(fields{"op_id": ref("id"), "kind": enum(kind)}))
+			continue
+		}
 		d[kind] = payloads[kind]
 		variants = append(variants, obj(fields{"op_id": ref("id"), "kind": enum(kind), "payload": ref(kind)}))
 	}

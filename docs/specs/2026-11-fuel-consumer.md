@@ -327,6 +327,12 @@ With `turn_protocol_optimized = true`, food answers use compact/3. The model rea
 language and supplies structured operations; code never infers nutrients or levers
 from item names. The legacy path keeps its existing behaviour.
 
+- Both long and compact food answers support `undo_last` as
+  `{"op_id":"u","kind":"undo_last"}`, with no payload or target.
+  Use it for taking back the last change without naming a food, amount or time;
+  named-item requests retain `remove` and its guards.
+  Model replies must work in chat without directing the user to app controls;
+  an answering `ask` that directs the user to controls is invalid and needs repair.
 - A food has `item`, `kind`, `portion_g`, `volume_ml`, `nutrients`, `custom`,
   `details`, and `l`. An add groups foods sharing `when` and `duplicate` in `foods`.
 - Nutrient columns are kcal, protein_g, carbs_g, fat_g, sat_fat_g, net_carbs_g,
@@ -596,6 +602,21 @@ change is visible and reversible, and risky changes need a confirmation that cod
   turn added, changed, moved or removed to its state before the turn, in one transaction.
   It answers 409 and changes nothing when an affected item changed afterwards. A turn is
   reverted at most once. A revert cannot be reverted.
+- `undo_last` selects the newest committed item-changing receipt in this account,
+  ordered by receipt insertion, skipping reverts and turns already reverted.
+  It uses the same atomic restoration, item-version checks, one-revert limit,
+  result shape and code-rendered undo sentence as the turn revert route.
+  A second `undo_last` selects the preceding remaining turn; it never reverts a revert.
+  Selection stops at a changed newest turn rather than falling back to an older one.
+  No candidate returns "There is no turn that can be undone."; a selected turn
+  that fails the revert checks returns "The last change cannot be undone because
+  its items changed afterward or it was already undone."
+  A store that cannot support turn reversion returns "Undo is unavailable for this store."
+  No refusal changes food; the admitted chat turn and its reply remain durable.
+  `undo_last` is refused with repair in every photo turn and beside any other write
+  operation, including another `undo_last`; an answering `ask` may accompany it.
+  Telegram `/undo` currently restricts selection to its linked chat and skips changed
+  candidates; chat `undo_last` is account-wide and stops on a conflict.
 - A turn that needs a confirmation writes nothing and returns a block `{"type":
   "confirm", "pending_id", "question", "accept_label", "refuse_label"}`. The client
   answers with `POST /fuel/log` `{client_id, confirm: {pending_id, accept}}` (no text, no
