@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"unicode/utf8"
 )
 
 // MinorEvidence visits every key occurrence before any typed decoding.
 // Invalid JSON contributes no evidence, including an incomplete suffix.
 func MinorEvidence(raw []byte, decisionYear int) (int, bool) {
+	// Bytes that are not valid UTF-8 are not JSON: no evidence, as for any
+	// other malformed input (the decoder would replace the bad bytes and go on).
+	if !utf8.Valid(raw) {
+		return 0, false
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	type frame struct {

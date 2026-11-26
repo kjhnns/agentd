@@ -352,14 +352,17 @@ func TestGoalsRound28AccountDecisionAge(t *testing.T) {
 		minor      bool
 	}{
 		{"previous calendar year", "Etc/GMT+12", true},
-		{"adult birthday year", "UTC", false},
+		// Review 15: the scan takes the age in the earliest calendar on Earth
+		// (UTC-12), so it is never more lenient than a later check in another
+		// calendar. At 01:00 UTC on 1 January that is still the old year.
+		{"account already in the new year", "UTC", true},
 	} {
 		for _, source := range []string{"PUT", "chat"} {
 			t.Run(tc.name+"/"+source, func(t *testing.T) {
 				h := newConsumerHarness(t)
 				h.clk.Set(time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC))
 				base := c7PutGoals(t, h, fmt.Sprintf(`{"schema":"fuel.goals/1","tz":%q}`, tc.zone), nil, 200)
-				// Raw evidence uses the existing account calendar even if the candidate changes it.
+				// Raw evidence uses the earliest calendar year, whatever zone the account or the candidate names.
 				doc := goals.Doc{Schema: goals.Schema, TZ: "UTC", Profile: &goals.Profile{BirthYear: gp(2008)}}
 				raw, _ := json.Marshal(doc)
 				if source == "PUT" {

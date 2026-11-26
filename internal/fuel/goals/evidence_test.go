@@ -204,3 +204,18 @@ func TestMinorEvidenceGenerated(t *testing.T) {
 		t.Fatalf("generated coverage: minors=%d adults=%d", minors, adults)
 	}
 }
+
+// Review 15, low: bytes that are not valid UTF-8 are not JSON and give no evidence.
+func TestMinorEvidenceIgnoresInvalidUTF8(t *testing.T) {
+	for _, raw := range [][]byte{
+		[]byte("{\"note\":\"\xff\",\"x\":{\"age_years\":16}}"),
+		[]byte("{\"x\":{\"age_years\":16},\"note\":\"\xff\"}"),
+	} {
+		if _, minor := MinorEvidence(raw, 2026); minor {
+			t.Fatalf("evidence from invalid UTF-8: %q", raw)
+		}
+	}
+	if _, minor := MinorEvidence([]byte(`{"x":{"age_years":16}}`), 2026); !minor {
+		t.Fatal("valid input lost its evidence")
+	}
+}

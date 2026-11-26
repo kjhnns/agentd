@@ -224,17 +224,18 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 	})
 }
 
+// protocolEarliestYear is the calendar year of the last time zone on Earth to
+// leave the old year (UTC-12). An age from a birth year is taken in that year,
+// so the raw evidence scan is never more lenient than a later check in the
+// account's or a candidate document's calendar: around New Year the scan can
+// call a person one year younger for up to 26 hours, never one year older.
+func protocolEarliestYear(at time.Time) int {
+	return at.UTC().Add(-12 * time.Hour).Year()
+}
+
 // Callers hold the account write guard. Retain age even when the document is refused.
 func (s *Service) rememberGoalDocument(ctx context.Context, raw []byte, at time.Time) error {
-	date, err := protocolGoalDecisionDate(ctx, s.local.db, goals.Doc{}, at)
-	if err != nil {
-		return err
-	}
-	day, err := time.Parse("2006-01-02", date)
-	if err != nil {
-		return err
-	}
-	age, minor := goals.MinorEvidence(raw, day.Year())
+	age, minor := goals.MinorEvidence(raw, protocolEarliestYear(at))
 	if !minor {
 		return nil
 	}
