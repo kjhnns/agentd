@@ -490,7 +490,7 @@ func TestWhisperKeyConfig(t *testing.T) {
 							})}
 							asr = w
 						}
-						s := &Service{o: Options{ASR: asr, StateDir: t.TempDir(), ASRTimeout: time.Second}}
+						s := &Service{serviceState: &serviceState{o: Options{ASR: asr, StateDir: t.TempDir(), ASRTimeout: time.Second}}}
 						text, apiErr := s.transcribe(context.Background(), []byte("audio"), ".wav")
 						if want == "" {
 							if calls != 0 || apiErr == nil || !strings.Contains(fmt.Sprint(apiErr), "voice transcription is not configured") {

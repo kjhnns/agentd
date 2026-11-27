@@ -191,7 +191,11 @@ func (a *AccountHandler) dispatch(w http.ResponseWriter, r *http.Request) {
 		accountError(w, accounts.ErrUnauthorized)
 		return
 	}
-	svc.Handler().ServeHTTP(w, r)
+	if s, ok := svc.(*Service); ok {
+		s.serveAccount(w, r)
+	} else {
+		svc.Handler().ServeHTTP(w, r)
+	}
 }
 
 // reserveTurn adapts a validated request body to the admission hook.

@@ -229,6 +229,9 @@ func (s *Service) consumerDeleteGoals(r *http.Request, db *sqlstore.Store, raw [
 }
 
 func (s *Service) consumerToday(ctx context.Context, db consumerMetaReader) (string, error) {
+	if s.o.Consumer && s.o.AccountID != "" && s.calendar != nil {
+		return s.accountToday(ctx)
+	}
 	_, doc, err := consumerGoals(ctx, db)
 	if err != nil {
 		return "", err

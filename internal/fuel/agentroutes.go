@@ -157,17 +157,16 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if claim.replay != nil {
+			if err := s.replayRequestCalendar(ctx, body.LocalTime); err != nil {
+				consumerError(w, err)
+				return
+			}
 			s.replayLog(ctx, w, *claim.replay)
 			return
 		}
 		defer claim.release()
 	}
 
-	targets, terr := s.loadTargets()
-	if terr != nil {
-		writeErr(w, errf(http.StatusServiceUnavailable, "targets_invalid", false, "targets invalid"))
-		return
-	}
 	eatenAt := now
 	if turn != nil {
 		eatenAt = turn.at // the receipt time of the user's message, not the clock
@@ -179,6 +178,11 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		eatenAt = t
+	}
+	targets, terr := s.requestTargets(ctx, body.LocalTime)
+	if terr != nil {
+		consumerError(w, terr)
+		return
 	}
 	date := eatenAt.In(targets.loc).Format("2006-01-02")
 	requestDate := date
@@ -238,6 +242,10 @@ func (s *Service) handleItems(w http.ResponseWriter, r *http.Request) {
 			Data: originalRowData(its[i], opID, ""), Macros: its[i].Orig, CreatedAt: now, State: OpPending, Attempts: 1, LastTry: s.o.Now()})
 	}
 	tWrite := time.Now()
+	if err := s.rememberRequestOffset(ctx, body.LocalTime); err != nil {
+		consumerError(w, err)
+		return
+	}
 	s.stateMu.Lock()
 	persistErr := s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &entry, Items: its, Ops: ops})
 	s.stateMu.Unlock()

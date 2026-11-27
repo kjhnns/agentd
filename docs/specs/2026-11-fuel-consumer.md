@@ -54,7 +54,8 @@ the app must keep decoding every response of the server.
 - `tz` is an IANA zone name (checked with time.LoadLocation). `eating_window` has `start`
   and `end` as HH:MM with start before end. Both are data for the caller (day boundary and
   pace); this package only validates them. For consumer accounts, a stored `tz` is
-  a fallback after the request phone offset and remembered account offset.
+  a fallback after the request phone offset and remembered account offset on every
+  consumer route (C7).
 - `profile`: `sex` is `male`, `female` or `other`. `reference_weight_kg` (bounds as
   `weight_kg`) is a fixed mass for `per_kg` targets.
 - `energy.mode`: `fixed` or `baseline_plus_workouts`. `baseline_kcal` is required when the
@@ -511,9 +512,23 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
 
 For `Consumer` with an `AccountID`, the calendar uses the offset of request
 `local_time`, then remembered `protocol.utc_offset`, then the goals document's `tz`,
-then UTC. The same resolver serves ingress, default dates, validation, day and week
-views, eating-window pace and goals chat. Telegram keeps its legacy UTC `local_time`
-in the hashed request. Its trusted in-process context carries the remembered offset,
+then UTC. This rule holds for every consumer route, including relog, items, move,
+spread tap and apply, fix, undo, fraction, day, week, snapshot, recent, frequent,
+workouts and weights. It governs default dates, today, day and week boundaries,
+wall-clock times, eating windows and days-back limits. Routes without `local_time`
+use the remembered offset, then the goals zone, then UTC. A move preserves each
+item's wall-clock time in this calendar. A nonexistent destination time moves
+forward by the DST gap; a repeated time takes its first occurrence. The calendar
+freezes on its first use, after any route-local timestamp validation, and stays
+fixed through response rendering. Resolution does not persist an offset. The existing
+offset writer remembers an admitted phone offset once in the accepted write phase.
+For consumer accounts with `TurnProtocolEnabled=false`, the legacy food handler for
+`POST /fuel/log` uses the remembered offset, goals `tz`, then UTC, ignores the
+request offset, and does not persist its calendar for response recovery.
+Requests refused before admission leave the remembered offset unchanged. Stored
+instants remain real instants; existing data is not migrated. The under-18 date rules and energy floor retain their own rules.
+Telegram keeps its legacy UTC `local_time` in the hashed request. Its trusted
+in-process context carries the remembered offset,
 then the goals zone, then UTC as the admitted calendar. The message instant remains
 `EffectiveAt`, including its original clock across a processing midnight. Telegram
 never updates the remembered phone offset. Legacy mode without an `AccountID` keeps its existing goals-zone precedence.

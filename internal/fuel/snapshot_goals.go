@@ -17,11 +17,15 @@ type snapshotGoals struct {
 }
 
 // loadSnapshotGoals leaves the legacy input untouched unless goals are enabled.
-func (s *Service) loadSnapshotGoals(in *snapInput) error {
+func (s *Service) loadSnapshotGoals(in *snapInput, contexts ...context.Context) error {
 	if !s.o.Consumer || in.goals != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.o.Budget)
+	parent := context.Background()
+	if s.o.AccountID != "" && len(contexts) > 0 {
+		parent = contexts[0]
+	}
+	ctx, cancel := context.WithTimeout(parent, s.o.Budget)
 	defer cancel()
 	doc, _, err := s.consumerGoals(ctx)
 	if err != nil || doc == nil {

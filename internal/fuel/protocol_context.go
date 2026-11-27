@@ -859,7 +859,15 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 		cache.days[source] = &dayCache{rows: sourceRows, ok: true}
 	}
 	rows, _, _ = cache.Rows(date)
-	view := &Service{cache: cache, journal: s.journal, photos: s.photos, recal: s.recal, o: s.o}
+	view := &Service{serviceState: &serviceState{cache: cache, journal: s.journal, photos: s.photos, recal: s.recal, o: s.o}}
+	loc := time.UTC
+	if s.o.Consumer && s.o.AccountID != "" {
+		var err error
+		loc, err = s.accountLocation(ctx)
+		if err != nil {
+			return ProtocolDay{}, err
+		}
+	}
 	day := ProtocolDay{Date: date, ProtocolCollection: protocolCollection([]ProtocolItem{}), Totals: map[string]float64{}, Unknown: map[string]int{}}
 	for _, d := range view.dayItems(date) {
 		g := itemGroup(rows, d.RowKey)
@@ -894,7 +902,7 @@ func (r *ProtocolServiceReader) ProtocolDay(ctx context.Context, date string) (P
 		for _, row := range g.rows {
 			part := *g
 			part.rows = []Value{row}
-			changes = append(changes, itemChanges(&part, time.UTC)...)
+			changes = append(changes, itemChanges(&part, loc)...)
 		}
 		it.Changes = protocolCollection(changes)
 		if d.Unit != nil {
@@ -1111,8 +1119,8 @@ func (r *ProtocolServiceReader) protocolLegacySnapshot(date string) (Snapshot, e
 	s.varMu.Lock()
 	vars := append([]VarInfo{}, s.varList...)
 	s.varMu.Unlock()
-	view := &Service{o: options, targets: &frozen, targetsSeen: true, cache: s.cache,
-		journal: s.journal, strava: newStravaIndex(s.o.StravaDir), steps: s.steps, calib: s.calib, records: s.records, varList: vars}
+	view := &Service{serviceState: &serviceState{o: options, targets: &frozen, targetsSeen: true, cache: s.cache,
+		journal: s.journal, strava: newStravaIndex(s.o.StravaDir), steps: s.steps, calib: s.calib, records: s.records, varList: vars}}
 	return view.snapshotFor(date)
 }
 
@@ -1308,8 +1316,8 @@ func (r *ProtocolServiceReader) protocolSnapshot(ctx context.Context, requested 
 	}
 	closeSnapshot := func() { _ = db.Close(); cleanup() }
 	fail := func(err error) (ProtocolReaders, func(), error) { closeSnapshot(); return ProtocolReaders{}, nil, err }
-	view := &Service{o: s.o, journal: newJournalState(), feed: &Feed{}, recal: s.recal,
-		photos: s.photos, steps: s.steps, calib: s.calib, records: s.records, strava: s.strava}
+	view := &Service{serviceState: &serviceState{o: s.o, journal: newJournalState(), feed: &Feed{}, recal: s.recal,
+		photos: s.photos, steps: s.steps, calib: s.calib, records: s.records, strava: s.strava}}
 	now := s.o.Now()
 	view.o.Now = func() time.Time { return now }
 	view.local = &localStore{db: db, food: s.local.food}

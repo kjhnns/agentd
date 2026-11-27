@@ -307,6 +307,9 @@ func buildAccounts(cfg fuel.DaemonConfig) (*fuel.AccountHandler, *accounts.Store
 		store.Close()
 		return nil, nil, err
 	}
+	if cfg.ConsumerEnabled && !cfg.TurnProtocolEnabled {
+		log.Print("consumer accounts with the turn protocol off use the remembered calendar on POST /fuel/log")
+	}
 	var handler *fuel.AccountHandler
 	idle, _ := time.ParseDuration(cfg.ServiceIdle)
 	registry, err := fuel.NewRegistry(cfg.AccountsRoot, cfg.ServicesMaxOpen, idle, cfg.ModelSlots, func(ctx context.Context, id, dir string, slots chan struct{}) (fuel.AccountService, error) {

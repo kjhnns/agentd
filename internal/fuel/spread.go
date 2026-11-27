@@ -430,6 +430,10 @@ func (s *Service) applySpread(w http.ResponseWriter, r *http.Request, clientID, 
 		return
 	}
 	if claim.replay != nil {
+		if err := s.replayRequestCalendar(ctx, localTime); err != nil {
+			consumerError(w, err)
+			return
+		}
 		e, ok := s.journal.Entry(claim.replay.EntryID)
 		if !ok {
 			writeErr(w, errf(500, "internal", false, "spread entry missing"))
@@ -474,9 +478,9 @@ func (s *Service) applySpread(w http.ResponseWriter, r *http.Request, clientID, 
 			return
 		}
 	}
-	targets, err := s.loadTargets()
+	targets, err := s.requestTargets(ctx, localTime)
 	if err != nil {
-		writeErr(w, errf(503, "targets_invalid", false, "targets invalid"))
+		consumerError(w, err)
 		return
 	}
 	date := at.In(targets.loc).Format("2006-01-02")
@@ -582,6 +586,10 @@ func (s *Service) applySpread(w http.ResponseWriter, r *http.Request, clientID, 
 		// New items make this a meal even when the batch also corrects
 		// earlier items. Keep those corrections in FixOps/FixLines.
 		e.Intent = "log"
+	}
+	if err := s.rememberRequestOffset(ctx, localTime); err != nil {
+		consumerError(w, err)
+		return
 	}
 	s.stateMu.Lock()
 	err = s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &e, Items: its, Ops: ops})

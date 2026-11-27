@@ -663,7 +663,7 @@ func (in *snapInput) weekCompact() *WeekCompact {
 
 // handleWeek serves GET /fuel/week (19.4).
 func (s *Service) handleWeek(w http.ResponseWriter, r *http.Request) {
-	today := s.today()
+	today := s.today(r.Context())
 	date := r.URL.Query().Get("date")
 	if date == "" {
 		date = today

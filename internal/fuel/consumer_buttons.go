@@ -343,6 +343,10 @@ func (s *Service) handleButtonLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if claim.replay != nil {
+		if err := s.replayRequestCalendar(ctx, body.LocalTime); err != nil {
+			consumerError(w, err)
+			return
+		}
 		s.replayLog(ctx, w, *claim.replay)
 		return
 	}
@@ -367,6 +371,12 @@ func (s *Service) handleButtonLog(w http.ResponseWriter, r *http.Request) {
 		eatenAt = t
 	}
 
+	if s.o.Consumer && s.o.AccountID != "" {
+		if _, err := s.protocolRequestLocation(ctx, body.LocalTime); err != nil {
+			consumerError(w, err)
+			return
+		}
+	}
 	var src *RecentItem
 	var scale float64
 	err = s.consumerWrite(ctx, func() error {

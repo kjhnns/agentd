@@ -152,6 +152,10 @@ func (s *Service) admitHTTPGoals(w http.ResponseWriter, r *http.Request, in logI
 		return
 	}
 	in.Via = viaOf(r.Context())
+	if s.o.Consumer && s.o.AccountID != "" && !s.o.TurnProtocolEnabled {
+		// Goals use their validated timestamp instead of the old food handler's fallback.
+		s = s.calendarView(nil)
+	}
 	s.runHTTPProtocol(ctx, w, in, nil, nil, at, now, time.UTC)
 }
 

@@ -153,7 +153,12 @@ func amountsAfter(g *group, eff, origM Macros) (portion, volume *float64) {
 // re-reads today when stale). It reports whether today is fresh and all
 // days are loaded.
 func (s *Service) loadWindow(ctx context.Context) bool {
-	today := s.today()
+	if s.o.Consumer && s.o.AccountID != "" {
+		if _, err := s.accountLocation(ctx); err != nil {
+			return false
+		}
+	}
+	today := s.today(ctx)
 	// Today and yesterday must be fresh (60 s / 2 min, spec 5); older days
 	// at most an hour old (the background loop rolls through the window
 	// every 10 min, so this rarely reads synchronously). Any failed read
@@ -633,17 +638,16 @@ func (s *Service) handleRelog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if claim.replay != nil {
+			if err := s.replayRequestCalendar(ctx, body.LocalTime); err != nil {
+				consumerError(w, err)
+				return
+			}
 			s.replayLog(ctx, w, *claim.replay)
 			return
 		}
 		defer claim.release()
 	}
 
-	targets, terr := s.loadTargets()
-	if terr != nil {
-		writeErr(w, errf(http.StatusServiceUnavailable, "targets_invalid", false, "targets invalid"))
-		return
-	}
 	eatenAt := now
 	if turn != nil {
 		eatenAt = turn.at // the receipt time of the user's message
@@ -659,6 +663,11 @@ func (s *Service) handleRelog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		eatenAt = t
+	}
+	targets, terr := s.requestTargets(ctx, body.LocalTime)
+	if terr != nil {
+		consumerError(w, terr)
+		return
 	}
 	date := eatenAt.In(targets.loc).Format("2006-01-02")
 
@@ -713,6 +722,10 @@ func (s *Service) handleRelog(w http.ResponseWriter, r *http.Request) {
 		Attempts: 1, LastTry: s.o.Now()}
 
 	tWrite := time.Now()
+	if err := s.rememberRequestOffset(ctx, body.LocalTime); err != nil {
+		consumerError(w, err)
+		return
+	}
 	s.stateMu.Lock()
 	persistErr := s.journal.AppendCtx(ctx, journalRec{T: "txn", Entry: &entry, Items: []Item{it}, Ops: []Op{op}})
 	s.stateMu.Unlock()

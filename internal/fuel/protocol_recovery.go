@@ -234,7 +234,7 @@ func (e *ProtocolExecutor) RebuildProtocolMemory(ctx context.Context) error {
 		protocolRevertJournal(s.journal, receipt)
 	}
 	unlock()
-	return s.cache.refreshLocalLocked(ctx, s.today())
+	return s.cache.refreshLocalLocked(ctx, s.today(ctx))
 }
 
 // sweepProtocolSnapshots runs under startup authority after prior owners stop.

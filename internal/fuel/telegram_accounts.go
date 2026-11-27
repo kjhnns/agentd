@@ -832,7 +832,11 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 						service.gate(http.HandlerFunc(service.telegramSaveGoals)).ServeHTTP(rec, r)
 					}
 				} else {
-					svc.Handler().ServeHTTP(rec, r)
+					if service, ok := svc.(*Service); ok {
+						service.serveAccount(rec, r)
+					} else {
+						svc.Handler().ServeHTTP(rec, r)
+					}
 				}
 				if service, ok := svc.(*Service); ok && j.mode.String == "goals" && rec.Code == http.StatusOK {
 					var response struct {
@@ -1149,7 +1153,7 @@ func (b *TelegramAccountsBot) telegramAction(w http.ResponseWriter, r *http.Requ
 	request.Body = io.NopCloser(bytes.NewReader(raw))
 	request.ContentLength = int64(len(raw))
 	request.Header.Set("Content-Type", "application/json")
-	s.Handler().ServeHTTP(w, request)
+	s.serveAccount(w, request)
 }
 
 // Preserve the structured action footer when a long account reply is clipped.

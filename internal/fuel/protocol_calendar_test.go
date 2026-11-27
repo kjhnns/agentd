@@ -269,6 +269,9 @@ func TestConsumerPhoneOffsetChangesMoveUndo(t *testing.T) {
 	if err != nil || len(moved.Items) != 1 || moved.Items[0].Name != "Pizza" {
 		t.Fatalf("moved=%+v err=%v", moved, err)
 	}
+	if clock := moved.Items[0].EatenAt.In(protocolOffsetZone(3600)).Format("15:04"); clock != "01:31" {
+		t.Fatalf("move changed the account wall clock: %s", clock)
+	}
 	check("2026-11-26", 0)
 	check("2026-11-27", 100, moved.Items[0].ItemID)
 	at = at.Add(time.Minute)
@@ -484,7 +487,7 @@ func TestTelegramBaseRequestGolden(t *testing.T) {
 	calls := 0
 	bot := NewTelegramBot(TelegramOptions{Token: tgTok, API: "http://telegram.test", Client: api.client, Now: func() time.Time { return at }, DisableGauges: true, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		in, err := (&Service{}).readLogInput(w, r)
+		in, err := (&Service{serviceState: &serviceState{}}).readLogInput(w, r)
 		if err != nil {
 			t.Fatal(err)
 		}

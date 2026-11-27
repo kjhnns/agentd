@@ -502,11 +502,14 @@ func (v *recordsView) fill(s *Snapshot, date string, t *Targets, cl ClinicianCfg
 // ---- service ----
 
 // recordsViewNow builds the view from the cache and the store.
-func (s *Service) recordsViewNow() *recordsView {
+func (s *Service) recordsViewNow(locations ...*time.Location) *recordsView {
 	t, _ := s.loadTargets()
 	loc := time.UTC
 	if t != nil {
 		loc = t.loc
+	}
+	if len(locations) > 0 {
+		loc = locations[0]
 	}
 	rows := s.cache.RecordRows()
 	v := buildRecordsView(rows, s.records.all(), loc, s.cache.RecordsReadAt())

@@ -25,10 +25,36 @@ func accountDate(at time.Time, loc *time.Location) string {
 	return at.In(loc).Format("2006-01-02")
 }
 
+// accountCalendarTargets returns a fresh targets value for this calendar.
+func (s *Service) accountCalendarTargets(ctx context.Context, localTime string) (*Targets, error) {
+	t := accountTargets()
+	loc, err := s.protocolRequestLocation(ctx, localTime)
+	if err != nil {
+		return nil, err
+	}
+	t.loc, t.TZ = loc, loc.String()
+	return t, nil
+}
+
+// requestTargets resolves a calendar without admitting or persisting the request.
+func (s *Service) requestTargets(ctx context.Context, localTime string) (*Targets, error) {
+	if !s.o.Consumer || s.o.AccountID == "" {
+		t, err := s.loadTargets()
+		if err != nil {
+			return nil, errf(503, "targets_invalid", false, "targets invalid")
+		}
+		return t, nil
+	}
+	return s.accountCalendarTargets(ctx, localTime)
+}
+
 // accountLocation is shared by ingress, default dates and date validation.
 func (s *Service) accountLocation(ctx context.Context) (*time.Location, error) {
 	if s.o.Consumer && s.o.AccountID != "" {
 		if loc, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
+			if s.calendar != nil && s.calendar.cached() == nil {
+				return s.calendar.location(ctx, nil, "", loc)
+			}
 			return loc, nil
 		}
 		return s.protocolRequestLocation(ctx, "")
@@ -85,9 +111,11 @@ func protocolOffsetZone(offset int) *time.Location {
 	return time.FixedZone(name, seconds)
 }
 func (s *Service) protocolRequestLocation(ctx context.Context, localTime string) (*time.Location, error) {
-	if p, ok := TelegramPrincipalFromContext(ctx); ok && s.o.Consumer && p.AccountID == s.o.AccountID {
-		if loc, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
-			return loc, nil
+	var admitted *time.Location
+	if s.o.Consumer && s.o.AccountID != "" {
+		_, telegram := TelegramPrincipalFromContext(ctx)
+		if localTime == "" || telegram {
+			admitted, _ = ctx.Value(protocolLocationKey{}).(*time.Location)
 		}
 	}
 	if s.o.AccountID == "" {
@@ -110,11 +138,43 @@ func (s *Service) protocolRequestLocation(ctx context.Context, localTime string)
 		}
 		return accountLocation(doc, fallback)
 	}
-	_, doc, err := consumerGoalsDocument(ctx, s.local.db)
+	if admitted != nil && s.calendar == nil {
+		return admitted, nil
+	}
+	if s.local == nil {
+		if s.calendar != nil && s.calendar.cached() != nil {
+			return s.calendar.location(ctx, nil, localTime, admitted)
+		}
+		return nil, fmt.Errorf("consumer store unavailable")
+	}
+	// Calendar reads must also work while a transaction holds the writer.
+	var db consumerMetaReader = s.local.db
+	if s.local.calendar != nil {
+		db = s.local.calendar
+	}
+	if s.calendar != nil {
+		return s.calendar.location(ctx, db, localTime, admitted)
+	}
+	if admitted != nil {
+		return admitted, nil
+	}
+	return resolveAccountCalendar(ctx, db, localTime)
+}
+
+// resolveAccountCalendar reads only the metadata needed by the winning source.
+func resolveAccountCalendar(ctx context.Context, db consumerMetaReader, localTime string) (*time.Location, error) {
+	if localTime != "" {
+		return consumerCalendarLocation(ctx, db, nil, localTime)
+	}
+	loc, err := protocolRememberedLocation(ctx, db)
+	if err != nil || loc != nil {
+		return loc, err
+	}
+	_, doc, err := consumerGoalsDocument(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	return consumerCalendarLocation(ctx, s.local.db, doc, localTime)
+	return accountLocation(doc, time.UTC)
 }
 
 // consumerCalendarLocation shares the phone calendar across account readers.
@@ -196,6 +256,9 @@ func (s *Service) protocolSnapshot(ctx context.Context, date string, turn Protoc
 	loc, err := protocolLoadLocation(turn.TZ)
 	if err != nil {
 		return Snapshot{}, err
+	}
+	if s.o.Consumer && s.o.AccountID != "" {
+		s = s.calendarView(loc)
 	}
 	return s.snapshotForContext(context.WithValue(ctx, protocolLocationKey{}, loc), date)
 }

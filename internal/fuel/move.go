@@ -74,6 +74,46 @@ func localClock(date string, minute int, loc *time.Location) time.Time {
 	return time.Date(d.Year(), d.Month(), d.Day(), minute/60, minute%60, 0, 0, loc)
 }
 
+// moveClock makes the documented DST choice explicit for accounts.
+// Legacy moves keep time.Date's existing choice.
+func moveClock(date string, minute int, loc *time.Location, account bool) time.Time {
+	at := localClock(date, minute, loc)
+	if !account {
+		return at
+	}
+	wall := localClock(date, minute, time.UTC)
+	_, offset := at.Zone()
+	offsets := []int{offset}
+	start, end := at.ZoneBounds()
+	if !start.IsZero() {
+		_, before := start.Add(-time.Nanosecond).Zone()
+		offsets = append(offsets, before)
+	}
+	if !end.IsZero() {
+		_, after := end.Zone()
+		offsets = append(offsets, after)
+	}
+	var first, forward time.Time
+	var forwardWall time.Time
+	for _, offset := range offsets {
+		candidate := wall.Add(-time.Duration(offset) * time.Second).In(loc)
+		local := time.Date(candidate.Year(), candidate.Month(), candidate.Day(), candidate.Hour(), candidate.Minute(), 0, 0, time.UTC)
+		if local.Equal(wall) && (first.IsZero() || candidate.Before(first)) {
+			first = candidate
+		}
+		if local.After(wall) && (forward.IsZero() || local.Before(forwardWall)) {
+			forward, forwardWall = candidate, local
+		}
+	}
+	if !first.IsZero() {
+		return first
+	}
+	if !forward.IsZero() {
+		return forward
+	}
+	return at
+}
+
 // ---- move ----
 
 // moveTargets resolves what a "move" means: no targets = every active item
@@ -194,12 +234,12 @@ func (s *Service) moveTargets(out *ModelOutput) ([]DayItem, []string) {
 // done (PairOp), so a crash or a rejection can leave the item on its old
 // day or on the new one, never on both and never on neither.
 func (s *Service) finishMove(ctx context.Context, w http.ResponseWriter, out *ModelOutput, clientID, hash, userText string, now, t0 time.Time, lat map[string]int, preset *movePreset) {
-	targets, terr := s.loadTargets()
+	targets, terr := s.requestTargets(ctx, "")
 	if terr != nil {
 		writeErr(w, errf(http.StatusServiceUnavailable, "targets_invalid", false, "targets invalid"))
 		return
 	}
-	today := s.today()
+	today := s.today(ctx)
 	answer := func(date string, lines []FixLine, stand []Item, items []Item, ops []Op, release func()) {
 		if preset != nil && preset.turn != nil {
 			s.turnMove(ctx, w, preset.turn, clientID, hash, date, lines, stand, items, ops, release)
@@ -336,7 +376,7 @@ func (s *Service) finishMove(ctx context.Context, w http.ResponseWriter, out *Mo
 		eff := g.c.effective()
 		portion, _ := amountsAfter(g, eff, func() Macros { m := macrosFromData(g.orig.Data); m.normalizeNetCarbs(); return m }())
 		clock := old.EatenAt.In(targets.loc)
-		at := localClock(date, clock.Hour()*60+clock.Minute(), targets.loc)
+		at := moveClock(date, clock.Hour()*60+clock.Minute(), targets.loc, s.o.Consumer && s.o.AccountID != "")
 		basis, _ := g.orig.Data["portion_basis"].(string)
 		if basis == "" {
 			basis = "unspecified"

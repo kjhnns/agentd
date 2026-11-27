@@ -936,14 +936,14 @@ func protocolAddAt(w turnproto.When, t ProtocolTurn, account bool) (time.Time, e
 }
 
 // Moves preserve the selected item's clock, including a stated replacement.
-func protocolMoveAt(w turnproto.When, t ProtocolTurn) time.Time {
+func protocolMoveAt(w turnproto.When, t ProtocolTurn, account bool) time.Time {
 	loc, _ := protocolLoadLocation(t.TZ)
 	clock := t.EffectiveAt.In(loc).Format("15:04")
 	if w.Time != nil {
 		clock = *w.Time
 	}
 	minute, _ := parseHHMM(clock)
-	return localClock(w.Date, minute, loc)
+	return moveClock(w.Date, minute, loc, account)
 }
 
 func protocolAssociation(a *turnproto.Association, spreads map[string]string) SpreadItem {
@@ -1399,7 +1399,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 						basis = "unspecified"
 					}
 					ls := reduceLevers(g)
-					moved := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), EntryID: entry.ID, Date: m.After.When.Date, Name: it.Name, PortionG: portion, Basis: basis, Kind: it.Kind, Orig: requiredKnown(eff), EatenAt: protocolMoveAt(m.After.When, c.Turn), levers: ls.amount, brew: ls.brew}
+					moved := Item{SpreadItem: spreadItemFromGroup(g), ID: newID("it_"), EntryID: entry.ID, Date: m.After.When.Date, Name: it.Name, PortionG: portion, Basis: basis, Kind: it.Kind, Orig: requiredKnown(eff), EatenAt: protocolMoveAt(m.After.When, c.Turn, s.o.Consumer && s.o.AccountID != ""), levers: ls.amount, brew: ls.brew}
 					moved.ItemMetrics = itemMetricsForGroup(g)
 					opID := newID("op_")
 					photo, _ := g.orig.Data["photo_ref"].(string)

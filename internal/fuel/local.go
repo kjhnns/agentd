@@ -17,11 +17,16 @@ import (
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 )
 
+type calendarStore interface {
+	consumerMetaReader
+	Close() error
+}
+
 // localStore implements the existing read interface entirely from SQLite.
 // The remote client is private to import/export background work.
 type localStore struct {
 	db       *sqlstore.Store
-	calendar *sqlstore.Store
+	calendar calendarStore
 	remote   Variables
 	food     string
 	defaults []VarInfo

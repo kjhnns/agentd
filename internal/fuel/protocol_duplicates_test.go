@@ -83,7 +83,7 @@ func TestProtocolWriteSummaryOrder(t *testing.T) {
 			}
 			j.apply(journalRec{T: "txn", Entry: &e, Ops: ops})
 			for i := 0; i < 20; i++ {
-				if got := protocolWriteSummary(&Service{journal: j}, e); got != "original a; original b" {
+				if got := protocolWriteSummary(&Service{serviceState: &serviceState{journal: j}}, e); got != "original a; original b" {
 					t.Fatal(got)
 				}
 			}
@@ -188,7 +188,7 @@ func TestProtocolPendingTelegramAvailability(t *testing.T) {
 		{name: "read error", err: errors.New("jobs unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &Service{o: Options{AccountID: "ac_test"}, journal: newJournalState(), feed: &Feed{}}
+			s := &Service{serviceState: &serviceState{o: Options{AccountID: "ac_test"}, journal: newJournalState(), feed: &Feed{}}}
 			pending := &protocolPendingTelegramFake{turns: ProtocolCollection[ProtocolTelegramTurn]{Items: []ProtocolTelegramTurn{}, Complete: tc.omitted == 0, OmittedCount: tc.omitted, Unavailable: tc.unavailable}, err: tc.err}
 			r := &ProtocolServiceReader{Service: s, PendingTelegram: pending}
 			if tc.missing {

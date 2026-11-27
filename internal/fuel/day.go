@@ -146,7 +146,7 @@ func (s *Service) dayItems(date string) []DayItem {
 }
 
 func (s *Service) handleDay(w http.ResponseWriter, r *http.Request) {
-	today := s.today()
+	today := s.today(r.Context())
 	date := r.URL.Query().Get("date")
 	if date == "" {
 		date = today

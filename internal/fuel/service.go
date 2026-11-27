@@ -102,6 +102,13 @@ type Options struct {
 
 // Service is the fast path. Construct with New, then Start, then Handler.
 type Service struct {
+	*serviceState
+	calendar *requestCalendar
+}
+
+// serviceState owns shared account data and synchronization.
+// Request views share this pointer and never copy locks.
+type serviceState struct {
 	legacyAccountID     string
 	accountWriteMu      sync.Mutex
 	accountPruned       time.Time
@@ -333,7 +340,7 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fuel: photos: %w", err)
 	}
-	s := &Service{
+	s := &Service{serviceState: &serviceState{
 		legacyAccountID: legacyID, o: o, journal: j, idem: idem, feed: feed, photos: ph,
 		strava:  newStravaIndex(o.StravaDir),
 		inflReq: map[string]*inflightReq{},
@@ -341,7 +348,7 @@ func New(o Options) (*Service, error) {
 		q:       questionState{turn: make(chan struct{}, 1)},
 		chat:    chatState{sem: make(chan struct{}, 1), turns: map[string]*chatTurn{}, live: map[string]bool{}},
 		kick:    make(chan struct{}, 1),
-	}
+	}}
 	if o.AccountID == "" {
 		rs, err := openRecalStore(filepath.Join(o.StateDir, "recal.jsonl"))
 		if err != nil {
@@ -483,7 +490,17 @@ func (s *Service) materializeFeed(ctx context.Context, minAge time.Duration) {
 
 // loadTargets (re)reads the targets file when its mtime changed. Missing:
 // defaults, logged once. Invalid: routes answer 503 targets_invalid.
+// Consumer accounts receive a fresh calendar view instead of file targets.
 func (s *Service) loadTargets() (*Targets, error) {
+	if s.o.Consumer && s.o.AccountID != "" {
+		t := accountTargets()
+		if s.calendar != nil {
+			if loc := s.calendar.cached(); loc != nil {
+				t.loc, t.TZ = loc, loc.String()
+			}
+		}
+		return t, nil
+	}
 	s.targetsMu.Lock()
 	defer s.targetsMu.Unlock()
 	if s.o.AccountID != "" {
@@ -598,6 +615,10 @@ func (s *Service) Resolve(ctx context.Context) error {
 	// composition rows, makes the calibration run again (18.5 step 1): an
 	// edit by another writer and a new weigh-in are inputs too.
 	s.cache.onChange = func(date string) {
+		// Account targets disable calibration.
+		if s.o.Consumer && s.o.AccountID != "" {
+			return
+		}
 		// The date in targets.tz (not UTC: just after local midnight the day
 		// before is already a past day).
 		if date == "body" || date < s.today() {
@@ -737,20 +758,32 @@ func (op Op) LastTryOr() time.Time {
 	return op.CreatedAt
 }
 
-func (s *Service) today() string {
-	t, _ := s.loadTargets()
-	if s.o.Consumer && t != nil {
-		calendar := s
-		if s.local != nil && s.local.calendar != nil {
-			// Consumer writes can ask for today while holding the writer connection.
-			// Reuse the targets view and read committed goals on a separate connection.
-			options := s.o
-			options.TargetsFile = ""
-			frozen := *t
-			frozen.isDefaults = true
-			calendar = &Service{o: options, local: &localStore{db: s.local.calendar}, targets: &frozen, targetsSeen: true}
+func (s *Service) today(contexts ...context.Context) string {
+	if s.o.Consumer && s.o.AccountID != "" {
+		parent := context.Background()
+		if len(contexts) > 0 {
+			parent = contexts[0]
 		}
-		if date, err := calendar.accountToday(context.Background()); err == nil {
+		ctx, cancel := context.WithTimeout(parent, s.o.Budget)
+		defer cancel()
+		if date, err := s.accountToday(ctx); err == nil {
+			return date
+		}
+	}
+	t, _ := s.loadTargets()
+	if s.o.Consumer && s.o.AccountID != "" && t != nil {
+		return accountDate(s.o.Now(), t.loc)
+	}
+	if s.o.Consumer && t != nil {
+		if s.local != nil && s.local.calendar != nil {
+			// Read committed goals while a consumer transaction holds the writer.
+			_, doc, err := consumerGoalsDocument(context.Background(), s.local.calendar)
+			if err == nil {
+				if loc, err := accountLocation(doc, t.loc); err == nil {
+					return accountDate(s.o.Now(), loc)
+				}
+			}
+		} else if date, err := s.accountToday(context.Background()); err == nil {
 			return date
 		}
 	}
@@ -1693,7 +1726,12 @@ func (s *Service) itemStates(e Entry) []ItemState {
 // snapshotFor computes the snapshot of a date from the cache. Rows and the
 // revision are captured under the cache lock, so they always match.
 func (s *Service) snapshotFor(date string) (Snapshot, error) {
-	return s.snapshotForContext(context.Background(), date)
+	if !s.o.Consumer || s.o.AccountID == "" {
+		return s.snapshotForContext(context.Background(), date)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.o.Budget)
+	defer cancel()
+	return s.snapshotForContext(ctx, date)
 }
 
 func (s *Service) snapshotForContext(ctx context.Context, date string) (Snapshot, error) {
@@ -1707,7 +1745,12 @@ func (s *Service) snapshotForContext(ctx context.Context, date string) (Snapshot
 // snapInputFor captures ONE view of the cache for a date: what the snapshot
 // and the week view (section 19) are both computed from.
 func (s *Service) snapInputFor(date string) (snapInput, error) {
-	return s.snapInputForContext(context.Background(), date)
+	if !s.o.Consumer || s.o.AccountID == "" {
+		return s.snapInputForContext(context.Background(), date)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.o.Budget)
+	defer cancel()
+	return s.snapInputForContext(ctx, date)
 }
 
 func (s *Service) snapInputForContext(ctx context.Context, date string) (snapInput, error) {
@@ -1723,6 +1766,9 @@ func (s *Service) snapInputForContext(ctx context.Context, date string) (snapInp
 		copy := *t
 		copy.loc = loc
 		t = &copy
+		if s.o.AccountID != "" {
+			s = s.calendarView(loc)
+		}
 	}
 	var acts []Activity
 	var stravaAt time.Time
@@ -1769,6 +1815,10 @@ func (s *Service) snapInputForContext(ctx context.Context, date string) (snapInp
 		_, fetched, _ = s.cache.rowsLocked(date)
 		rev = s.journal.Revision(date)
 	})
+	var recordsLocation []*time.Location
+	if s.o.Consumer && s.o.AccountID != "" {
+		recordsLocation = []*time.Location{t.loc}
+	}
 	si.nums = func(d string) []numVal { return nums[d] }
 	si.legacy = func(d string) bool { return strength[d] }
 	si.acts = acts
@@ -1783,7 +1833,7 @@ func (s *Service) snapInputForContext(ctx context.Context, date string) (snapInp
 		acts:     acts,
 		stravaAt: stravaAt,
 		si:       si,
-		recs:     s.recordsViewNow(),
+		recs:     s.recordsViewNow(recordsLocation...),
 		days:     map[string]*dayData{},
 	}
 	steps := s.steps.Snapshot()
@@ -1797,7 +1847,7 @@ func (s *Service) snapInputForContext(ctx context.Context, date string) (snapInp
 		},
 	}
 	in.calib, in.drift = s.calibFor(t, asOf.In(t.loc).Format("2006-01-02"))
-	if err := s.loadSnapshotGoals(&in); err != nil {
+	if err := s.loadSnapshotGoals(&in, ctx); err != nil {
 		return snapInput{}, err
 	}
 	return in, nil
