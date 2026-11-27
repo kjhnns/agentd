@@ -10,11 +10,10 @@ Deploy target: Joe's Mac, LaunchDaemon com.joe_pa.agentd, runtime home
 ~/.agentd/, listening on 127.0.0.1:8788. This checkout is source only.
 
 ## Layout
+Fuel (fueld, its specs, deploy files and tests) moved to the repository kjhnns/fuel on 2026-11-28, with its history.
 cmd/agentd/           the agentd binary (serve, run, chat, smoke, memory, init-workspace)
-cmd/fueld/            the Fuel service: /fuel/* only, own config + state (deploy/fueld.service)
 internal/             config, eventbus, runlog, harness/claudecode, channel/{telegram,web,watch},
-                      session, scheduler, notify, media, api, cli, workspace,
-                      fuel (used by cmd/fueld only; docs/specs/2026-10-fuel-api.md)
+                      session, scheduler, notify, media, api, cli, workspace
 config.example.toml   the only config committed; the real config.toml is gitignored
 
 ## Commands
