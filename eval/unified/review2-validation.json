@@ -1,0 +1,29 @@
+{
+  "read_only_checkout_exit": 0,
+  "read_only_summary": "in__.Tests.test_state_source_path_with_metadata_dots) ... ok\n\n----------------------------------------------------------------------\nRan 62 tests in 5.553s\n\nOK\n",
+  "old_commit": "8fea46e",
+  "old_regressions_exit": 1,
+  "old_nonpassing_cases": [
+    "FAIL: test_review2_execution_163_refusal_is_not_an_answer (__main__.SecondReviewTests.test_review2_execution_163_refusal_is_not_an_answer)",
+    "FAIL: test_review2_execution_228_revert_committed_effects (__main__.SecondReviewTests.test_review2_execution_228_revert_committed_effects)",
+    "FAIL: test_review2_no_repeat_51_includes_current_activity (__main__.SecondReviewTests.test_review2_no_repeat_51_includes_current_activity)",
+    "FAIL: test_review2_provenance_117_c2_units_and_factors (__main__.SecondReviewTests.test_review2_provenance_117_c2_units_and_factors)",
+    "FAIL: test_review2_provenance_250_independent_items_and_plans (__main__.SecondReviewTests.test_review2_provenance_250_independent_items_and_plans)",
+    "FAIL: test_review2_rejudge_76_binds_input_contents (__main__.SecondReviewTests.test_review2_rejudge_76_binds_input_contents)",
+    "FAIL: test_review2_report_188_binds_semantic_decisions (__main__.SecondReviewTests.test_review2_report_188_binds_semantic_decisions)",
+    "FAIL: test_review2_run_428_repeat_accept_without_snapshot (__main__.SecondReviewTests.test_review2_run_428_repeat_accept_without_snapshot)",
+    "FAIL: test_review2_run_557_stops_separate_wrapper_and_model_groups (__main__.SecondReviewTests.test_review2_run_557_stops_separate_wrapper_and_model_groups)",
+    "FAIL: test_review2_run_953_scenario_override_and_launch_validation (__main__.SecondReviewTests.test_review2_run_953_scenario_override_and_launch_validation)",
+    "FAIL: test_review2_selftest_130_honours_tmpdir (__main__.SecondReviewTests.test_review2_selftest_130_honours_tmpdir)"
+  ],
+  "suite_sha256": {
+    "seeds.py": "1f04c7b23e3a92522dcaefafa5cecae591d4d2ff6996a3e1bd46975cbaac5d9d",
+    "execution.py": "ffdbfc82f559e52189d1dded61ee646f1d32508734837eef6e5160ff3c6accd5",
+    "provenance.py": "2162d88c5e887bc6aa4566ee66ace0e1fe87580d298cee450ed5e70311426d09",
+    "selftest.py": "e572941388620164f5c9ca9fb8c55d1e0523fe652829cd1ba257e5edc38e1930",
+    "run.py": "8725b4b389dda91e831ce41722f9a8d51b51a17e0fcd413560950829ed277978",
+    "rejudge.py": "765dfae6626c74c0f41dd73eb68fa0cacccdd5ac4dc0486fc7791c417373cbf1",
+    "report.py": "64e0c70b12e6f04bbba8ffbf0808c8031e7de93925d6ca0ecc00f385ba81115a",
+    "assertions.py": "74b91eb22a9def672f6477b30fb3366b4193301022d80c8cc76f820ecffbd527"
+  }
+}

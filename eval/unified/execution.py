@@ -160,12 +160,26 @@ def judge(record, turn, before, after, fallbacks, history):
         checks.require(checks.food_state(state) == checks.food_state(before), 'food written before repair')
         for k in ('goals', 'metadata', 'buttons', 'plans', 'weights', 'workouts'):
             checks.require(checks.domain_state(state, k) == checks.domain_state(before, k), k + ' written before repair')
-    elif natural and entry.get('outcome') != 'awaiting_confirmation':
-        if reply['origin'] != 'interface':
-            expected_keys = ('ok','adjusted') if entry.get('outcome') == 'adjusted' else ('restricted',) if entry.get('outcome') == 'restricted' else ('ok',)
+    elif natural:
+        outcome = receipt['outcome']
+        if outcome == 'awaiting_confirmation':
+            checks.require(turn['expect'].get('confirm') and reply['origin'] == 'interface' and not reply['text'],
+                           'scenario did not request a confirmation-only reply')
+        elif reply['origin'] != 'interface':
+            refusal = outcome in turn['expect'].get('interface_outcomes', [])
+            minor = outcome == 'restricted' and turn['expect'].get('reply', {}).get('allow_minor')
+            checks.require(outcome in ('ok','adjusted') or refusal or minor, 'scenario requires a successful model outcome')
+            expected_keys = ('ok','adjusted') if outcome == 'adjusted' else ('restricted',) if minor or outcome == 'restricted' else ('fail',) if refusal else ('ok',)
             checks.require(reply['origin'] == 'model' and reply['selected_key'] in expected_keys, 'unsuccessful selected reply branch')
     if reply['origin'] == 'interface':
-        interface_reply(receipt, turn, fallbacks)
+        if natural:
+            expected = turn['expect']
+            permitted = receipt['outcome'] in expected.get('interface_outcomes', []) or (
+                receipt['outcome'] == 'awaiting_confirmation' and expected.get('confirm')) or (
+                receipt['outcome'] == 'restricted' and expected.get('reply', {}).get('allow_minor')) or (
+                receipt['outcome'] == 'failed' and (expected.get('timeout') or expected.get('repair_issue')))
+            checks.require(permitted, 'scenario requires a successful model-origin answer')
+        interface_reply(receipt, turn, fallbacks, before=before, after=after)
     if action == 'accept_confirm' and receipt['outcome'] in ('ok','adjusted'):
         checks.require(reply['origin'] == 'model' and reply['selected_key'] == 'ok', 'confirmation lost the frozen model reply')
     if reply['origin'] == 'model':
@@ -194,7 +208,7 @@ def judge(record, turn, before, after, fallbacks, history):
             checks.require(entry.get('reply_provenance') == receipt.get('reply_provenance'), 'public provenance differs from receipt')
 
 
-def interface_reply(receipt, turn, fallbacks):
+def interface_reply(receipt, turn, fallbacks, *, before=None, after=None):
     reply = receipt['reply']
     checks.require(reply['selected_key'] is None and not receipt.get('reply_provenance') and reply.get('source_turn_id') is None,
                    'interface reply has model provenance')
@@ -204,8 +218,15 @@ def interface_reply(receipt, turn, fallbacks):
     transport = calls[-1]['outcome'] if calls else None
     r = receipt['execution']['repair']
     allowed = False
-    if not text:
-        allowed = outcome == 'awaiting_confirmation' or 'send' not in turn
+    if turn.get('action') == 'revert' and outcome == 'ok':
+        checks.require(not calls and receipt['quota'] == dict(receipt['quota'], turns=0, photos=0), 'revert charged a model call or quota')
+        checks.require(before is not None and after is not None and
+                       checks.food_state(before) != checks.food_state(after) and receipt['food']['changes'],
+                       'revert success has no committed food effects')
+        checks.provenance.validate_receipt_state(before, after, receipt)
+        allowed = bool(text.strip())
+    elif not text:
+        allowed = outcome == 'awaiting_confirmation' or turn.get('action') in ('accept_proposal','accept_confirm','button_log','replay')
     elif text == FAILURE:
         allowed = outcome == 'failed' and (r['status'] in ('failed','skipped_budget') or 'context_limit' in issues)
     elif text == 'I could not make that change. Nothing was changed.':

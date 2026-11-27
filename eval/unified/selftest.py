@@ -4,6 +4,7 @@ import copy
 from contextlib import closing
 import datetime as dt
 import json
+import inspect
 import os
 from pathlib import Path
 import socket
@@ -127,7 +128,7 @@ class FakeEvidence:
 
 class Tests(unittest.TestCase):
     def temp(self):
-        temp = tempfile.TemporaryDirectory(dir=HERE, prefix='.selftest-')
+        temp = tempfile.TemporaryDirectory(prefix='fuel-selftest-')
         self.addCleanup(temp.cleanup)
         return Path(temp.name)
 
@@ -298,13 +299,14 @@ class Tests(unittest.TestCase):
     def test_administration_captures_credentials_only_in_memory(self):
         directory = self.temp()
         redactor = run.Redactor()
-        instance = run.Instance('/fake/fueld', directory/'config.toml', directory, {}, redactor)
+        config_path,_ = valid_configuration(directory)
+        instance = run.Instance('/fake/fueld', config_path, directory, {}, redactor)
         response = mock.Mock(returncode=0, stdout=b'{"account_id":"a","token":"opaque-credential"}', stderr=b'')
         with mock.patch.object(run.subprocess, 'run', return_value=response) as execute:
             account = instance.create_account()
         self.assertEqual(account['token'], 'opaque-credential')
         self.assertEqual(execute.call_args.args[0][-2:], ['admin', 'create-account'])
-        self.assertEqual({p.name for p in directory.iterdir()}, {'home','tmp'})
+        self.assertEqual({p.name for p in directory.iterdir()}, {'home','tmp','config.toml','codex-paced','model-wrapper.json'})
         self.assertNotIn('opaque-credential', redactor.text('opaque-credential'))
         instance.process = object()
         with self.assertRaises(checks.CheckError): instance.create_account()
@@ -358,6 +360,12 @@ import provenance
 
 CONTRACT = run.REPO/'internal/fuel/turnproto/testdata/unified'
 
+
+
+def valid_configuration(directory):
+    args=argparse.Namespace(codex_bin='/bin/true',lease=str(directory/'lease'),pace=20,port=8896,
+        model='gpt-6-astra',codex_home='/home/johannes/.codex-olli',effort='low',extra_config=[])
+    return run.configuration(args,directory)
 
 def fixture(group, name):
     return json.loads((CONTRACT/group/(name+'.json')).read_text())
@@ -425,7 +433,8 @@ class ReviewTests(unittest.TestCase):
         spec={'review':'Does it answer naturally?'}
         report.merge_review(scenario,spec,{})
         self.assertEqual(scenario['outcome'],'needs_review')
-        report.merge_review(scenario,spec,{'owner-test':{'verdict':'fail','by':'lead','note':'irrelevant'}})
+        report.merge_review(scenario,spec,{'owner-test':{'verdict':'fail','by':'lead','note':'irrelevant',
+            'binding':report.review_binding(scenario,spec['review'],'a'*64)}},recording_sha256='a'*64)
         self.assertEqual(scenario['outcome'],'fail')
 
     def test_03_energy_lower_bound_proposal_and_accepted(self):
@@ -482,7 +491,7 @@ class ReviewTests(unittest.TestCase):
         for bad in ('/var/lib/fuel/codex',str(Path.home()/'.codex'),'/tmp/codex'):
             args.codex_home=bad
             with self.assertRaises(checks.CheckError): run.configuration(args,directory)
-        instance=run.Instance('/fake/fueld','config',directory,{'HOME':str(directory/'home')},run.Redactor())
+        instance=run.Instance('/fake/fueld',directory/'config.toml',directory,{'HOME':str(directory/'home')},run.Redactor())
         with mock.patch.object(run.subprocess,'run',return_value=mock.Mock(returncode=0,stdout=b'{"token":"secret","account_id":"a"}')) as call:
             instance.create_account()
         self.assertEqual(call.call_args.kwargs['cwd'],directory)
@@ -658,14 +667,15 @@ class ReviewTests(unittest.TestCase):
         run.write_json(spec_dir/'owner-test.json',spec)
         record,turn,current=observation();record['id']=spec['turns'][0]['id'];record.update(state_before=current,state_after=charged(current,turn),outcome='pass')
         original={'version':1,'manifest':{'fallbacks':run.load_fallbacks(),'suite_sha256':{'old':'hash'}},'scenarios':[
-            {'id':spec['id'],'category':spec['category'],'specification':spec,'seed_state':current,'features':['unified_chat_v1'],'outcome':'pass','turns':[record]}]}
+            {'id':spec['id'],'category':spec['category'],'specification':spec,'input_sha256':run.execution_inputs(spec),'seed_state':current,'features':['unified_chat_v1'],'outcome':'pass','turns':[record]}]}
         run.write_json(directory/'report.json',original);sha=run.digest(directory/'report.json')
         with mock.patch.object(run.subprocess,'Popen',side_effect=AssertionError('no process')),mock.patch.object(sqlite3,'connect',side_effect=AssertionError('no DB')):
             result=rejudge.rejudge(directory,spec_dir)
         self.assertEqual(result['scenarios'][0]['outcome'],'needs_review')
         self.assertEqual(sha,run.digest(directory/'report.json'))
         self.assertEqual(result['rejudgment']['recording_suite_sha256'],{'old':'hash'})
-        run.write_json(directory/'semantic-review.json',{'owner-test':{'verdict':'pass','by':'lead','note':'Answers naturally.'}})
+        binding=json.loads((directory/'review-sheet.json').read_text())['owner-test']['binding']
+        run.write_json(directory/'semantic-review.json',{'owner-test':{'verdict':'pass','by':'lead','note':'Answers naturally.','binding':binding}})
         self.assertEqual(rejudge.rejudge(directory,spec_dir)['scenarios'][0]['outcome'],'pass')
         spec['turns'][0]['send']['mode']='goals';run.write_json(spec_dir/'owner-test.json',spec)
         self.assertEqual(rejudge.rejudge(directory,spec_dir)['scenarios'][0]['error'],'specification changed')
@@ -731,7 +741,7 @@ class ReviewTests(unittest.TestCase):
         bad=copy.deepcopy(proposal);bad['reply_provenance'][0]['raw_value']=999
         with self.assertRaises(checks.CheckError):provenance.check(bad['reply']['text'],bad['reply_provenance'],before,after,bad)
         text,entry,art=bound('plan.compare.kcal',420,'kcal')
-        art['receipt']['plans']=[{'op_id':'compare','id':'p1','totals':{'values':{'kcal':420},'unknown':{'kcal':0}}}]
+        art['receipt']['plans']=[{'op_id':'compare','id':'p1','items':[{'nutrients':[420]}],'totals':{'values':{'kcal':420},'unknown':{'kcal':0}}}]
         checks.check_numbers(text,entry,before,{},before,art)
         art['receipt']['plans'][0]['totals']['unknown']['kcal']=1
         with self.assertRaises(checks.CheckError):checks.check_numbers(text,entry,before,{},before,art)
@@ -809,10 +819,231 @@ class ReviewTests(unittest.TestCase):
         receipt['reply'].update(origin='interface',text=sentence,selected_key=None,source_turn_id=None)
         receipt['outcome']='refused'
         record['entry'].update(outcome='refused',reply={'origin':'interface','text':sentence})
+        with self.assertRaisesRegex(checks.CheckError,'successful model-origin'):
+            run.judge_turn(record,turn,current,charged(current,turn),{},current,{})
+        turn['expect']['interface_outcomes']=['refused']
         run.judge_turn(record,turn,current,charged(current,turn),{},current,{})
         turn['expect']['reply']['model_ok']=True
         with self.assertRaisesRegex(checks.CheckError,'model ok'):
             run.judge_turn(record,turn,current,charged(current,turn),{},current,{})
+
+class SecondReviewTests(unittest.TestCase):
+    temp = Tests.temp
+
+    def test_review2_report_188_binds_semantic_decisions(self):
+        scenario={'id':'owner-test','outcome':'pass','turns':[{'id':'ask','entry':{'turn_id':'en_one'},'reply':'I am here.','outcome':'pass'}]}
+        spec={'review':'Does the reply answer naturally?'}
+        binding={'recording_sha256':'a'*64,'question':spec['review'],
+                 'turns':[{'id':'ask','turn_id':'en_one','reply':'I am here.'}]}
+        decision={'verdict':'pass','by':'lead','note':'Reviewed exact text.','binding':binding}
+        def merge(value, question, recording):
+            kwargs={'recording_sha256':recording} if 'recording_sha256' in inspect.signature(report.merge_review).parameters else {}
+            report.merge_review(value,question,{'owner-test':decision},**kwargs)
+        merge(scenario,spec,'a'*64)
+        self.assertEqual(scenario['outcome'],'pass')
+        for field in ('hash','question','id','turn_id','reply'):
+            altered=copy.deepcopy(scenario);question=copy.deepcopy(spec);recording='a'*64
+            if field=='hash':recording='b'*64
+            elif field=='question':question['review']='Does it answer the energy question?'
+            elif field=='reply':altered['turns'][0]['reply']='Please identify the item and the change you want.'
+            elif field=='id':altered['turns'][0]['id']='other-step'
+            else:altered['turns'][0]['entry']['turn_id']='en_other'
+            merge(altered,question,recording)
+            self.assertEqual(altered['outcome'],'needs_review',field)
+            self.assertNotIn('semantic_review',altered)
+
+    def test_review2_provenance_250_independent_items_and_plans(self):
+        before=state();before['goals']['goals']={'metrics':[{'id':'x_servings','unit':'servings'}]}
+        before['days']['today']['date']='2026-11-27';before['days']['today']['items']=[]
+        after=copy.deepcopy(before)
+        item={'item_id':'new','date':'2026-11-27','food':{'item':'Drink','kind':'drink','portion_g':None,
+              'volume_ml':100,'nutrients':[100,1,2,3,0,2,0,0,0,0],'custom':{'x_servings':1}}}
+        after['days']['today']['items']=[item]
+        for field,truth,wrong,symbol in [('x_servings',1,9,'servings'),('water_ml',100,900,'ml')]:
+            text,entry,art=bound('item.log_1.'+field,truth,symbol)
+            art['receipt']['food']['changes']=[{'op_id':'log','kind':'add','before':None,'after':copy.deepcopy(item)}]
+            checks.check_numbers(text,entry,after,{},before,art)
+            text,entry,art=bound('item.log_1.'+field,wrong,symbol)
+            wrong_item=copy.deepcopy(item)
+            if field=='water_ml':wrong_item['food']['volume_ml']=wrong
+            else:wrong_item['food']['custom'][field]=wrong
+            art['receipt']['food']['changes']=[{'op_id':'log','kind':'add','before':None,'after':wrong_item}]
+            with self.assertRaises(checks.CheckError):checks.check_numbers(text,entry,after,{},before,art)
+        text,entry,art=bound('plan.compare.kcal',420,'kcal')
+        art['receipt']['plans']=[{'op_id':'compare','id':'p','items':[{'nutrients':[100]}],
+            'totals':{'values':{'kcal':420},'unknown':{'kcal':0}}}]
+        with self.assertRaises(checks.CheckError):checks.check_numbers(text,entry,before,{},before,art)
+        text,entry,art=bound('plan.compare.kcal',100,'kcal')
+        plan={'op_id':'compare','id':'p','items':[{'nutrients':[100]},{'nutrients':[None]}],
+            'totals':{'values':{'kcal':100},'unknown':{'kcal':0}}}
+        art['receipt']['plans']=[plan]
+        with self.assertRaises(checks.CheckError):checks.check_numbers(text,entry,before,{},before,art)
+        text,entry,unknown=bound('plan.compare.kcal',None,'kcal');plan['totals']['unknown']['kcal']=1
+        unknown['receipt']['plans']=[plan]
+        checks.check_numbers(text,entry,before,{},before,unknown)
+
+    def test_review2_execution_163_refusal_is_not_an_answer(self):
+        record,_,current=observation();receipt=record['artifacts']['receipt']
+        turn=run.load_scenarios(HERE/'scenarios',['answer-during-interview'])[0]['turns'][1]
+        record['request'][2]['text']=turn['send']['text'];receipt['input']['text']=turn['send']['text']
+        text='I could not make that change. Nothing was changed.'
+        receipt.update(outcome='refused');receipt['reply'].update(origin='interface',text=text,selected_key=None,source_turn_id=None)
+        record['entry'].update(outcome='refused',reply={'origin':'interface','text':text})
+        with self.assertRaisesRegex(checks.CheckError,'successful model-origin'):
+            run.judge_turn(record,turn,current,charged(current,turn),{},current,{})
+        turn['expect']['interface_outcomes']=['refused']
+        run.judge_turn(record,turn,current,charged(current,turn),{},current,{})
+
+    def test_review2_run_953_scenario_override_and_launch_validation(self):
+        directory=self.temp();path,config=valid_configuration(directory)
+        for key,value in [('codex_home','/var/lib/fuel/codex'),('codex_bin','/bin/true'),('accounts_root','/tmp')]:
+            altered=dict(config,**{key:value})
+            path.write_text(''.join(k+' = '+json.dumps(v)+'\n' for k,v in altered.items()))
+            instance=run.Instance('/fake',path,directory,{},run.Redactor())
+            with mock.patch.object(run.subprocess,'Popen') as launch:
+                with self.assertRaises(checks.CheckError):instance.start(None)
+                launch.assert_not_called()
+            with self.assertRaises(checks.CheckError):
+                run.scenario_configuration(config,{'requires_config':{key:value}},directory)
+        effective=run.scenario_configuration(config,{'requires_config':{'goal_proposal_ttl':'1s'}},directory)
+        self.assertEqual(effective['goal_proposal_ttl'],'1s')
+        self.assertEqual(effective['codex_home'],'/home/johannes/.codex-olli')
+
+    def test_review2_run_428_repeat_accept_without_snapshot(self):
+        record,_,current=observation();receipt=record['artifacts']['receipt']
+        creation=fixture('receipts','goal-proposal');proposal=creation['proposals']['snapshots'][0]
+        current['goals']={'goals':proposal['document'],'revision':'a'*64}
+        current['metadata']['consumer.goal_proposal/1']=None
+        card=fixture('feed','proposal-accepted')['blocks'][0]
+        receipt['goals']={'before':{'document':None,'revision':'a'*64},'after':{'document':None,'revision':'a'*64}}
+        receipt['execution'].update(attempts=0,calls=[])
+        receipt['quota'].update(turns=0,photos=0)
+        receipt['reply'].update(origin='interface',text='',selected_key=None,branches=None,source_turn_id=None)
+        receipt['input'].update(text='',proposal_action={'proposal_id':proposal['proposal_id'],'action':'accept'})
+        record.update(model_calls=0,transport_attempts=0,request=['POST','/fuel/log',{'proposal_action':receipt['input']['proposal_action']},[]])
+        record['entry'].update(reply={'origin':'interface','text':''},blocks=[card])
+        turn=run.load_scenarios(HERE/'scenarios',['duplicate-accept'])[0]['turns'][-1]
+        history={'change':{'entry':fixture('feed','proposal-pending'),'artifacts':{'receipt':creation}}}
+        self.assertEqual(receipt['proposals']['snapshots'],[])
+        run.judge_turn(record,turn,current,copy.deepcopy(current),{},current,history)
+        self.assertEqual(checks.proposal_document(record['entry'],current,record['artifacts'],history=history),proposal['document'])
+
+    def test_review2_execution_228_revert_committed_effects(self):
+        record,_,before=observation();receipt=record['artifacts']['receipt']
+        original=fixture('receipts','food-repair')['food']['changes'][0]['after']
+        before['days']['today'].update(date=original['date'],items=[copy.deepcopy(original)],snapshot={})
+        after=copy.deepcopy(before);after['days']['today']['items']=[]
+        receipt['food']['changes']=[{'op_id':'undo','kind':'remove','before':original,'after':None}]
+        receipt['execution'].update(attempts=0,calls=[]);receipt['quota'].update(turns=0,photos=0)
+        receipt['reply'].update(origin='interface',text='Removed Banana (120 g).',selected_key=None,branches=None,source_turn_id=None)
+        receipt['input']['text']=''
+        record.update(model_calls=0,transport_attempts=0,request=['POST','/fuel/turn/old/revert',{},[]])
+        record['entry']['reply']={'origin':'interface','text':receipt['reply']['text']}
+        turn={'action':'revert','expect':{'items':'changed','goals':'unchanged','restore_seed':True,'model_calls_exact':0}}
+        run.judge_turn(record,turn,before,after,{},after,{})
+        with self.assertRaises(checks.CheckError):run.judge_turn(record,turn,before,before,{},after,{})
+
+    def test_review2_run_557_stops_separate_wrapper_and_model_groups(self):
+        directory=self.temp();pidfile=directory/'pids';registry=directory/'model-groups.jsonl'
+        program='''import os,signal,time,pathlib,sys,json,fcntl
+def register_process(path,pid):
+ fields=pathlib.Path('/proc/'+str(pid)+'/stat').read_text().rsplit(')',1)[1].split()
+ value={'pid':pid,'pgid':int(fields[2]),'session':int(fields[3]),'start_ticks':int(fields[19]),
+        'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+ with open(path,'a') as stream:
+  fcntl.flock(stream,fcntl.LOCK_EX)
+  stream.write(json.dumps(value)+'\\n')
+wrapper=os.fork()
+if wrapper:
+ time.sleep(30)
+else:
+ os.setpgid(0,0)
+ signal.signal(signal.SIGTERM,signal.SIG_IGN)
+ register_process(sys.argv[3],os.getpid())
+ model=os.fork()
+ if model:
+  pathlib.Path(sys.argv[2]).write_text(str(os.getpid())+' '+str(model))
+  time.sleep(30)
+ else:
+  os.setsid()
+  register_process(sys.argv[3],os.getpid())
+  time.sleep(30)
+'''
+        leader=subprocess.Popen([sys.executable,'-B','-c',program,str(HERE),str(pidfile),str(registry)],start_new_session=True)
+        self.addCleanup(ReviewTests.kill_group,leader.pid)
+        deadline=time.monotonic()+3
+        while (not pidfile.exists() or not registry.exists() or len(registry.read_text().splitlines())<2) and time.monotonic()<deadline:time.sleep(.01)
+        self.assertTrue(pidfile.exists())
+        wrapper,model=map(int,pidfile.read_text().split())
+        self.addCleanup(ReviewTests.kill_group,wrapper);self.addCleanup(ReviewTests.kill_group,model)
+        self.assertNotEqual(os.getpgid(wrapper),leader.pid)
+        self.assertNotEqual(os.getpgid(model),os.getpgid(wrapper))
+        instance=run.Instance('/fake','config',directory,{},run.Redactor());instance.process=leader
+        instance.stop()
+        deadline=time.monotonic()+1
+        while time.monotonic()<deadline:
+            living=[p for p in (wrapper,model) if (Path('/proc')/str(p)/'stat').exists() and
+                    (Path('/proc')/str(p)/'stat').read_text().rsplit(')',1)[1].split()[0]!='Z']
+            if not living:break
+            time.sleep(.01)
+        self.assertFalse(living)
+
+    def test_review2_provenance_117_c2_units_and_factors(self):
+        current=state();current['goals']={'revision':'a'*64,'goals':{'energy':{'mode':'fixed','baseline_kcal':1400},
+            'metrics':[{'id':'x_serving_g','unit':'servings'}],
+            'targets':[{'metric':'alcohol_g','kind':'floor','value':{'energy_frac':.01}},
+                       {'metric':'x_serving_g','kind':'floor','value':{'abs':2}}]}}
+        for key,unit,value,text in [('target.alcohol_g.value','g',2,'2 g'),('target.x_serving_g.value','servings',2,'2')]:
+            rendered,entry,art=bound(key,value,unit,text)
+            checks.check_numbers(rendered,entry,current,{},current,art)
+        for metric,factor in {'protein_g':4,'carbs_g':4,'net_carbs_g':4,'sugar_g':4,'fat_g':9,'sat_fat_g':9,'alcohol_g':7}.items():
+            self.assertEqual(provenance.evaluated({'metric':metric,'value':{'energy_frac':.01}},current['goals']['goals'],current),14/factor)
+
+    def test_review2_no_repeat_51_includes_current_activity(self):
+        scenario=run.load_scenarios(HERE/'scenarios',['no-repeat-profile-question'])[0]
+        options=scenario['turns'][1]['expect']['reply'];current=state()
+        receipt=fixture('receipts','small-talk')
+        receipt['normalized_operations']=[{'op_id':'ask','kind':'ask','payload':{'purpose':'goal_facts','missing':['activity'],'choices':[]}}]
+        entry={'reply':{'origin':'model','text':'Here are your goals.'},'reply_provenance':[]}
+        with self.assertRaisesRegex(checks.CheckError,'clarification'):
+            checks.check({'items':'unchanged','reply':options},current,current,entry,1,{},artifacts={'receipt':receipt})
+
+    def test_review2_rejudge_76_binds_input_contents(self):
+        for kind in ('seed','media','canned'):
+            directory=self.temp();suite=directory/'suite';suite.mkdir();run_dir=suite/'runs'/'recorded';run_dir.mkdir(parents=True)
+            fixtures=suite/'fixtures';fixtures.mkdir();spec_dir=suite/'scenarios';spec_dir.mkdir()
+            seedfile=fixtures/'owner-goals.json';seedfile.write_text('{}')
+            mediafile=suite/'image';mediafile.write_bytes(b'image one')
+            answer=suite/'answer.json';answer.write_text('{}')
+            run.write_json(suite/'fixtures.json',{'media':{'sample':{'path':str(mediafile),'sha256':run.digest(mediafile)}}})
+            spec=copy.deepcopy(run.load_scenarios(HERE/'scenarios',['owner-test'])[0]);spec.pop('review',None);spec['seed']='adult-current-goals'
+            record,turn,current=observation()
+            if kind=='media':
+                spec['turns'][0]['send']['photos']=['sample'];turn['send']['photos']=['sample']
+                record['artifacts']['receipt']['quota']['photos']=1
+            if kind=='canned':spec['turns'][0]['model_control']={'call':1,'mode':'canned','answer':str(answer)}
+            record.update(id=spec['turns'][0]['id'],state_before=current,state_after=charged(current,turn),outcome='pass')
+            with mock.patch.object(run,'HERE',suite),mock.patch.object(seeds,'FIXTURES',fixtures):
+                run.write_json(spec_dir/'owner-test.json',spec)
+                inputs={'seed_implementation':run.digest(seeds.__file__),'seed_files':{'owner-goals.json':run.digest(seedfile)},
+                        'media':{'sample':run.digest(mediafile)} if kind=='media' else {},
+                        'model_answers':{spec['turns'][0]['id']:run.digest(answer)} if kind=='canned' else {}}
+                saved={'id':spec['id'],'category':spec['category'],'specification':spec,'input_sha256':inputs,
+                       'seed_state':current,'features':['unified_chat_v1'],'outcome':'pass','turns':[record]}
+                run.write_json(run_dir/'report.json',{'version':1,'manifest':{'fallbacks':run.load_fallbacks()},'scenarios':[saved]})
+                self.assertEqual(rejudge.rejudge(run_dir,spec_dir)['scenarios'][0]['outcome'],'pass',kind)
+                changed={'seed':seedfile,'media':mediafile,'canned':answer}[kind];changed.write_text('changed contents')
+                result=rejudge.rejudge(run_dir,spec_dir)['scenarios'][0]
+                self.assertEqual(result['outcome'],'incomplete',kind)
+                self.assertEqual(result['error'],'specification changed')
+
+    def test_review2_selftest_130_honours_tmpdir(self):
+        base=Path(tempfile.gettempdir())
+        with mock.patch.object(tempfile,'TemporaryDirectory',wraps=tempfile.TemporaryDirectory) as make:
+            path=self.temp()
+        self.assertNotIn('dir',make.call_args.kwargs)
+        self.assertEqual(path.parent,base)
+
 
 if __name__=='__main__':
     with mock.patch.object(socket,'socket',side_effect=AssertionError('sockets are forbidden in selftest')):

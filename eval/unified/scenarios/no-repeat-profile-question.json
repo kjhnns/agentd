@@ -54,7 +54,8 @@
             "age_years",
             "height_cm",
             "weight_kg",
-            "aim"
+            "aim",
+            "activity"
           ]
         },
         "proposal": {

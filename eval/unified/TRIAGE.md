@@ -167,3 +167,20 @@ Withdrawn verdicts and reasons:
 The prior supported pass rate of 21/34 (61.8%) is withdrawn. No current scenario passes. The retained accounting still finds 14 repair attempts across 72 model turns (19.4%), which fails the repair gate. Photo and large-paste latency gates have fewer than twenty samples and cannot pass. mandatory_l1 is incomplete; required_pass and release_pass are false. Voice-log alone has the lead's dated waiver because production transcription credentials must not be used.
 
 Validation: `TMPDIR=$PWD/eval/unified python3 eval/unified/selftest.py` passes 51 offline tests, including one named regression per review decision. The rejudge command exits 1 for the unsatisfied gates. The new controls, expiry setting and candidate server behavior still need a live run on a host that permits the server and model.
+
+
+## Second review of 2026-11-27
+
+The accepted second review of commit 8fea46e found ten remaining defects. All ten now have named regression tests, plus a regression for TMPDIR handling. The previous review section remains history; this section records the current result.
+
+Semantic decisions now bind the original report hash, exact question, ordered step and server turn IDs, and exact replies. A stale or copied decision leaves needs_review. Ordinary conversational steps require successful model replies; explicit refusal declarations and deterministic controls do not authorize unrelated interface outcomes. Revert success uses its committed food effects and preserves C9 rendering.
+
+New-item provenance now resolves all referenced values from API state, including custom nutrients and water. Plan totals are independently summed with unknown contributors. Alcohol energy fractions use seven kcal per gram, and custom units override identifier suffixes. Repeat acceptance resolves terminal proposal documents from recorded creation history without demanding another transition snapshot. Profile clarification forbids activity already supplied in the current turn.
+
+Only goal_proposal_ttl may override scenario configuration. Every launch validates the effective configuration, which is retained per scenario. Cleanup tracks and terminates fueld, wrapper and model groups, including a separate model session. Execution compatibility now includes seed implementation and fixture bytes, media bytes and canned-answer bytes.
+
+The stored baseline was rejudged again: **76 incomplete, zero passing scenarios**. Its 72 recorded scenarios cannot establish current input compatibility because their seed implementation hashes differ or required recording hashes are absent; four new scenarios never ran. These compatibility failures precede C10 evidence checks. The original report remains unchanged at SHA-256 `045dc45d5d9c2fb7c78723439d1cc3641fe95cead736df949637a864e52707f0`. Required gates remain false and rejudge exits 1. No model or server was started.
+
+Validation: all 62 tests pass with TMPDIR=/tmp, including in a copied checkout with files read-only and directories non-writable. All eleven new regression cases fail, with no setup errors, against 8fea46e. The differential check substitutes that commit's implementation modules, scenario and temporary-directory behavior while retaining the new regression cases. review2-validation.json records the results and tested source hashes.
+
+Previously open decisions 1, 2, 5, 7, 10, 11, 13, 17 and 18 are addressed and regression-tested. Live candidate behavior still needs a host that permits the server and model.

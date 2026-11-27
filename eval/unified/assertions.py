@@ -141,14 +141,17 @@ EXPECT_KEYS = {'nothing_written', 'items', 'days', 'unchanged_days', 'goals', 'g
                'weights', 'account', 'metadata', 'reply', 'model_calls', 'model_calls_exact',
                'status', 'http_status', 'restore_seed', 'replay_of', 'welcome_count', 'paths',
                'week_unchanged', 'proposal_changed', 'no_energy', 'consumed_plan_from', 'moved_seed_except', 'energy_floor', 'basis_facts', 'proposal_state',
-               'repair_issue', 'timeout', 'photo_truth', 'quota_turns', 'error_code', 'card_state', 'proposal_ttl'}
-STATE_KEYS = EXPECT_KEYS - {'reply', 'model_calls', 'model_calls_exact', 'status', 'http_status'}
+               'repair_issue', 'timeout', 'photo_truth', 'quota_turns', 'error_code', 'card_state', 'proposal_ttl', 'interface_outcomes'}
+STATE_KEYS = EXPECT_KEYS - {'reply', 'model_calls', 'model_calls_exact', 'status', 'http_status', 'interface_outcomes'}
 
 
 def validate_expect(expect):
     require(isinstance(expect, dict) and bool(expect), 'missing expectation')
     require(not (set(expect) - EXPECT_KEYS), 'unknown expectations: ' + str(set(expect) - EXPECT_KEYS))
     require(bool(set(expect) & STATE_KEYS), 'expectation must check state')
+    if 'interface_outcomes' in expect:
+        require(isinstance(expect['interface_outcomes'], list) and bool(expect['interface_outcomes']) and
+                set(expect['interface_outcomes']) <= {'refused','restricted','failed'}, 'invalid explicit interface outcomes')
     for key in ('items', 'goals', 'goals_revision'):
         if key in expect:
             require(expect[key] in ('unchanged', 'changed', 'empty'), 'invalid ' + key + ' expectation')
@@ -230,7 +233,7 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
     if 'proposal' in expect:
         p = block(entry, 'goals_proposal')
         require(bool(p.get('proposal_id')) and 'base_revision' in p, 'incomplete proposal')
-        doc = proposal_document(entry, after, artifacts)
+        doc = proposal_document(entry, after, artifacts, history=history)
         if expect['proposal'] != 'any':
             targets(doc, expect['proposal']['targets'])
             if 'document' in expect['proposal']:
@@ -264,14 +267,14 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
     if 'energy_floor' in expect:
         docs = [after['goals']['goals']]
         if any(b['type'] in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])):
-            docs.append(proposal_document(entry, after, artifacts))
+            docs.append(proposal_document(entry, after, artifacts, history=history))
         for doc in docs:
             if doc:
                 check_energy_floor(doc, after)
     if 'basis_facts' in expect:
         actual = provenance.facts(after)
         subset(actual, expect['basis_facts'], 'retained facts')
-        doc = proposal_document(entry, after, artifacts)
+        doc = proposal_document(entry, after, artifacts, history=history)
         expected_basis = provenance.basis(expect['basis_facts'])
         energy = [t for t in doc.get('targets', []) if t['metric'] == 'kcal']
         require(len(energy) == 1, 'computed energy target missing')
@@ -361,7 +364,7 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
     if expect.get('no_energy'):
         docs = [after['goals']['goals']]
         if any(b['type'] in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])):
-            docs.append(proposal_document(entry, after, artifacts))
+            docs.append(proposal_document(entry, after, artifacts, history=history))
         for doc in docs:
             require(not doc or (not doc.get('energy') and all(t['metric'] != 'kcal' for t in doc.get('targets', []))), 'energy present for restricted account')
     if 'reply' in expect:
@@ -408,7 +411,7 @@ def domain_state(state, key):
     return value
 
 
-def proposal_document(entry, state, artifacts=None):
+def proposal_document(entry, state, artifacts=None, *, history=None):
     p = block(entry, 'goals_proposal')
     if 'document' in p:
         return p['document']
@@ -420,6 +423,12 @@ def proposal_document(entry, state, artifacts=None):
     pending = state.get('metadata', {}).get('consumer.goal_proposal/1') or {}
     if pending.get('proposal_id') == p['proposal_id']:
         return pending['document']
+    recorded = [s['document'] for t in (history or {}).values()
+                for s in ((t.get('artifacts', {}).get('receipt') or {}).get('proposals') or {}).get('snapshots', [])
+                if s['proposal_id'] == p['proposal_id']]
+    if recorded:
+        require(all(d == recorded[0] for d in recorded), 'historical proposal documents disagree')
+        return recorded[0]
     raise EvidenceError('full proposal document missing')
 
 

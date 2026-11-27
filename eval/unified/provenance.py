@@ -25,6 +25,11 @@ def pointer(value, path):
 
 
 def unit(metric, doc):
+    if metric.startswith('x_'):
+        for m in (doc or {}).get('metrics', []):
+            if m['id'] == metric:
+                return m['unit']
+        missing('unknown custom metric unit: ' + metric)
     if metric == 'kcal':
         return 'kcal'
     for suffix in ('mg', 'ml', 'kg', 'cm', 'g'):
@@ -114,7 +119,10 @@ def evaluated(t, doc, state):
         if v.get('per_1000kcal') is not None:
             value = v['per_1000kcal']*energy/1000
         elif v.get('energy_frac') is not None:
-            value = v['energy_frac']*energy/(9 if t['metric'] in ('fat_g','sat_fat_g') else 4)
+            factors = {'protein_g': 4, 'carbs_g': 4, 'net_carbs_g': 4, 'sugar_g': 4,
+                       'fat_g': 9, 'sat_fat_g': 9, 'alcohol_g': 7}
+            need(t['metric'] in factors, 'energy fraction is invalid for metric: '+t['metric'])
+            value = v['energy_frac']*energy/factors[t['metric']]
         elif v.get('of_energy') is not None:
             value = v['of_energy']*energy
         else:
@@ -172,6 +180,29 @@ def item_value(item, field, doc):
     return metrics.get(field, item.get(field)), unit(field, doc), 'quantity'
 
 
+def api_item(state, identity):
+    matches = [i for d in state['days'].values() for i in d['items']
+               if i.get('item_id', i.get('row_key')) == identity['item_id']
+               and day_date(d) == identity['date']]
+    need(len(matches) == 1, 'receipt item is not in independently read API state')
+    return matches[0]
+
+
+def plan_total(plan, metric, doc):
+    if 'items' not in plan:
+        missing('frozen plan items missing')
+    values = [item_value(i, metric, doc)[0] for i in plan['items']]
+    if metric == 'water_ml':
+        values = [(i.get('food', i)).get('volume_ml') or 0 for i in plan['items']]
+    unknown = sum(v is None for v in values)
+    known = sum(v for v in values if v is not None)
+    totals = plan['totals']
+    from assertions import close
+    need(totals['unknown'][metric] == unknown and close(totals['values'][metric], known),
+         'plan totals differ from frozen items: '+metric)
+    return None if unknown else known
+
+
 def resolve(key, before, after, receipt):
     parts = key.split('.')
     doc = before['goals']['goals'] or {}
@@ -212,8 +243,7 @@ def resolve(key, before, after, receipt):
     if namespace == 'plan':
         plans = [p for p in receipt.get('plans', []) if parts[1] in (p.get('op_id'), p.get('id'))]
         need(len(plans) == 1, 'plan reference source absent')
-        totals = plans[0]['totals']
-        return (None if totals['unknown'][parts[2]] else totals['values'][parts[2]]), unit(parts[2], doc), 'quantity'
+        return plan_total(plans[0], parts[2], doc), unit(parts[2], doc), 'quantity'
     if namespace == 'change':
         changes = [c for c in receipt['food']['changes'] if c['op_id'] == parts[1]]
         need(bool(changes), 'change reference has no food selection')
@@ -252,7 +282,10 @@ def resolve(key, before, after, receipt):
             plans = [p for p in receipt['plans'] if p['op_id'] == op[2:]]
             changes = plans[0]['items'] if len(plans) == 1 else []
         need(index.isdigit() and 0 < int(index) <= len(changes), 'new item alias absent')
-        return item_value(changes[int(index)-1], parts[2], doc)
+        item = changes[int(index)-1]
+        if not op.startswith('p_'):
+            item = api_item(final, item)
+        return item_value(item, parts[2], doc)
     if namespace == 'input':
         tokens = []
         for source in ('text', 'transcript'):
@@ -318,11 +351,13 @@ def validate_receipt_state(before, after, receipt):
             item = change.get(side)
             if item is None:
                 continue
-            matches = [i for d in state['days'].values() if day_date(d) == item['date'] for i in d['items']
-                       if i.get('item_id', i.get('row_key')) == item['item_id']]
-            need(len(matches) == 1, 'receipt item is not in independently read API state')
-            current = matches[0]
-            for field in ('name','amount','kcal','protein_g','carbs_g','fat_g','sat_fat_g','net_carbs_g','fiber_g','sugar_g','caffeine_mg','alcohol_g'):
+            current = api_item(state, item)
+            doc = before['goals']['goals'] or {}
+            fields = {'name','amount','kcal','protein_g','carbs_g','fat_g','sat_fat_g','net_carbs_g','fiber_g','sugar_g','caffeine_mg','alcohol_g','water_ml'}
+            fields.update(m['id'] for m in doc.get('metrics', []))
+            fields.update((item.get('food', item)).get('custom', {}))
+            fields.update((current.get('food', current)).get('custom', {}))
+            for field in fields:
                 want = item_value(item, field, before['goals']['goals'] or {})[0]
                 got = item_value(current, field, before['goals']['goals'] or {})[0]
                 need(want == got or (isinstance(want,(int,float)) and isinstance(got,(int,float)) and close(want,got,.11)), 'receipt item differs from API state: '+field)

@@ -40,9 +40,20 @@ def execution_spec(spec):
             for k, value in spec.items() if k not in excluded and not k.startswith('_')}
 
 
+def recorded_inputs(scenario, manifest, spec):
+    if 'input_sha256' in scenario:
+        return scenario['input_sha256']
+    # Legacy manifests retain seed and media hashes, but no canned-answer hashes.
+    current = run.execution_inputs(spec)
+    return {'seed_implementation': manifest.get('suite_sha256', {}).get('seeds.py'),
+            'seed_files': {name: manifest.get('data_sha256', {}).get('fixtures/'+name)
+                           for name in current['seed_files']},
+            'media': {name: manifest.get('fixtures', {}).get(name, {}).get('sha256')
+                      for name in current['media']}, 'model_answers': {}}
+
+
 def rejudge(directory, scenario_dir=None, baseline=None):
     directory = Path(directory).resolve()
-    checks.require(run.HERE in directory.parents, 'rejudge directory must be under eval/unified/')
     source = directory/'report.json'
     result = json.loads(source.read_text())
     checks.require(result.get('version') == 1, 'unsupported stored evidence version')
@@ -73,8 +84,16 @@ def rejudge(directory, scenario_dir=None, baseline=None):
         if recorded_spec is None and spec and spec['_sha256'] == scenario.get('scenario_sha256'):
             recorded_spec = spec
             scenario['recorded_specification_source'] = 'identical scenario file SHA-256'
-        if spec is None or execution_spec(spec) != execution_spec(recorded_spec):
+        inputs_match = False
+        if spec and recorded_spec:
+            try:
+                inputs_match = run.execution_inputs(spec) == recorded_inputs(scenario, result['manifest'], recorded_spec)
+            except (OSError, KeyError) as error:
+                scenario['input_error'] = str(error)
+        if spec is None or execution_spec(spec) != execution_spec(recorded_spec) or not inputs_match:
             scenario.update(outcome='incomplete', error='specification changed')
+            if not inputs_match:
+                scenario['input_error'] = scenario.get('input_error', 'input contents changed or recording hashes missing')
             for t in scenario['turns']:
                 t.update(original_outcome=t['outcome'], outcome='incomplete', failed_assertion='specification changed')
             continue
@@ -114,7 +133,7 @@ def rejudge(directory, scenario_dir=None, baseline=None):
         scenario['turns'] = turns
         outcomes = {t['outcome'] for t in turns}
         scenario['outcome'] = next((s for s in ('fail','incomplete','unverified','expected_failure','repaired_pass') if s in outcomes), 'pass')
-        reports.merge_review(scenario, spec, reviews)
+        reports.merge_review(scenario, spec, reviews, recording_sha256=result['rejudgment']['source_sha256'])
     for key in sorted(specs.keys()-observed):
         result['scenarios'].append({'id': key, 'category': specs[key]['category'], 'specification': specs[key],
             'outcome': 'incomplete', 'error': 'scenario did not run', 'turns': []})

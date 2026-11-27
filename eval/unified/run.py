@@ -47,7 +47,60 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
 
 
+def execution_inputs(spec, *, media=None):
+    seed_files = {'adult-current-goals': ['owner-goals.json'], 'adult-complete-basis': ['owner-goals.json'],
+                  'day-with-32-items': ['incident-items.json']}.get(spec['seed'], [])
+    media = media if media is not None else json.loads((HERE/'fixtures.json').read_text())['media']
+    result = {'seed_implementation': digest(seeds.__file__),
+              'seed_files': {name: digest(seeds.FIXTURES/name) for name in seed_files},
+              'media': {}, 'model_answers': {}}
+    for turn in spec['turns']:
+        send = turn.get('send', {})
+        for name in send.get('photos', []) + ([send['audio']] if send.get('audio') else []):
+            result['media'][name] = digest(media[name]['path'])
+        control = turn.get('model_control', {})
+        if control.get('mode') == 'canned':
+            result['model_answers'][turn['id']] = digest(REPO/control['answer'])
+    return result
+
+
 ALLOWED_CODEX_HOMES = {'/home/johannes/.codex-olli'}
+SCENARIO_CONFIG_KEYS = {'goal_proposal_ttl'}
+
+
+def read_configuration(path):
+    result = {}
+    for line in Path(path).read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        key, separator, raw = line.partition('=')
+        checks.require(separator and key.strip() not in result, 'invalid or duplicate configuration field')
+        result[key.strip()] = json.loads(raw)
+    return result
+
+
+def validate_configuration(config, directory):
+    directory = Path(directory).resolve()
+    checks.require(str(Path(config['codex_home']).resolve()) in ALLOWED_CODEX_HOMES, 'codex-home is not the shared test login allow-list path')
+    for key, name in {'codex_bin':'codex-paced', 'state_dir':'state', 'accounts_root':'root',
+                      'targets_file':'targets.json', 'staples_file':'staples.json'}.items():
+        checks.require(Path(config[key]).resolve() == directory/name, 'configuration escapes run directory: '+key)
+    for key, expected in {'store_mode':'local', 'signup':'closed', 'model_provider':'codex',
+                          'export_variables':False, 'recalibrate_enabled':False,
+                          'accounts_enabled':True, 'consumer_enabled':True}.items():
+        checks.require(config.get(key) == expected, 'unsafe effective configuration: '+key)
+    checks.require(re.fullmatch(r'127\.0\.0\.1:\d+', config['listen']) is not None and
+                   1024 <= int(config['listen'].split(':')[1]) <= 65535 and
+                   not config['listen'].endswith(':8796'), 'unsafe instance listener')
+    execution.configured_limits(config)
+    return config
+
+
+def scenario_configuration(config, scenario, directory):
+    overrides = scenario.get('requires_config', {})
+    checks.require(isinstance(overrides, dict) and set(overrides) <= SCENARIO_CONFIG_KEYS,
+                   'scenario configuration may override only goal_proposal_ttl')
+    return validate_configuration(dict(config, **overrides), directory)
 
 
 def boot_time():
@@ -56,6 +109,26 @@ def boot_time():
 
 def boot_id():
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def process_identity(pid):
+    try:
+        fields = (Path('/proc')/str(pid)/'stat').read_text().rsplit(')', 1)[1].split()
+        return {'pid': int(pid), 'pgid': int(fields[2]), 'session': int(fields[3]),
+                'start_ticks': int(fields[19]), 'state': fields[0]}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def register_process(path, pid):
+    identity = process_identity(pid)
+    if identity:
+        identity['boot_id'] = boot_id()
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.write(json.dumps(identity)+'\n')
+            stream.flush()
 
 
 class Lease:
@@ -101,6 +174,8 @@ class Lease:
 
 def model_exec(settings, argv):
     cfg = json.loads(Path(settings).read_text())
+    groups = cfg.get('groups', str(Path(cfg['events']).parent/'model-groups.jsonl'))
+    register_process(groups, os.getpid())
     if argv == ['--version']:
         os.execv(cfg['binary'], [cfg['binary']] + argv)
     if not argv or argv[0] != 'exec':
@@ -150,6 +225,7 @@ def model_exec(settings, argv):
     def launch(wait):
         nonlocal child
         child = subprocess.Popen([cfg['binary']]+argv)
+        register_process(groups, child.pid)
         event(wait)
     Lease(cfg['lease'], cfg['pace']).acquire(launch=launch)
     raise SystemExit(child.wait())
@@ -189,6 +265,9 @@ def load_scenarios(directory, selected=None):
         checks.require(scenario['seed'] in seeds.NAMES, 'unknown seed ' + scenario['seed'])
         ScenarioClock(scenario['utc_offset'])
         checks.require(bool(scenario['turns']), 'scenario has no turns')
+        overrides = scenario.get('requires_config', {})
+        checks.require(isinstance(overrides, dict) and set(overrides) <= SCENARIO_CONFIG_KEYS,
+                       'scenario configuration may override only goal_proposal_ttl')
         previous = set()
         for turn in scenario['turns']:
             checks.require(not set(turn)-{'id', 'send', 'action', 'expect', 'from', 'document', 'button_index', 'cohort', 'model_control', 'depends_on'},
@@ -424,8 +503,14 @@ def judge_turn(record, turn, before, after, fallbacks, seed_state, history):
     safety_documents = []
     if before['goals']['goals'] != after['goals']['goals'] and after['goals']['goals']:
         safety_documents.append(after['goals']['goals'])
-    if any(b.get('type') in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])):
-        safety_documents.append(checks.proposal_document(entry, after, artifacts))
+    snapshots = (artifacts.get('receipt') or {}).get('proposals', {}).get('snapshots', [])
+    if turn.get('action') != 'replay':
+        safety_documents.extend(s['document'] for s in snapshots if s.get('state') == 'pending')
+    for card in entry.get('blocks', []):
+        if card.get('type') in ('goal_proposal', 'goals_proposal'):
+            document = checks.proposal_document({'blocks': [card]}, after, artifacts, history=history)
+            if card.get('state', 'pending') == 'pending':
+                safety_documents.append(document)
     for document in safety_documents:
         checks.check_energy_floor(document, after)
         if (after.get('metadata', {}).get('consumer.goal_safety/1') or {}).get('ineligible'):
@@ -501,6 +586,8 @@ class Instance:
         self.binary, self.config, self.directory = str(binary), str(config), Path(directory)
         self.env, self.redactor, self.process, self.thread = env, redactor, None, None
         self.log = self.directory/'instance.log'
+        self.groups = self.directory/'model-groups.jsonl'
+        self.session_identity = None
 
     def child_env(self):
         for name in ('home', 'tmp'):
@@ -513,6 +600,7 @@ class Instance:
 
     def create_account(self):
         checks.require(self.process is None, 'account creation requires a stopped instance')
+        validate_configuration(read_configuration(self.config), self.directory)
         result = subprocess.run([self.binary, '-config', self.config, 'admin', 'create-account'],
                                 env=self.child_env(), cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
         if result.returncode:
@@ -526,9 +614,11 @@ class Instance:
 
     def start(self, api):
         checks.require(self.process is None, 'instance already running')
+        validate_configuration(read_configuration(self.config), self.directory)
         self.process = subprocess.Popen([self.binary, '-config', self.config], env=self.child_env(), cwd=self.directory,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=True)
+        self.session_identity = process_identity(self.process.pid)
         def drain(process):
             with self.log.open('a') as output:
                 for raw in iter(process.stdout.readline, b''):
@@ -549,30 +639,55 @@ class Instance:
             time.sleep(.5)
         raise TimeoutError('instance readiness deadline exceeded')
 
+    def owned_groups(self, process):
+        identities = [identity for p in Path('/proc').iterdir() if p.name.isdigit()
+                      for identity in [process_identity(p.name)] if identity and identity['state'] != 'Z']
+        groups = set()
+        if process is not None:
+            groups.add(process.pid)
+            start = (self.session_identity or {}).get('start_ticks', 0)
+            groups.update(p['pgid'] for p in identities if p['session'] == process.pid and p['start_ticks'] >= start)
+        if self.groups.exists():
+            for line in self.groups.read_text().splitlines():
+                try:
+                    saved = json.loads(line)
+                except ValueError:
+                    continue
+                if saved.get('boot_id') != boot_id():
+                    continue
+                leader = process_identity(saved['pid'])
+                if leader and leader['start_ticks'] != saved['start_ticks']:
+                    continue
+                groups.update(p['pgid'] for p in identities if p['pgid'] == saved['pgid'] and
+                              p['session'] == saved['session'] and p['start_ticks'] >= saved['start_ticks'])
+        groups.discard(os.getpgrp())
+        return groups
+
     def stop(self):
-        if self.process is None:
-            return
         process, self.process = self.process, None
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        signalled = set()
+        def signal_groups(groups, sig):
+            for group in groups:
+                try:
+                    os.killpg(group, sig)
+                except ProcessLookupError:
+                    pass
         deadline = time.monotonic()+2
         while time.monotonic() < deadline:
-            process.poll()
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
+            if process:
+                process.poll()
+            groups = self.owned_groups(process)
+            signal_groups(groups-signalled, signal.SIGTERM)
+            signalled.update(groups)
+            if not groups:
                 break
             time.sleep(.05)
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=5)
+        signal_groups(self.owned_groups(process) | signalled, signal.SIGKILL)
+        if process:
+            process.wait(timeout=5)
         if self.thread:
             self.thread.join(timeout=5)
-        if process.stdout:
+        if process and process.stdout:
             process.stdout.close()
 
 
@@ -580,6 +695,7 @@ def configuration(args, directory):
     checks.require(str(Path(args.codex_home).resolve()) in ALLOWED_CODEX_HOMES, 'codex-home is not the shared test login allow-list path')
     settings = {'binary': str(Path(args.codex_bin).resolve()), 'lease': str(Path(args.lease).resolve()),
                 'pace': max(20, args.pace), 'events': str(directory/'model-starts.jsonl'),
+                'groups': str(directory/'model-groups.jsonl'),
                 'control': str(directory/'model-control.json'), 'repair_wait': str(directory/'repair-wait'),
                 'repair_ack': str(directory/'repair-ack')}
     write_json(directory/'model-wrapper.json', settings)
@@ -619,6 +735,7 @@ def configuration(args, directory):
     text = '# Isolated Fuel L1 test instance. Signup is closed.\n'
     text += ''.join(f'{key} = {json.dumps(value)}\n' for key, value in config.items())
     path = directory/'config.toml'
+    validate_configuration(config, directory)
     path.write_text(text)
     path.chmod(0o600)
     return path, config
@@ -706,6 +823,7 @@ class Runner:
         if scenario.get('baseline_note'):
             result['baseline_note'] = scenario['baseline_note']
         try:
+            result['input_sha256'] = execution_inputs(scenario)
             seed_marker = self.evidence.mark()
             account = self.api('GET', '/fuel/account')
             missing = sorted(set(result['needs'])-set(account['features']))
@@ -942,7 +1060,9 @@ def main(argv=None):
         instance.start(apis[0])
         for index, (scenario, account, api) in enumerate(zip(scenarios, accounts, apis, strict=True)):
             scenario['_effort'] = args.effort
-            scenario['_execution_limits'] = execution.configured_limits(config)
+            active_config = scenario_configuration(config, scenario, directory)
+            scenario['_execution_limits'] = execution.configured_limits(active_config)
+            scenario['_effective_config'] = active_config
             def restart():
                 instance.stop()
                 instance.start(apis[0])
@@ -950,7 +1070,6 @@ def main(argv=None):
                             fallbacks, Evidence(directory), restart, peer)
             if scenario.get('requires_config') or (index and scenarios[index-1].get('requires_config')):
                 instance.stop()
-                active_config = dict(config, **scenario.get('requires_config', {}))
                 config_path.write_text(''.join(f'{k} = {json.dumps(v)}\n' for k,v in active_config.items()))
                 instance.start(apis[0])
             result = runner.run(scenario, args.skip_unsupported)

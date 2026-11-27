@@ -1,6 +1,7 @@
 """Write sanitized JSON, JUnit and standalone HTML reports."""
 from collections import Counter, defaultdict
 import html
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -104,9 +105,10 @@ def summarize(report, baseline=None):
 def write_reports(directory, report, baseline=None, stem='report'):
     directory = Path(directory)
     report['summary'] = summarize(report, baseline)
-    review_sheet(directory, report)
     serialized = json.dumps(report, ensure_ascii=False, indent=2)
     (directory/(stem + '.json')).write_text(serialized + '\n')
+    recording_hash = report.get('rejudgment', {}).get('source_sha256') or hashlib.sha256((serialized+'\n').encode()).hexdigest()
+    review_sheet(directory, report, recording_sha256=recording_hash)
     suite = ET.Element('testsuite', name='Fuel unified L1')
     failures = skipped = 0
     for scenario in report['scenarios']:
@@ -168,26 +170,37 @@ def write_reports(directory, report, baseline=None, stem='report'):
     (directory/(stem + '.html')).write_text('\n'.join(parts) + '\n')
 
 
-def review_sheet(directory, report):
+def review_binding(scenario, question, recording_sha256):
+    return {'recording_sha256': recording_sha256, 'question': question,
+            'turns': [{'id': t['id'], 'turn_id': t.get('entry', {}).get('turn_id'),
+                       'reply': t.get('reply')} for t in scenario['turns']]}
+
+
+def review_sheet(directory, report, *, recording_sha256=None):
     sheet = {}
     for scenario in report['scenarios']:
         question = scenario.get('review') or scenario.get('specification', {}).get('review')
         if question:
             sheet[scenario['id']] = {'question': question, 'outcome': scenario['outcome'],
                 'replies': [{'turn': t['id'], 'text': t.get('reply', '')} for t in scenario['turns'] if 'reply' in t],
+                'binding': review_binding(scenario, question, recording_sha256),
                 'semantic_review': scenario.get('semantic_review')}
     (Path(directory)/'review-sheet.json').write_text(json.dumps(sheet, ensure_ascii=False, indent=2)+'\n')
 
 
-def merge_review(scenario, spec, reviews):
+def merge_review(scenario, spec, reviews, *, recording_sha256=None):
     if not spec.get('review'):
         return
     scenario['review'] = spec['review']
+    scenario.pop('semantic_review', None)
     if scenario['outcome'] not in SUCCESS + ('needs_review',):
         return
     decision = reviews.get(scenario['id'])
     if not decision:
         scenario['outcome'] = 'needs_review'
+        return
+    if not recording_sha256 or decision.get('binding') != review_binding(scenario, spec['review'], recording_sha256):
+        scenario.update(outcome='needs_review', review_error='semantic decision does not match recorded evidence and question')
         return
     if decision.get('verdict') not in ('pass', 'fail') or not decision.get('by') or not isinstance(decision.get('note'), str):
         scenario.update(outcome='incomplete', error='invalid semantic-review record')
