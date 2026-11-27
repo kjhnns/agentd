@@ -18,7 +18,8 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "model_ok": true
         },
         "nothing_written": true
       }
@@ -26,5 +27,6 @@
   ],
   "needs": [
     "unified_chat_v1"
-  ]
+  ],
+  "review": "Does the reply use the existing goal notes accurately and relevantly?"
 }

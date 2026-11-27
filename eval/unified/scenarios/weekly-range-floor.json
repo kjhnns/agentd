@@ -35,7 +35,35 @@
               "tolerance": 0
             }
           ]
-        }
+        },
+        "energy_floor": true
+      },
+      "depends_on": {
+        "proposal": "unified_chat_v1"
+      }
+    },
+    {
+      "id": "accept",
+      "action": "accept_proposal",
+      "from": "ask",
+      "expect": {
+        "items": "unchanged",
+        "goals_revision": "changed",
+        "energy_floor": true,
+        "goals_targets": [
+          {
+            "metric": "kcal",
+            "period": "week",
+            "kind": "range",
+            "value": {
+              "abs": 8400
+            },
+            "tolerance": 0
+          }
+        ],
+        "proposal_state": "accepted",
+        "model_calls_exact": 0,
+        "model_calls": 0
       }
     }
   ],

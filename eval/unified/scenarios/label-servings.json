@@ -35,5 +35,6 @@
       }
     }
   ],
-  "cohort": "photo"
+  "cohort": "photo",
+  "review": "Are the pictured foods and label quantities interpreted accurately, without invented or duplicated foods?"
 }

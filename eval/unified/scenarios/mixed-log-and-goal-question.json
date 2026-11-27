@@ -21,7 +21,8 @@
           "max_words": 100,
           "number_sources": [
             "metadata.consumer.goal_proposal/1.document"
-          ]
+          ],
+          "model_ok": true
         },
         "days": {
           "today": {
@@ -57,11 +58,15 @@
             }
           ]
         }
+      },
+      "depends_on": {
+        "proposal": "unified_chat_v1"
       }
     }
   ],
   "cohort": "goals",
   "needs": [
     "unified_chat_v1"
-  ]
+  ],
+  "review": "Does the reply address both the food log and the goal question?"
 }

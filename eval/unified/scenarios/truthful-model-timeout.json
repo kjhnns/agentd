@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "id": "truthful-model-timeout",
+  "category": "reliability",
+  "seed": "one-food",
+  "utc_offset": "+00:00",
+  "needs": [
+    "unified_chat_v1"
+  ],
+  "turns": [
+    {
+      "id": "timeout",
+      "send": {
+        "text": "Test"
+      },
+      "model_control": {
+        "call": 1,
+        "mode": "hang",
+        "seconds": 95
+      },
+      "expect": {
+        "nothing_written": true,
+        "timeout": true,
+        "status": [
+          "failed"
+        ],
+        "model_calls": 1,
+        "model_calls_exact": 1,
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        }
+      }
+    }
+  ],
+  "cohort": "fault-injection"
+}

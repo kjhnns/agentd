@@ -2,6 +2,7 @@
 import copy
 import datetime as dt
 import json
+import hashlib
 from pathlib import Path
 
 import assertions as checks
@@ -29,6 +30,16 @@ def reconstruct(record, previous):
     return before, after
 
 
+def execution_spec(spec):
+    if not spec:
+        return None
+    # Compare the whole execution specification, including removed and future fields.
+    excluded = {'expect', 'review', 'needs', 'depends_on', 'baseline_note', 'order', 'category', 'cohort'}
+    return {k: ([{x: v for x, v in t.items() if x not in excluded and not x.startswith('_')} for t in value]
+                if k == 'turns' else value)
+            for k, value in spec.items() if k not in excluded and not k.startswith('_')}
+
+
 def rejudge(directory, scenario_dir=None, baseline=None):
     directory = Path(directory).resolve()
     checks.require(run.HERE in directory.parents, 'rejudge directory must be under eval/unified/')
@@ -39,86 +50,73 @@ def rejudge(directory, scenario_dir=None, baseline=None):
     fallbacks = result.get('manifest', {}).get('fallbacks')
     checks.require(fallbacks is not None, 'stored server fallback constants missing')
     result['rejudgment'] = {'source': str(source), 'source_sha256': run.digest(source),
-                            'at': dt.datetime.now(dt.timezone.utc).isoformat(),
-                            'assertions_sha256': run.digest(run.HERE/'assertions.py'),
-                            'suite_sha256': {p.name: run.digest(p) for p in run.HERE.glob('*.py')},
-                            'state_method': 'saved full snapshots or version-1 seed plus complete top-level diffs',
-                            'missing_evidence': []}
+        'at': dt.datetime.now(dt.timezone.utc).isoformat(),
+        'recording_suite_sha256': result['manifest'].get('suite_sha256'),
+        'judging_suite_sha256': {p.name: run.digest(p) for p in run.HERE.glob('*.py')},
+        'state_method': 'saved full snapshots or version-1 seed plus complete top-level diffs', 'missing_evidence': []}
+    review_path = directory/'semantic-review.json'
+    reviews = json.loads(review_path.read_text()) if review_path.exists() else {}
+    archived_path = directory/'recording-specifications.json'
+    archived = json.loads(archived_path.read_text()).get('specifications', {}) if archived_path.exists() else {}
+    observed = set()
     for scenario in result['scenarios']:
+        observed.add(scenario['id'])
         scenario['original_outcome'] = scenario['outcome']
         spec = specs.get(scenario['id'])
-        if spec is None:
-            scenario.update(outcome='incomplete', error='current scenario specification missing')
-            result['rejudgment']['missing_evidence'].append(scenario['id'] + ': specification')
+        if spec:
+            scenario['review'] = spec.get('review')
+        recorded_spec = scenario.get('specification')
+        raw = archived.get(scenario['id'])
+        if recorded_spec is None and raw and hashlib.sha256(raw.encode()).hexdigest() == scenario.get('scenario_sha256'):
+            recorded_spec = json.loads(raw)
+            scenario['recorded_specification_source'] = 'hash-verified recording-specifications.json'
+        if recorded_spec is None and spec and spec['_sha256'] == scenario.get('scenario_sha256'):
+            recorded_spec = spec
+            scenario['recorded_specification_source'] = 'identical scenario file SHA-256'
+        if spec is None or execution_spec(spec) != execution_spec(recorded_spec):
+            scenario.update(outcome='incomplete', error='specification changed')
+            for t in scenario['turns']:
+                t.update(original_outcome=t['outcome'], outcome='incomplete', failed_assertion='specification changed')
             continue
+        scenario['review'] = spec.get('review')
         scenario['rejudged_scenario_sha256'] = spec['_sha256']
         scenario['needs'] = spec.get('needs', [])
-        if spec.get('baseline_note'):
-            scenario['baseline_note'] = spec['baseline_note']
-        features = scenario.get('features', [])
-        missing = sorted(set(scenario['needs']) - set(features))
+        missing = sorted(set(scenario['needs'])-set(scenario.get('features', [])))
         scenario['unsupported'] = missing
         history, previous = {}, scenario.get('seed_state')
         old_turns = {t['id']: t for t in scenario['turns']}
-        turns, failures, incomplete = [], [], False
-        if scenario.get('failure_stage') == 'seed' or scenario['original_outcome'] == 'skipped':
-            continue
+        turns = []
         for turn in spec['turns']:
-            record = old_turns.get(turn['id'], {'id': turn['id'], 'outcome': 'blocked'})
+            record = copy.deepcopy(old_turns.get(turn['id'], {'id': turn['id'], 'outcome': 'incomplete'}))
             record['original_outcome'] = record['outcome']
             record['original_failed_assertion'] = record.pop('failed_assertion', None)
-            record['original_expect'] = record.get('expect')
             record['expect'] = turn['expect']
             turns.append(record)
             try:
-                if record['original_outcome'] in ('blocked', 'skipped'):
-                    if failures:
-                        record.update(outcome='blocked', failed_assertion='earlier recorded turn still fails')
-                        continue
-                    raise MissingEvidence('turn was never executed: request, entry, HTTP status, state reads and call evidence')
-                for key in ('entry', 'request', 'http_status', 'model_calls', 'transport_attempts', 'artifacts'):
+                for key in ('entry','request','http_status','model_calls','transport_attempts','artifacts'):
                     if key not in record:
-                        raise MissingEvidence(key)
-                if 'send' in turn:
-                    request = record['request']
-                    if not request or any(request[2].get(k) != v for k, v in turn['send'].items()
-                                          if k not in ('photos', 'audio')):
-                        raise MissingEvidence('recorded request differs from current scenario')
-                    expected_media = [('image', p) for p in turn['send'].get('photos', [])]
-                    if turn['send'].get('audio'):
-                        expected_media.append(('audio', turn['send']['audio']))
-                    if [list(m) for m in expected_media] != [list(m) for m in request[3]]:
-                        raise MissingEvidence('recorded media differs from current scenario')
+                        raise MissingEvidence(key + ': step did not run or evidence was not stored')
                 before, after = reconstruct(record, previous)
                 previous = after
-                if turn.get('action') == 'isolation' and not record.get('action_evidence'):
-                    raise MissingEvidence('foreign-entry GET and nonexistent-entry GET status/bodies; peer GET /fuel/day')
-                execution = (record['artifacts'].get('receipt') or {}).get('execution')
-                if 'repair' not in record:
-                    account_id = scenario['seed_state']['account']['account_id']
-                    record['repair'] = run.repair_evidence(directory/'root', account_id,
-                                                           record['entry'].get('entry_id'), execution)
-                record['repaired'] = record['model_calls'] == 2 and record['repair'].get('attempted', record['repair']['verified'])
+                run.finalize_repair(record)
                 record['failure_stage'] = 'assertion'
                 run.judge_turn(record, turn, before, after, fallbacks, scenario['seed_state'], history)
                 record['outcome'] = 'repaired_pass' if record['repaired'] else 'pass'
-                record.pop('failure_stage', None)
-            except MissingEvidence as error:
-                incomplete = True
-                record.update(outcome='incomplete', missing_evidence=str(error), failed_assertion='missing evidence: ' + str(error))
-                result['rejudgment']['missing_evidence'].append(scenario['id'] + '/' + turn['id'] + ': ' + str(error))
-            except (checks.CheckError, KeyError, TypeError, IndexError) as error:
-                if isinstance(error, checks.CheckError):
-                    record.update(outcome='fail', failed_assertion=str(error))
-                    failures.append('expected_baseline_failure' if run.expected_failure(record, missing) else 'fail')
-                else:
-                    incomplete = True
-                    message = 'assertion input unavailable: ' + type(error).__name__ + ': ' + str(error)
-                    record.update(outcome='incomplete', missing_evidence=message, failed_assertion=message)
-                    result['rejudgment']['missing_evidence'].append(scenario['id'] + '/' + turn['id'] + ': ' + message)
+            except checks.EvidenceError as error:
+                record.update(outcome=error.verdict, missing_evidence=str(error), failed_assertion=str(error))
+            except (MissingEvidence, KeyError, TypeError, IndexError) as error:
+                record.update(outcome='incomplete', missing_evidence=str(error), failed_assertion=str(error))
+            except checks.CheckError as error:
+                record.update(outcome='fail', failed_assertion=str(error))
+                if run.expected_failure(record, missing):
+                    record['outcome'] = 'expected_failure'
             history[turn['id']] = record
         scenario['turns'] = turns
-        scenario['outcome'] = ('fail' if 'fail' in failures else 'expected_baseline_failure' if failures else
-                               'incomplete' if incomplete else 'repaired_pass' if any(t.get('repaired') for t in turns) else 'pass')
+        outcomes = {t['outcome'] for t in turns}
+        scenario['outcome'] = next((s for s in ('fail','incomplete','unverified','expected_failure','repaired_pass') if s in outcomes), 'pass')
+        reports.merge_review(scenario, spec, reviews)
+    for key in sorted(specs.keys()-observed):
+        result['scenarios'].append({'id': key, 'category': specs[key]['category'], 'specification': specs[key],
+            'outcome': 'incomplete', 'error': 'scenario did not run', 'turns': []})
     reports.write_reports(directory, result, baseline, stem='report.rejudged')
     return result

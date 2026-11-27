@@ -2,7 +2,7 @@
   "version": 1,
   "id": "week-number-provenance",
   "category": "context",
-  "seed": "one-food",
+  "seed": "three-day-week",
   "utc_offset": "+00:00",
   "order": 100,
   "turns": [
@@ -18,7 +18,10 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "required_references": [
+            "week.total.kcal"
+          ]
         },
         "nothing_written": true
       }

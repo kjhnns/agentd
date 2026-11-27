@@ -14,6 +14,9 @@
         "welcome_count": 1,
         "nothing_written": true,
         "model_calls_exact": 0
+      },
+      "depends_on": {
+        "welcome_count": "unified_chat_v1"
       }
     }
   ],

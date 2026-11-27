@@ -12,18 +12,26 @@
         "text": "Everything that you logged for today with Pizza was from yesterday actually. So it is today I ate so far only the frango azeitona sandwhich"
       },
       "expect": {
-        "items": "changed",
-        "goals": "unchanged",
-        "goals_revision": "unchanged",
+        "nothing_written": true,
+        "confirm": true,
+        "model_calls": 1,
+        "model_calls_exact": 1,
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100,
-          "number_sources": [
-            "counts"
-          ]
-        },
-        "model_calls": 1,
+          "max_words": 100
+        }
+      }
+    },
+    {
+      "id": "confirm-move",
+      "action": "accept_confirm",
+      "from": "move",
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "model_calls": 0,
         "days": {
           "today": {
             "count": 1,
@@ -56,10 +64,16 @@
           }
         },
         "week_unchanged": true,
-        "model_calls_exact": 1,
+        "model_calls_exact": 0,
         "moved_seed_except": [
           "frango azeitona sandwhich"
-        ]
+        ],
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100,
+          "model_ok": true
+        }
       }
     },
     {
@@ -71,8 +85,8 @@
         "goals": "unchanged",
         "model_calls_exact": 0
       },
-      "from": "move"
+      "from": "confirm-move"
     }
   ],
-  "baseline_note": "Design gap: compact/3 limits a turn to twelve changed stored items (turnproto/validate.go). This 31-item target remains a release failure; unified_chat_v1 alone does not promise a move_day operation."
+  "review": "Does the confirmation and final reply correctly interpret the owner’s correction while retaining only the sandwich today?"
 }

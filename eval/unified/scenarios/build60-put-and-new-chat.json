@@ -69,7 +69,7 @@
             "period": "day",
             "kind": "range",
             "value": {
-              "abs": 2400
+              "abs": 2600
             },
             "tolerance": 0.1
           },
@@ -145,7 +145,10 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "required_references": [
+            "target.kcal"
+          ]
         },
         "nothing_written": true
       }

@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "invalid-reference",
+  "category": "reliability",
+  "seed": "adult-current-goals",
+  "utc_offset": "+00:00",
+  "needs": [
+    "unified_chat_v1"
+  ],
+  "turns": [
+    {
+      "id": "inject",
+      "send": {
+        "text": "What is my current energy target?"
+      },
+      "model_control": {
+        "call": 1,
+        "mode": "canned",
+        "answer": "internal/fuel/turnproto/testdata/unified/answers/invalid-reference.json"
+      },
+      "expect": {
+        "nothing_written": true,
+        "model_calls": 2,
+        "model_calls_exact": 2,
+        "repair_issue": "ref_unknown",
+        "status": [
+          "done",
+          "failed"
+        ],
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        }
+      }
+    }
+  ],
+  "cohort": "fault-injection"
+}

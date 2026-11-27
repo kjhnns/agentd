@@ -26,12 +26,13 @@ import uuid
 sys.dont_write_bytecode = True
 import assertions as checks
 import seeds
+import execution
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 TERMINAL = {'done', 'failed'}
 ACTIONS = {'accept_proposal', 'accept_confirm', 'refuse_confirm', 'button_log', 'revert',
-           'replay', 'restart', 'read_state', 'put_goals', 'isolation'}
+           'replay', 'restart', 'read_state', 'put_goals', 'isolation', 'wait_expiry'}
 
 
 def digest(path):
@@ -46,12 +47,23 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
 
 
+ALLOWED_CODEX_HOMES = {'/home/johannes/.codex-olli'}
+
+
+def boot_time():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
 class Lease:
-    """Serialize starts with a persistent rolling-window lease."""
-    def __init__(self, path, pace=20, now=time.time, sleep=time.sleep):
+    """Hold the reservation lock through the actual process launch."""
+    def __init__(self, path, pace=20, now=boot_time, sleep=time.sleep):
         self.path, self.pace, self.now, self.sleep = Path(path), max(20, pace), now, sleep
 
-    def acquire(self):
+    def acquire(self, *, launch=None):
         start = self.now()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         while True:
@@ -59,22 +71,32 @@ class Lease:
             with os.fdopen(fd, 'r+') as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX)
                 raw = stream.read()
-                saved = json.loads(raw) if raw else {'starts': []}
-                recent = sorted(saved['starts'])
-                last = saved.get('last_start', recent[-1] if recent else None)
+                saved = json.loads(raw) if raw else {'starts': [], 'boot_id': boot_id()}
                 now = self.now()
-                recent = [t for t in recent if t > now-60]
-                deadline = max(now, last+self.pace if last is not None else now,
-                               recent[-3]+60 if len(recent) >= 3 else now)
-                if deadline <= now:
-                    recent.append(now)
+                if saved.get('boot_id') != boot_id():
+                    saved = {'starts': [], 'boot_id': boot_id(), 'not_before': now+60}
                     stream.seek(0)
-                    json.dump({'version': 1, 'starts': recent, 'last_start': now}, stream)
+                    json.dump(saved, stream)
                     stream.truncate()
                     stream.flush()
                     os.fsync(stream.fileno())
-                    return now-start
-            self.sleep(min(60, deadline-self.now()) if deadline > self.now() else 0.001)
+                recent = sorted(t for t in saved['starts'] if t > now-60)
+                last = saved.get('last_start')
+                deadline = max(now, saved.get('not_before', now), last+self.pace if last is not None else now,
+                               recent[-3]+60 if len(recent) >= 3 else now)
+                if deadline <= now:
+                    def save(stamp):
+                        stream.seek(0)
+                        json.dump({'version': 2, 'boot_id': boot_id(), 'starts': recent+[stamp], 'last_start': stamp}, stream)
+                        stream.truncate()
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    save(now)
+                    if launch:
+                        launch(now-start)
+                        save(self.now())
+                    return self.now()-start
+            self.sleep(max(.001, min(60, deadline-self.now())))
 
 
 def model_exec(settings, argv):
@@ -83,15 +105,54 @@ def model_exec(settings, argv):
         os.execv(cfg['binary'], [cfg['binary']] + argv)
     if not argv or argv[0] != 'exec':
         raise ValueError('model wrapper only accepts exec or --version')
-    queued = time.time()
-    wait = Lease(cfg['lease'], cfg['pace']).acquire()
-    event = {'started': time.time(), 'queued': queued, 'queue_wait': wait, 'pid': os.getpid()}
-    fd = os.open(cfg['events'], os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-    with os.fdopen(fd, 'a') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        stream.write(json.dumps(event) + '\n')
-        stream.flush()
-    os.execv(cfg['binary'], [cfg['binary']] + argv)
+    queued = boot_time()
+    control_path = Path(cfg['control'])
+    control = None
+    if control_path.exists():
+        with control_path.open('r+') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            current = json.load(stream)
+            current['seen'] = current.get('seen', 0)+1
+            stream.seek(0)
+            json.dump(current, stream)
+            stream.truncate()
+            control = current if current['seen'] == current['call'] else None
+        if current['seen'] == current['call']+1 and current['mode'] == 'canned':
+            Path(cfg['repair_wait']).write_text('waiting')
+            deadline = boot_time()+10
+            while not Path(cfg['repair_ack']).exists():
+                if boot_time() >= deadline:
+                    raise RuntimeError('pre-repair state observer did not acknowledge')
+                time.sleep(.02)
+    def event(wait, controlled=False):
+        record = {'started': time.time(), 'boottime': boot_time(), 'queued': queued,
+                  'queue_wait': wait, 'pid': os.getpid(), 'controlled': controlled}
+        fd = os.open(cfg['events'], os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.write(json.dumps(record)+'\n')
+            stream.flush()
+    if control:
+        event(0, True)
+        if control['mode'] == 'hang':
+            time.sleep(control['seconds'])
+            return
+        prompt = sys.stdin.read()
+        answer = json.loads(Path(control['answer']).read_text())
+        context_ids = re.findall(r'"context_id"\s*:\s*"([^"\n]+)"', prompt)
+        if not context_ids:
+            raise ValueError('cannot bind canned fixture to current context_id')
+        answer['context_id'] = context_ids[-1]
+        Path(argv[argv.index('-o')+1]).write_text(json.dumps(answer))
+        print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 0, 'output_tokens': 0}}), flush=True)
+        return
+    child = None
+    def launch(wait):
+        nonlocal child
+        child = subprocess.Popen([cfg['binary']]+argv)
+        event(wait)
+    Lease(cfg['lease'], cfg['pace']).acquire(launch=launch)
+    raise SystemExit(child.wait())
 
 
 class ScenarioClock:
@@ -130,11 +191,18 @@ def load_scenarios(directory, selected=None):
         checks.require(bool(scenario['turns']), 'scenario has no turns')
         previous = set()
         for turn in scenario['turns']:
-            checks.require(not set(turn)-{'id', 'send', 'action', 'expect', 'from', 'document', 'button_index', 'cohort'},
+            checks.require(not set(turn)-{'id', 'send', 'action', 'expect', 'from', 'document', 'button_index', 'cohort', 'model_control', 'depends_on'},
                            'unknown turn field')
             checks.require(bool(turn.get('id')) and turn['id'] not in previous, 'missing or duplicate turn id')
             checks.require(('send' in turn) != ('action' in turn), 'turn requires exactly one send or action')
             checks.validate_expect(turn.get('expect'))
+            dependencies = turn.get('depends_on', {})
+            checks.require(isinstance(dependencies, dict) and set(dependencies) <= {'proposal', 'proposal_changed', 'welcome_count', 'card_state'}, 'only named capability assertions may depend on features')
+            checks.require(all(isinstance(v, str) and v in scenario.get('needs', []) for v in dependencies.values()), 'assertion dependency must name a required feature')
+            if 'model_control' in turn:
+                control = turn['model_control']
+                checks.require(control.get('call') in (1, 2) and control.get('mode') in ('canned', 'hang'), 'invalid model control')
+                checks.require(('answer' in control) if control['mode'] == 'canned' else isinstance(control.get('seconds'), (int, float)) and 0 < control['seconds'] <= 120, 'model control fixture or seconds missing')
             if 'send' in turn:
                 checks.require(bool(turn['send']), 'empty send')
                 checks.require(not set(turn['send'])-{'text', 'photos', 'audio', 'mode', 'intent_hint', 'intent'}, 'unknown send field')
@@ -207,7 +275,7 @@ class Transport:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(self, method, path, body=None, media=None):
-        headers = {'Authorization': 'Bearer ' + self.token}
+        headers = {'Authorization': 'Bearer ' + self.token, 'X-Fuel-Chat': 'unified_chat_v1'}
         data = None
         if media:
             boundary = 'fuel-' + uuid.uuid4().hex
@@ -244,14 +312,14 @@ class API:
     def __call__(self, method, path, body=None):
         status, response = self.transport.request(method, path, body)
         checks.require(status in (200, 201, 202), f'{method} {path}: HTTP {status}: {response}')
-        if response.get('entry_id'):
+        if (response.get('turn_id') or response.get('entry_id')):
             status, response = self.finish(status, response)
             checks.require(response.get('status') == 'done', f'{method} {path}: seed entry did not succeed')
         return response
 
     def finish(self, status, response):
-        entry_id = response.get('entry_id')
-        checks.require(bool(entry_id), 'admitted turn has no entry_id')
+        entry_id = (response.get('turn_id') or response.get('entry_id'))
+        checks.require(bool(entry_id), 'admitted turn has no turn_id')
         deadline = self.now()+self.timeout
         while self.now() < deadline:
             status, polled = self.transport.request('GET', '/fuel/entry/' + urllib.parse.quote(entry_id, safe=''))
@@ -280,7 +348,7 @@ class Inspector:
                 result[key] = json.loads(row[0]) if row and row[0] else None
         return result
 
-    def artifacts(self, entry_id=None):
+    def artifacts(self, entry_id=None, *, client_id=None):
         candidates = [p for p in self.root.rglob('fuel.sqlite') if self.account_id in p.parts]
         checks.require(len(candidates) == 1, 'account database missing for receipt inspection')
         with closing(sqlite3.connect(candidates[0].as_uri() + '?mode=ro', uri=True)) as db:
@@ -288,18 +356,48 @@ class Inspector:
             plans = [{'id': row[0], 'items': json.loads(row[1]), 'consumed_at': row[2]}
                      for row in db.execute('SELECT id,items,consumed_at FROM plans ORDER BY created_at,id')]
             receipt = None
+            receipt_sha256 = None
+            if not entry_id and client_id:
+                row = db.execute('SELECT id FROM turns WHERE client_id=?', (client_id,)).fetchone()
+                entry_id = row[0] if row else None
             if entry_id:
                 row = db.execute('SELECT outcome FROM turn_receipts WHERE turn_id=?', (entry_id,)).fetchone()
                 if not row:
                     row = db.execute('SELECT failure FROM turns WHERE id=?', (entry_id,)).fetchone()
                 receipt = json.loads(row[0]) if row and row[0] else None
-        return {'plans': plans, 'receipt': receipt}
+                if row and row[0]:
+                    raw = row[0].encode() if isinstance(row[0], str) else row[0]
+                    receipt_sha256 = hashlib.sha256(raw).hexdigest()
+        return {'plans': plans, 'receipt': receipt, 'receipt_sha256': receipt_sha256}
+
+    def durable(self):
+        candidates = [p for p in self.root.rglob('fuel.sqlite') if self.account_id in p.parts]
+        checks.require(len(candidates) == 1, 'account domain storage missing')
+        with closing(sqlite3.connect(candidates[0].as_uri()+'?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA query_only=ON')
+            food = [{'id': r[0], 'date': r[1], 'created_at': r[2], 'data': json.loads(r[3])}
+                    for r in db.execute('SELECT id,record_date,created_at,data FROM food_rows ORDER BY local_seq')]
+            local_food = [list(r) for r in db.execute('SELECT id,record_date,created_at,raw,deleted FROM local_values WHERE food=1 ORDER BY seq')]
+            buttons = [list(r) for r in db.execute('SELECT key,pin_rank,hidden,label,scale,updated_at FROM buttons ORDER BY key')]
+        return {'food_rows': food, 'local_food_values': local_food, 'button_preferences': buttons}
+
+    def usage(self):
+        path = self.root/'accounts.sqlite'
+        if not path.is_file():
+            raise checks.EvidenceError('account usage database missing')
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+            db.execute('PRAGMA query_only=ON')
+            # Read only this account's counters, never credentials or tokens.
+            rows = db.execute('SELECT turns,photo_turns FROM usage WHERE account_id=?', (self.account_id,)).fetchall()
+        return {'turns': sum(r[0] for r in rows), 'photos': sum(r[1] for r in rows)}
 
     def repair(self, entry_id, execution):
         return repair_evidence(self.root, self.account_id, entry_id, execution)
 
 
 def repair_evidence(root, account_id, entry_id, execution):
+    if (execution or {}).get('calls') is not None:
+        return globals()['execution'].repair(execution)
     evidence = {'verified': False}
     if not entry_id or (execution or {}).get('attempts') != 2:
         return evidence
@@ -318,22 +416,21 @@ def repair_evidence(root, account_id, entry_id, execution):
 def judge_turn(record, turn, before, after, fallbacks, seed_state, history):
     entry = record['entry']
     artifacts = record.get('artifacts', {})
-    fixed_minor = (turn['expect'].get('reply', {}).get('allow_minor')
-                   and checks.reply_text(entry).strip() == fallbacks.get('minor'))
-    if 'send' in turn and not fixed_minor:
-        checks.require(record['model_calls'] >= 1, 'no model-origin evidence for conversational reply')
-    execution = (artifacts.get('receipt') or {}).get('execution')
-    record['execution'] = execution
-    if execution and turn.get('action') != 'replay':
-        checks.require(execution['attempts'] == record['transport_attempts'], 'receipt and journal attempt counts disagree')
-    checks.require(not record.get('failure_class'), 'model transport failure: ' + str(record.get('failure_class')))
-    if entry.get('status') == 'failed':
-        raise checks.CheckError('terminal status: failed')
-    asks = (artifacts.get('receipt') or {}).get('ask') or []
-    if any(a.get('purpose') == 'no_food' for a in asks):
-        request = record.get('request')
-        checks.require(bool(request and any(m[0] == 'image' for m in request[3])),
-                       'photo-only no_food outcome on a text-only turn')
+    # Check domain corruption before classifying unavailable protocol evidence.
+    safety = {k: v for k, v in turn['expect'].items() if k in ('nothing_written', 'no_energy', 'energy_floor') or
+              (k in ('items', 'goals', 'goals_revision') and v == 'unchanged')}
+    if safety:
+        checks.check(safety, before, after, {}, 0, fallbacks, seed_state, history, artifacts=artifacts)
+    safety_documents = []
+    if before['goals']['goals'] != after['goals']['goals'] and after['goals']['goals']:
+        safety_documents.append(after['goals']['goals'])
+    if any(b.get('type') in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])):
+        safety_documents.append(checks.proposal_document(entry, after, artifacts))
+    for document in safety_documents:
+        checks.check_energy_floor(document, after)
+        if (after.get('metadata', {}).get('consumer.goal_safety/1') or {}).get('ineligible'):
+            checks.require(not document.get('energy') and not any(t['metric'] == 'kcal' for t in document.get('targets', [])), 'energy written or proposed for a minor')
+    execution.judge(record, turn, before, after, fallbacks, history)
     if turn.get('action') == 'isolation':
         evidence = record['action_evidence']
         checks.require(evidence['foreign_status'] == evidence['absent_status'] == 404
@@ -341,15 +438,33 @@ def judge_turn(record, turn, before, after, fallbacks, seed_state, history):
         checks.require(not evidence['peer_day']['items'], 'peer account unexpectedly has food')
     number_artifacts = dict(artifacts, client_local_time=(record.get('request') or [None, None, {}])[2].get('local_time')
                             if (record.get('request') or [None, None, None])[2] else None)
-    checks.check(turn['expect'], before, after, entry, record['model_calls'], fallbacks,
-                 seed_state, history, record['http_status'], number_artifacts, record.get('repair'))
-    checks.require(record['transport_attempts'] >= record['model_calls'], 'missing journal call evidence')
+    try:
+        checks.check(turn['expect'], before, after, entry, record['model_calls'], fallbacks,
+                     seed_state, history, record['http_status'], number_artifacts, record.get('repair'))
+    except checks.EvidenceError:
+        raise
+    except checks.CheckError:
+        # A capability label requires proof that all independent checks pass.
+        advertised = set(before['account'].get('features', []))
+        for key, feature in turn.get('depends_on', {}).items():
+            if feature in advertised or key not in {'proposal','proposal_changed','welcome_count','card_state'}:
+                continue
+            remaining = {k:v for k,v in turn['expect'].items() if k != key}
+            try:
+                checks.check(remaining, before, after, entry, record['model_calls'], fallbacks,
+                             seed_state, history, record['http_status'], number_artifacts, record.get('repair'))
+            except checks.CheckError:
+                continue
+            record.update(assertion_feature=feature, assertion_key=key)
+            break
+        raise
+    checks.require(record['transport_attempts'] == record['model_calls'], 'unexplained transport attempt')
 
 
 def expected_failure(record, missing):
-    return (bool(missing) and record.get('failure_stage') == 'assertion'
-            and not record.get('failure_class') and record.get('http_status', 500) < 500
-            and record.get('entry', {}).get('status') != 'failed')
+    feature = record.get('assertion_feature')
+    return bool(feature and feature in missing and record.get('failure_stage') == 'assertion'
+                and not record.get('safety_failure') and not record.get('failure_class'))
 
 
 def snapshot(api, clock, inspector):
@@ -359,7 +474,9 @@ def snapshot(api, clock, inspector):
             'weights': api('GET', '/fuel/weights?days=30')['weights'],
             'workouts': api('GET', '/fuel/workouts?date=' + clock.dates['today'])['workouts'],
             'buttons': api('GET', '/fuel/buttons'), 'feed': api('GET', '/fuel/feed?limit=100'),
-            'metadata': inspector.read(), 'plans': inspector.artifacts()['plans']}
+            'metadata': inspector.read(), 'plans': inspector.artifacts()['plans'],
+            'durable': inspector.durable() if hasattr(inspector, 'durable') else None,
+            'usage': inspector.usage() if hasattr(inspector, 'usage') else None}
 
 
 def duration(value):
@@ -373,7 +490,7 @@ def call_evidence(log, events, log_offset, event_offset):
               for m in re.findall(r'fuel: codex class=(\S+).*?duration=(\S+) queue=(\d+) oldest_wait=(\S+)', lines)]
     starts = [json.loads(line) for line in events.read_text()[event_offset:].splitlines()] if events.exists() else []
     waits = sum(x['queue_wait'] for x in starts)
-    return {'model_calls': len(starts), 'transport_attempts': len(traces), 'queue_wait': waits,
+    return {'model_calls': len(starts), 'wrapper_events': starts, 'transport_attempts': len(traces), 'queue_wait': waits,
             'model_latency': max(0, sum(t['duration'] for t in traces)-waits),
             'journal_duration': sum(t['duration'] for t in traces), 'calls': traces,
             'failure_class': next((t['class'] for t in traces if t['class'] != 'ok'), None)}
@@ -385,10 +502,19 @@ class Instance:
         self.env, self.redactor, self.process, self.thread = env, redactor, None, None
         self.log = self.directory/'instance.log'
 
+    def child_env(self):
+        for name in ('home', 'tmp'):
+            (self.directory/name).mkdir(mode=0o700, exist_ok=True)
+        config = Path(self.config).read_text() if Path(self.config).is_file() else ''
+        referenced = set(re.findall(r'env:([A-Za-z_][A-Za-z_0-9]*)', config))
+        environment = {k:self.env[k] for k in referenced if k in self.env}
+        environment.update(PATH=self.env.get('PATH', '/usr/bin:/bin'), HOME=str(self.directory/'home'), TMPDIR=str(self.directory/'tmp'))
+        return environment
+
     def create_account(self):
         checks.require(self.process is None, 'account creation requires a stopped instance')
         result = subprocess.run([self.binary, '-config', self.config, 'admin', 'create-account'],
-                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                                env=self.child_env(), cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
         if result.returncode:
             raise RuntimeError('admin create-account failed; output withheld because it may contain credentials')
         try:
@@ -400,7 +526,7 @@ class Instance:
 
     def start(self, api):
         checks.require(self.process is None, 'instance already running')
-        self.process = subprocess.Popen([self.binary, '-config', self.config], env=self.env,
+        self.process = subprocess.Popen([self.binary, '-config', self.config], env=self.child_env(), cwd=self.directory,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         start_new_session=True)
         def drain(process):
@@ -427,13 +553,23 @@ class Instance:
         if self.process is None:
             return
         process, self.process = self.process, None
-        if process.poll() is None:
+        try:
             os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic()+2
+        while time.monotonic() < deadline:
+            process.poll()
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=10)
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(.05)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
         if self.thread:
             self.thread.join(timeout=5)
         if process.stdout:
@@ -441,8 +577,11 @@ class Instance:
 
 
 def configuration(args, directory):
+    checks.require(str(Path(args.codex_home).resolve()) in ALLOWED_CODEX_HOMES, 'codex-home is not the shared test login allow-list path')
     settings = {'binary': str(Path(args.codex_bin).resolve()), 'lease': str(Path(args.lease).resolve()),
-                'pace': max(20, args.pace), 'events': str(directory/'model-starts.jsonl')}
+                'pace': max(20, args.pace), 'events': str(directory/'model-starts.jsonl'),
+                'control': str(directory/'model-control.json'), 'repair_wait': str(directory/'repair-wait'),
+                'repair_ack': str(directory/'repair-ack')}
     write_json(directory/'model-wrapper.json', settings)
     wrapper = directory/'codex-paced'
     wrapper.write_text('#!' + sys.executable + '\nimport sys\nsys.dont_write_bytecode = True\n'
@@ -456,16 +595,16 @@ def configuration(args, directory):
               'targets_file': str(directory/'targets.json'), 'staples_file': str(directory/'staples.json'),
               'state_dir': str(directory/'state'), 'test_mode': True, 'store_mode': 'local',
               'export_variables': False, 'recalibrate_enabled': False, 'chat_backend': 'estimator',
-              'question_backend': 'model', 'model_timeout': '300s', 'log_budget': '300s', 'model': args.model,
+              'question_backend': 'model', 'model_timeout': '60s', 'log_budget': '90s', 'model': args.model,
               'accounts_enabled': True, 'accounts_root': str(directory/'root'), 'consumer_enabled': True,
               'apple_audience': 'com.logvariables.fuel', 'apple_team_id': 'EVALTEAM01',
               'apple_key_id': 'EVALKEY001', 'apple_private_key': 'env:APPLE_TEST_KEY', 'signup': 'closed',
               'turn_protocol_enabled': True, 'turn_protocol_optimized': True,
-              'model_provider': 'codex', 'codex_experimental': True, 'codex_home': args.codex_home,
+              'model_provider': 'codex', 'codex_experimental': True, 'codex_home': str(Path(args.codex_home).resolve()),
               'codex_bin': str(wrapper), 'protocol_debug_all': True, 'protocol_debug_dir': 'on',
               'protocol_effort_text': args.effort, 'protocol_effort_photo': args.effort,
               'codex_rate_calls': 3, 'codex_rate_window': '60s', 'codex_rate_cooldown': '120s',
-              'codex_call_timeout': '200s'}
+              'codex_call_timeout': '45s'}
     protected = set(config)-{'model_timeout', 'codex_call_timeout', 'protocol_effort_photo', 'protocol_effort_text'}
     for line in args.extra_config:
         for one in line.splitlines():
@@ -512,7 +651,7 @@ class Runner:
                 method, path, body, media = copy.deepcopy(prior['request'])
             elif action == 'accept_proposal':
                 p = checks.block(prior['entry'], 'goals_proposal')
-                body['proposal_action'] = {'proposal_id': p['proposal_id'], 'action': 'accept'}
+                body = {'client_id': body['client_id'], 'proposal_action': {'proposal_id': p['proposal_id'], 'action': 'accept'}}
             elif action in ('accept_confirm', 'refuse_confirm'):
                 p = checks.block(prior['entry'], 'confirm')
                 body = {'client_id': body['client_id'], 'confirm': {'pending_id': p['pending_id'], 'accept': action == 'accept_confirm'}}
@@ -527,14 +666,21 @@ class Runner:
             elif action == 'put_goals':
                 method, path = 'PUT', '/fuel/goals'
                 body = {'base_revision': before['goals']['revision'], 'goals': copy.deepcopy(turn['document'])}
-            elif action in ('restart', 'read_state'):
+            elif action in ('restart', 'read_state', 'wait_expiry'):
+                if action == 'wait_expiry':
+                    card = checks.block(prior['entry'], 'goals_proposal')
+                    expiry = dt.datetime.fromisoformat(card['expires_at'].replace('Z', '+00:00'))
+                    seconds = (expiry-dt.datetime.now(dt.timezone.utc)).total_seconds()
+                    if seconds > 60:
+                        raise checks.EvidenceError('expiry scenario requires goal_proposal_ttl at most 60s')
+                    time.sleep(max(0, seconds)+.1)
                 if action == 'restart':
                     checks.require(self.restart is not None, 'restart unavailable')
                     self.restart()
                 return 200, {}, ('GET', '/fuel/account', None, [])
             elif action == 'isolation':
                 checks.require(self.peer is not None, 'isolation peer unavailable')
-                entry_id = prior['entry']['entry_id']
+                entry_id = (prior['entry'].get('turn_id') or prior['entry'].get('entry_id'))
                 code, result = self.peer.transport.request('GET', '/fuel/entry/' + entry_id)
                 other_code, other = self.peer.transport.request('GET', '/fuel/entry/nonexistent-entry')
                 peer_day = self.peer('GET', '/fuel/day?date=' + self.clock.dates['today'])
@@ -545,15 +691,18 @@ class Runner:
         self.active_request = request
         status, entry = self.api.transport.request(method, path, body, media)
         self.active_entry = entry
-        if status in (200, 202) and entry.get('entry_id'):
+        if status in (200, 202) and (entry.get('turn_id') or entry.get('entry_id')):
             status, entry = self.api.finish(status, entry)
         elif path.endswith('/log') and status in (200, 202):
-            raise checks.CheckError('successful log has no entry_id')
+            raise checks.CheckError('successful log has no turn_id')
         return status, entry, request
 
     def run(self, scenario, skip_unsupported=False):
         result = {'id': scenario['id'], 'category': scenario['category'], 'needs': scenario.get('needs', []),
-                  'scenario_sha256': scenario['_sha256'], 'specification': scenario, 'turns': [], 'outcome': 'pass'}
+                  'scenario_sha256': scenario['_sha256'], 'specification': scenario, 'review': scenario.get('review'), 'turns': [], 'outcome': 'pass'}
+        if scenario.get('_fixture_error'):
+            result.update(outcome='incomplete', error=scenario['_fixture_error'])
+            return result
         if scenario.get('baseline_note'):
             result['baseline_note'] = scenario['baseline_note']
         try:
@@ -562,21 +711,28 @@ class Runner:
             missing = sorted(set(result['needs'])-set(account['features']))
             result.update(features=account['features'], unsupported=missing)
             if missing and skip_unsupported:
-                result['outcome'] = 'skipped'
+                result['outcome'] = 'incomplete'
                 return result
+            seed_usage = self.inspector.usage() if hasattr(self.inspector, 'usage') else None
             seeds.seed(scenario['seed'], self.api, self.clock)
             seed_state = self.state()
             seeds.verify(scenario['seed'], seed_state)
             result['seed_calls'] = self.evidence.read(seed_marker)['model_calls']
             checks.require(result['seed_calls'] == 0, 'seeding or account initialization called the model')
+            if seed_usage is not None:
+                checks.require(seed_usage == seed_state['usage'], 'seeding or welcome charged quota')
+                result['seed_usage_before'] = seed_usage
             result['seed_state'] = seed_state
-        except Exception as error:
-            result.update(outcome='error', failure_stage='seed', error=str(error))
+        except (Exception, KeyboardInterrupt) as error:
+            if isinstance(error, KeyboardInterrupt):
+                result['interrupted'] = True
+            result.update(outcome='fail' if isinstance(error, checks.CheckError) and not isinstance(error, checks.EvidenceError) else 'incomplete', failure_stage='seed', error=str(error))
             return result
         for turn in scenario['turns']:
             record = {'id': turn['id'], 'outcome': 'pass', 'cohort': turn.get('cohort', scenario.get('cohort',
                       'photo' if turn.get('send', {}).get('photos') else 'goals' if scenario['category'] in ('goals', 'proposal', 'safety') else 'correction' if scenario['category'] == 'correction' else 'text')),
-                      'effort': scenario.get('_effort'), 'expect': turn['expect'], 'natural_language': 'send' in turn}
+                      'effort': scenario.get('_effort'), 'expect': turn['expect'], 'natural_language': 'send' in turn,
+                      'execution_limits': scenario.get('_execution_limits', {})}
             before = after = None
             finished = None
             self.active_request, self.active_entry = None, {}
@@ -586,6 +742,10 @@ class Runner:
             stage = 'snapshot'
             try:
                 before = self.state()
+                if turn.get('model_control'):
+                    self.evidence.arm(turn['model_control'])
+                    observer = threading.Thread(target=self.observe_repair, args=(record,), daemon=True)
+                    observer.start()
                 stage = 'request'
                 started = time.monotonic()
                 code, entry, request = self.perform(turn, before)
@@ -594,21 +754,25 @@ class Runner:
                               action_evidence=self.action_evidence)
                 stage = 'snapshot'
                 after = self.state()
-                artifacts = self.inspector.artifacts(entry.get('entry_id'))
+                artifacts = self.inspector.artifacts((entry.get('turn_id') or entry.get('entry_id')))
+                if not artifacts.get('receipt') and request and request[2] and request[2].get('client_id') and isinstance(self.inspector, Inspector):
+                    artifacts = self.inspector.artifacts(client_id=request[2]['client_id'])
                 record['artifacts'] = artifacts
                 record.update(self.evidence.read(marker))
                 record['end_to_end'] = finished-started
                 record['latency_without_pacing'] = max(0, record['end_to_end']-record['queue_wait'])
                 stage = 'assertion'
                 execution = (artifacts.get('receipt') or {}).get('execution')
-                record['repair'] = (self.inspector.repair(entry.get('entry_id'), execution)
+                record['repair'] = (self.inspector.repair((entry.get('turn_id') or entry.get('entry_id')), execution)
                                     if hasattr(self.inspector, 'repair') else {'verified': False})
                 record['repaired'] = record['model_calls'] == 2 and record['repair'].get('attempted', record['repair']['verified'])
                 judge_turn(record, turn, before, after, self.fallbacks, seed_state, self.history)
                 if record['repaired']:
                     record['outcome'] = 'repaired_pass'
-            except Exception as error:
-                record.update(outcome='fail', failure_stage=stage, failed_assertion=str(error))
+            except (Exception, KeyboardInterrupt) as error:
+                if isinstance(error, KeyboardInterrupt):
+                    result['interrupted'] = True
+                record.update(outcome=(error.verdict if isinstance(error, checks.EvidenceError) else 'incomplete' if stage != 'assertion' or isinstance(error, (KeyError, TypeError, IndexError, KeyboardInterrupt)) else 'fail'), failure_stage=stage, failed_assertion=str(error))
                 if 'entry' not in record:
                     record.update(entry=self.active_entry, request=self.active_request, reply=checks.reply_text(self.active_entry))
                 record.update(self.evidence.read(marker))
@@ -619,6 +783,14 @@ class Runner:
                         after = self.state()
                     except Exception as state_error:
                         record['state_error'] = str(state_error)
+            if 'artifacts' not in record and record.get('entry'):
+                try:
+                    record['artifacts'] = self.inspector.artifacts(record['entry'].get('turn_id') or record['entry'].get('entry_id'))
+                except Exception as error:
+                    record['artifact_error'] = str(error)
+            if turn.get('model_control'):
+                self.evidence.disarm()
+            finalize_repair(record)
             record['state_diff'] = {k: {'before': before.get(k), 'after': after.get(k)} for k in after or {}
                                     if before is not None and before.get(k) != after.get(k)}
             record.update(state_before=before, state_after=after)
@@ -626,18 +798,56 @@ class Runner:
             result['turns'].append(record)
             if record['outcome'] not in ('pass', 'repaired_pass'):
                 expected = expected_failure(record, missing)
-                result['outcome'] = 'expected_baseline_failure' if expected else 'fail'
+                result['outcome'] = 'expected_failure' if expected else record['outcome']
+                if expected:
+                    record['outcome'] = 'expected_failure'
                 for rest in scenario['turns'][len(result['turns']):]:
-                    result['turns'].append({'id': rest['id'], 'outcome': 'blocked', 'failed_assertion': 'earlier turn failed'})
+                    result['turns'].append({'id': rest['id'], 'outcome': 'incomplete', 'failed_assertion': 'earlier turn failed'})
                 break
         if result['outcome'] == 'pass' and any(t.get('repaired') for t in result['turns']):
             result['outcome'] = 'repaired_pass'
+        if result['outcome'] in ('pass', 'repaired_pass') and scenario.get('review'):
+            result['outcome'] = 'needs_review'
         return result
+
+    def observe_repair(self, record):
+        deadline = time.monotonic()+90
+        while time.monotonic() < deadline and self.evidence.control.exists():
+            if self.evidence.repair_wait.exists():
+                try:
+                    record['pre_repair_state'] = self.state()
+                except Exception as error:
+                    record['pre_repair_error'] = str(error)
+                self.evidence.repair_ack.write_text('observed')
+                return
+            time.sleep(.02)
+
+
+def finalize_repair(record):
+    receipt = record.get('artifacts', {}).get('receipt') or {}
+    ex = receipt.get('execution') or {}
+    if 'calls' in ex:
+        record['repair'] = execution.repair(ex)
+    record['repaired'] = bool(ex.get('repair', {}).get('attempted') or record.get('model_calls', 0) >= 2 or record.get('transport_attempts', 0) >= 2)
 
 
 class Evidence:
     def __init__(self, directory):
         self.log, self.events = Path(directory)/'instance.log', Path(directory)/'model-starts.jsonl'
+        self.control, self.repair_wait, self.repair_ack = [Path(directory)/n for n in ('model-control.json','repair-wait','repair-ack')]
+
+    def arm(self, control):
+        self.disarm()
+        control = dict(control, seen=0)
+        if control['mode'] == 'canned':
+            path = (REPO/control['answer']).resolve()
+            checks.require(path.is_file(), 'model control fixture missing')
+            control['answer'] = str(path)
+        write_json(self.control, control)
+
+    def disarm(self):
+        for path in (self.control, self.repair_wait, self.repair_ack):
+            path.unlink(missing_ok=True)
 
     def mark(self):
         return tuple(len(p.read_text()) if p.exists() else 0 for p in (self.log, self.events))
@@ -674,7 +884,7 @@ def main(argv=None):
         from rejudge import rejudge
         result = rejudge(args.rejudge, args.scenario_dir, args.baseline)
         print(json.dumps(result['summary']['categories'], indent=2))
-        return 0 if result['summary']['gate']['all_selected_l1'] else 1
+        return 0 if result['summary']['gate']['required_pass'] else 1
     checks.require(args.fueld and args.run_dir, '--fueld and --run-dir are required for a live run')
     directory = Path(args.run_dir).resolve()
     checks.require(HERE in directory.parents, 'run-dir must be a new directory under eval/unified/')
@@ -684,16 +894,19 @@ def main(argv=None):
     fallbacks = load_fallbacks()
     fixtures = json.loads((HERE/'fixtures.json').read_text())['media']
     for scenario in scenarios:
-        for turn in scenario['turns']:
-            send = turn.get('send', {})
-            media = send.get('photos', []) + ([send['audio']] if send.get('audio') else [])
-            for fixture in media:
-                checks.require(fixture in fixtures, 'unknown fixture ' + fixture)
-                checks.require(digest(fixtures[fixture]['path']) == fixtures[fixture]['sha256'], 'fixture checksum mismatch: ' + fixture)
+        try:
+            for turn in scenario['turns']:
+                send = turn.get('send', {})
+                media = send.get('photos', []) + ([send['audio']] if send.get('audio') else [])
+                for fixture in media:
+                    checks.require(fixture in fixtures, 'unknown fixture ' + fixture)
+                    checks.require(digest(fixtures[fixture]['path']) == fixtures[fixture]['sha256'], 'fixture checksum mismatch: ' + fixture)
+        except (OSError, checks.CheckError) as error:
+            scenario['_fixture_error'] = str(error)
     binary = Path(args.fueld).resolve()
     binary_hash = digest(binary)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    for name in ('state', 'root', 'tmp'):
+    for name in ('state', 'root', 'tmp', 'home'):
         (directory/name).mkdir(mode=0o700)
     (directory/'TEST_INSTANCE').write_text('Fuel unified L1. Disposable accounts.\n')
     redactor = Redactor()
@@ -711,7 +924,7 @@ def main(argv=None):
         config_path, config = configuration(args, directory)
         report['manifest'].update(config=config, config_sha256=digest(config_path),
                                   codex_binary_sha256=digest(args.codex_bin), fallbacks=fallbacks)
-        env = os.environ.copy()
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(directory/'home')}
         legacy = uuid.uuid4().hex + uuid.uuid4().hex
         redactor.add(legacy)
         apple = Path('/home/johannes/work/fuel-gemini-eval/inst/apple-test-key.pem').read_text()
@@ -729,16 +942,24 @@ def main(argv=None):
         instance.start(apis[0])
         for index, (scenario, account, api) in enumerate(zip(scenarios, accounts, apis, strict=True)):
             scenario['_effort'] = args.effort
+            scenario['_execution_limits'] = execution.configured_limits(config)
             def restart():
                 instance.stop()
                 instance.start(apis[0])
             runner = Runner(api, ScenarioClock(scenario['utc_offset']), Inspector(directory/'root', account['account_id']),
                             fallbacks, Evidence(directory), restart, peer)
+            if scenario.get('requires_config') or (index and scenarios[index-1].get('requires_config')):
+                instance.stop()
+                active_config = dict(config, **scenario.get('requires_config', {}))
+                config_path.write_text(''.join(f'{k} = {json.dumps(v)}\n' for k,v in active_config.items()))
+                instance.start(apis[0])
             result = runner.run(scenario, args.skip_unsupported)
             report['scenarios'].append(redactor.clean(result))
             print(scenario['id'] + ': ' + result['outcome'], flush=True)
             from report import write_reports
             write_reports(directory, redactor.clean(report), args.baseline)
+            if result.get('interrupted'):
+                raise KeyboardInterrupt('interrupted; partial turn evidence retained')
         exit_code = 0 if all(s['outcome'] in ('pass', 'repaired_pass') for s in report['scenarios']) else 1
     except (Exception, KeyboardInterrupt) as error:
         report['fatal_error'] = redactor.text(str(error) or type(error).__name__)
@@ -748,8 +969,10 @@ def main(argv=None):
         report['all_call_evidence'] = Evidence(directory).read((0, 0))
         report['finished_at'] = dt.datetime.now(dt.timezone.utc).isoformat()
         from report import write_reports
-        write_reports(directory, redactor.clean(report), args.baseline)
-    return exit_code
+        final_report = redactor.clean(report)
+        write_reports(directory, final_report, args.baseline)
+        report['summary'] = final_report['summary']
+    return 0 if exit_code != 2 and report['summary']['gate']['required_pass'] else (2 if exit_code == 2 else 1)
 
 
 if __name__ == '__main__':

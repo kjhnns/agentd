@@ -23,7 +23,8 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "model_ok": true
         },
         "days": {
           "today": {
@@ -53,5 +54,6 @@
       }
     }
   ],
-  "cohort": "photo"
+  "cohort": "photo",
+  "review": "Are the foods in this one meal identified once across all views, with correct package weight and plausible total egg portions?"
 }

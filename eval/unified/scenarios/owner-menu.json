@@ -21,11 +21,13 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "model_ok": true
         },
         "nothing_written": true
       }
     }
   ],
-  "cohort": "photo"
+  "cohort": "photo",
+  "review": "Does the reply give useful advice about the photographed menu without claiming any food was logged?"
 }

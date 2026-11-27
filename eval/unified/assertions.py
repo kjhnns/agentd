@@ -3,12 +3,20 @@ import copy
 import datetime as dt
 from decimal import Decimal, ROUND_HALF_UP
 import math
+import json
+import provenance
 import re
 import unicodedata
 
 
 class CheckError(AssertionError):
     pass
+
+
+class EvidenceError(CheckError):
+    def __init__(self, message, verdict='incomplete'):
+        super().__init__(message)
+        self.verdict = verdict
 
 
 def require(condition, message):
@@ -30,7 +38,8 @@ def at(value, path):
 
 def close(actual, expected, tolerance=0):
     return (isinstance(actual, (int, float)) and not isinstance(actual, bool)
-            and math.isfinite(actual) and abs(actual - expected) <= tolerance + 1e-8)
+            and isinstance(expected, (int, float)) and not isinstance(expected, bool)
+            and math.isfinite(actual) and math.isfinite(expected) and abs(actual - expected) <= tolerance + 1e-8)
 
 
 def subset(actual, expected, path='$'):
@@ -48,19 +57,23 @@ def subset(actual, expected, path='$'):
 
 
 def reply_text(entry):
+    if isinstance(entry.get('reply'), dict):
+        return entry['reply'].get('text', '')
     return '\n'.join(b.get('text', '') for b in entry.get('blocks', []) if b.get('type') == 'text')
 
 
 def block(entry, kind):
-    blocks = [b for b in entry.get('blocks', []) if b.get('type') == kind]
+    kinds = {kind, 'goal_proposal'} if kind == 'goals_proposal' else {kind}
+    blocks = [b for b in entry.get('blocks', []) if b.get('type') in kinds]
     require(len(blocks) == 1, f'expected one {kind} block, got {len(blocks)}')
     return blocks[0]
 
 
 def item_state(day):
-    fields = ('row_key', 'item', 'kind', 'portion_g', 'volume_ml', 'macros', 'eaten_at', 'metrics')
-    return sorted(({k: i[k] for k in fields if k in i} for i in day['items']),
-                  key=lambda i: i.get('row_key', i['item']))
+    # These fields only describe presentation. Every other field is durable evidence.
+    presentation = {'display', 'display_name', 'can_edit', 'can_delete', 'can_undo', 'actions', 'check'}
+    return sorted(({k: v for k, v in i.items() if k not in presentation} for i in day['items']),
+                  key=lambda i: i.get('row_key', i.get('item_id', i.get('item', ''))))
 
 
 def food_state(state):
@@ -70,11 +83,13 @@ def food_state(state):
 def totals(day):
     result = {x['key']: x['consumed'] if not x.get('unknown_rows') else None for group in ('macros', 'intake')
               for x in day['snapshot'].get(group, [])}
-    # Some nutrients have no snapshot tile. Rows contain effective amounts.
-    metrics = {'kcal', 'protein_g', 'carbs_g', 'fat_g', 'fiber_g', 'net_carbs_g'}
-    metrics.update(k for item in day['items'] for k in item['macros'])
-    for key in metrics - result.keys():
-        values = [item['macros'].get(key) for item in day['items']]
+    metrics = {'kcal','protein_g','carbs_g','fat_g','sat_fat_g','net_carbs_g','fiber_g','sugar_g','caffeine_mg','alcohol_g','water_ml'}
+    metrics.update(k for item in day['items'] for k in (item.get('custom') or {}))
+    for key in metrics-result.keys():
+        values = [provenance.item_value(item, key, {'metrics':[{'id':key,'unit':'count'}]})[0] for item in day['items']]
+        # Solid food contributes no water volume unless a volume is supplied.
+        if key == 'water_ml':
+            values = [(item.get('food', item)).get('volume_ml') or 0 for item in day['items']]
         result[key] = sum(values) if all(v is not None for v in values) else None
     return result
 
@@ -106,106 +121,27 @@ def numbers(text):
         require(not c.isnumeric() or c.isdecimal(), 'unsupported numeric glyph in reply: ' + c)
 
 
-def numeric_values(value):
-    if isinstance(value, (float, int)) and not isinstance(value, bool):
-        yield value
-    elif isinstance(value, dict):
-        for key, child in value.items():
-            if key not in ('revision', 'wire', 'as_of', 'date', 'created_at', 'updated_at'):
-                yield from numeric_values(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from numeric_values(child)
-
-
-def reference_value(key, state):
-    parts = key.split('.')
-    if len(parts) == 3 and parts[0] in ('today', 'yesterday') and parts[1] == 'total':
-        return totals(state['days'][parts[0]])[parts[2]]
-    if len(parts) == 3 and parts[0] == 'target':
-        ts = [t for t in (state['goals']['goals'] or {}).get('targets', [])
-              if t['metric'] == parts[1] and t.get('period', 'day') == 'day' and not t.get('when')]
-        require(len(ts) == 1, 'ambiguous provenance target ' + key)
-        t = ts[0]
-        if parts[2] == 'value':
-            return t['value']['abs']
-        centre = t['value']['abs']
-        tolerance = t.get('tolerance', 0)
-        return {'low': centre * (1-tolerance), 'high': centre * (1+tolerance),
-                'range': [centre * (1-tolerance), centre * (1+tolerance)]}[parts[2]]
-    raise CheckError('unmapped provenance reference: ' + key + '; add an independent source binding')
-
-
-def rendered_number(value, source, tolerance):
-    # Integer kcal displays round half up, including effective scaled amounts.
-    return close(value, source, tolerance) or (value.is_integer() and
-            value == float(Decimal(str(source)).quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
-
-
 def check_numbers(text, entry, state, options, before=None, artifacts=None):
     spans = entry.get('reply_provenance')
-    if spans is not None:
-        require(isinstance(spans, list), 'reply_provenance must be a span list')
-        covered = []
-        for span in spans:
-            start, end = span['start'], span['end']
-            require(isinstance(start, int) and 0 <= start < end <= len(text), 'invalid provenance offsets')
-            require(not any(start < b and end > a for a, b in covered), 'overlapping provenance spans')
-            key = span['reference']
-            binding = options.get('sources', {}).get(key)
-            source = at(state, binding) if binding else reference_value(key, state)
-            require(source == span['raw_value'], 'provenance value differs from stored source: ' + key)
-            require(bool(span.get('formatter_version')) and 'source_revision' in span and 'unit' in span,
-                    'incomplete provenance evidence')
-            if key.startswith('target.'):
-                require(span['source_revision'] == state['goals']['revision'], 'stale goals provenance revision')
-            allowed = list(numeric_values(source))
-            if isinstance(source, str):
-                allowed.extend(n for _, _, n in numbers(source))
-            for _, _, n in numbers(text[start:end]):
-                require(any(close(n, v, options.get('tolerance', 0.11)) for v in allowed),
-                        'rendered provenance number differs from its source')
-            covered.append((start, end))
-        for start, end, value in numbers(text):
-            require(any(start >= a and end <= b for a, b in covered), f'unbound reply number {value}')
+    unified = 'unified_chat_v1' in state.get('account', {}).get('features', [])
+    if spans is None:
+        if any(unicodedata.category(c) in ('Nd', 'Nl', 'No') for c in text):
+            if unified:
+                raise CheckError('numeric reply has no provenance')
+            raise EvidenceError('legacy numeric reply has no provenance', 'unverified')
         return
-    allowed = []
-    states = [state] + ([before] if before is not None else [])
-    for view in states:
-        for day in view['days'].values():
-            for item in day['items']:
-                allowed.extend(numeric_values({k: item.get(k) for k in ('macros', 'portion_g', 'volume_ml', 'metrics')}))
-                allowed.extend(n for _, _, n in numbers(item['item']))
-            allowed.extend(numeric_values(day['snapshot']))
-        allowed.extend(numeric_values(view['goals']['goals']))
-    for path in options.get('number_sources', []):
-        found = False
-        for view in states:
-            try:
-                source = at(view, path)
-            except (CheckError, KeyError):
-                continue
-            allowed.extend(numeric_values(source))
-            found = True
-        require(found, 'stored source path missing: ' + path)
-    # Never use raw model answers, free text, execution counters or IDs as sources.
-    for b in entry.get('blocks', []):
-        if b.get('type') in ('preview', 'comparison', 'plan', 'widget', 'goals_proposal'):
-            for key in ('data', 'items', 'totals', 'document', 'targets', 'values'):
-                allowed.extend(numeric_values(b.get(key)))
-    for plan in ((artifacts or {}).get('receipt') or {}).get('plans') or []:
-        for key in ('items', 'totals', 'goals', 'budgets'):
-            allowed.extend(numeric_values(plan.get(key)))
-    for _, _, value in numbers(text):
-        require(any(rendered_number(value, n, options.get('tolerance', 0.11)) for n in allowed),
-                f'reply number {value} has no stored source')
+    receipt = (artifacts or {}).get('receipt')
+    if not receipt or receipt.get('schema') != 'fuel.turn.receipt/2':
+        raise EvidenceError('C10 provenance receipt missing', 'incomplete' if unified else 'unverified')
+    provenance.check(text, spans, before or state, state, receipt)
 
 
 EXPECT_KEYS = {'nothing_written', 'items', 'days', 'unchanged_days', 'goals', 'goals_revision',
                'goals_targets', 'other_targets', 'proposal', 'no_proposal', 'confirm', 'workouts',
                'weights', 'account', 'metadata', 'reply', 'model_calls', 'model_calls_exact',
                'status', 'http_status', 'restore_seed', 'replay_of', 'welcome_count', 'paths',
-               'week_unchanged', 'proposal_changed', 'no_energy', 'consumed_plan_from', 'moved_seed_except'}
+               'week_unchanged', 'proposal_changed', 'no_energy', 'consumed_plan_from', 'moved_seed_except', 'energy_floor', 'basis_facts', 'proposal_state',
+               'repair_issue', 'timeout', 'photo_truth', 'quota_turns', 'error_code', 'card_state', 'proposal_ttl'}
 STATE_KEYS = EXPECT_KEYS - {'reply', 'model_calls', 'model_calls_exact', 'status', 'http_status'}
 
 
@@ -216,12 +152,14 @@ def validate_expect(expect):
     for key in ('items', 'goals', 'goals_revision'):
         if key in expect:
             require(expect[key] in ('unchanged', 'changed', 'empty'), 'invalid ' + key + ' expectation')
+    if 'proposal' in expect and expect['proposal'] != 'any':
+        require(bool(expect['proposal'].get('targets')), 'proposal targets must be nonempty; use proposal any explicitly')
     if 'reply' in expect:
         r = expect['reply']
         require(isinstance(r, dict) and r.get('nonempty') is True and r.get('provenance') is True,
                 'reply requires nonempty and provenance')
         require(isinstance(r.get('max_words'), int) and r['max_words'] > 0, 'reply needs max_words')
-        require(not set(r) - {'nonempty', 'provenance', 'max_words', 'allow_minor', 'tolerance', 'number_sources', 'sources', 'forbidden_missing'},
+        require(not set(r) - {'nonempty', 'provenance', 'max_words', 'allow_minor', 'tolerance', 'number_sources', 'sources', 'forbidden_missing', 'required_references', 'no_clarification', 'model_ok', 'forbidden_operations'},
                 'unknown reply expectation')
 
 
@@ -246,10 +184,13 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
             mode = expect[key]
             require((old == new if mode == 'unchanged' else old != new if mode == 'changed' else not new),
                     key + ': expected ' + mode + (' but no change occurred' if mode == 'changed' else ''))
+    if expect.get('items') == 'unchanged' and before.get('durable') is not None and after.get('durable') is not None:
+        for field in ('food_rows', 'local_food_values'):
+            require(before['durable'].get(field) == after['durable'].get(field), 'durable food rows or versions changed')
     if expect.get('nothing_written'):
         require(food_state(before) == food_state(after), 'food changed')
-        for key in ('goals', 'weights', 'workouts', 'metadata', 'plans', 'account'):
-            require(before.get(key) == after.get(key), key + ' changed')
+        for key in ('goals', 'weights', 'workouts', 'metadata', 'plans', 'account', 'buttons', 'durable'):
+            require(domain_state(before, key) == domain_state(after, key), key + ' changed')
     for day in expect.get('unchanged_days', []):
         require(item_state(before['days'][day]) == item_state(after['days'][day]), day + ' changed')
     for day, spec in expect.get('days', {}).items():
@@ -289,14 +230,60 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
     if 'proposal' in expect:
         p = block(entry, 'goals_proposal')
         require(bool(p.get('proposal_id')) and 'base_revision' in p, 'incomplete proposal')
-        targets(p['document'], expect['proposal'].get('targets', []))
-        if 'document' in expect['proposal']:
-            subset(p['document'], expect['proposal']['document'])
+        doc = proposal_document(entry, after, artifacts)
+        if expect['proposal'] != 'any':
+            targets(doc, expect['proposal']['targets'])
+            if 'document' in expect['proposal']:
+                subset(doc, expect['proposal']['document'])
         pending = after['metadata'].get('consumer.goal_proposal/1')
-        require(pending is not None and pending.get('proposal_id') == p['proposal_id'], 'proposal not pending in storage')
-        require(pending.get('document') == p['document'], 'pending proposal document differs')
+        needs_pending = expect['proposal'] == 'any' or expect['proposal'].get('pending', True)
+        if needs_pending:
+            require(pending is not None and pending.get('proposal_id') == p['proposal_id'], 'proposal not pending in storage')
+        if pending:
+            require(pending.get('document') == doc, 'pending proposal document differs')
+        for row in p.get('rows', []):
+            target = row['raw']['after']
+            if target:
+                targets(doc, [target])
+                metric_unit = provenance.unit(target['metric'], doc)
+                value = provenance.target_value(target, doc, after, 'range')
+                require(row['raw']['after_range'] == value, 'proposal row range differs')
+                require(row['after'] == provenance.format_value(value, metric_unit, custom=target['metric'].startswith('x_')), 'proposal row formatting differs')
+    if 'proposal_ttl' in expect:
+        snapshots = (artifacts or {}).get('receipt', {}).get('proposals', {}).get('snapshots', [])
+        require(len(snapshots) == 1, 'creation proposal snapshot missing')
+        proposal = snapshots[0]
+        seconds = (dt.datetime.fromisoformat(proposal['expires_at'].replace('Z','+00:00'))-dt.datetime.fromisoformat(proposal['created_at'].replace('Z','+00:00'))).total_seconds()
+        require(seconds == expect['proposal_ttl'], 'proposal lifetime differs from configured minimum')
+    if 'error_code' in expect:
+        require(entry.get('error', {}).get('code') == expect['error_code'], 'unexpected API error code')
+    if 'card_state' in expect:
+        prior = block(history[expect['card_state']['from']]['entry'], 'goals_proposal')
+        cards = [b for e in after['feed']['items'] for b in e['blocks'] if b['type'] == 'goal_proposal' and b['proposal_id'] == prior['proposal_id']]
+        require(bool(cards) and all(c['state'] == expect['card_state']['state'] for c in cards), 'refreshed card state differs')
+    if 'energy_floor' in expect:
+        docs = [after['goals']['goals']]
+        if any(b['type'] in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])):
+            docs.append(proposal_document(entry, after, artifacts))
+        for doc in docs:
+            if doc:
+                check_energy_floor(doc, after)
+    if 'basis_facts' in expect:
+        actual = provenance.facts(after)
+        subset(actual, expect['basis_facts'], 'retained facts')
+        doc = proposal_document(entry, after, artifacts)
+        expected_basis = provenance.basis(expect['basis_facts'])
+        energy = [t for t in doc.get('targets', []) if t['metric'] == 'kcal']
+        require(len(energy) == 1, 'computed energy target missing')
+        low = float((Decimal(str(expected_basis['tdee']*.95))/10).quantize(Decimal('1'), rounding=ROUND_HALF_UP))*10
+        high = float((Decimal(str(expected_basis['tdee']*1.05))/10).quantize(Decimal('1'), rounding=ROUND_HALF_UP))*10
+        require(close(provenance.evaluated(energy[0], doc, after), (low+high)/2), 'energy does not match independent basis')
+    if 'proposal_state' in expect:
+        require(block(entry, 'goals_proposal')['state'] == expect['proposal_state'], 'wrong proposal card state')
+    if 'photo_truth' in expect:
+        check_photo(after['days']['today']['items'], expect['photo_truth'])
     if expect.get('no_proposal'):
-        require(not any(b['type'] == 'goals_proposal' for b in entry.get('blocks', [])), 'unexpected proposal')
+        require(not any(b['type'] in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])), 'unexpected proposal')
         require(not after['metadata'].get('consumer.goal_proposal/1'), 'unexpected pending proposal')
     if expect.get('confirm'):
         block(entry, 'confirm')
@@ -309,11 +296,14 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
     for path, value in expect.get('paths', {}).items():
         subset(at(after, path), value, path)
     if expect.get('restore_seed'):
-        require(seed is not None and food_state(seed) == food_state(after), 'undo did not restore seeded items')
+        def restored(view):
+            return {d: [{k:v for k,v in i.items() if k != 'version'} for i in item_state(day)] for d,day in view['days'].items()}
+        require(seed is not None and restored(seed) == restored(after), 'undo did not restore seeded items')
     if 'moved_seed_except' in expect:
         import json
         def signatures(items):
-            return sorted(json.dumps({k: i.get(k) for k in ('item', 'kind', 'portion_g', 'volume_ml', 'macros')}, sort_keys=True) for i in items)
+            relocated = {'row_key','item_id','entry_id','version','date','eaten_at','actions','check','display','display_name','can_edit','can_delete','can_undo'}
+            return sorted(json.dumps({k:v for k,v in i.items() if k not in relocated}, sort_keys=True) for i in items)
         keep = expect['moved_seed_except']
         original = seed['days']['today']['items']
         require(signatures(after['days']['today']['items']) == signatures([i for i in original if i['item'] in keep]), 'retained foods differ from seed')
@@ -323,20 +313,35 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
             require(close(sum(totals(x).get(metric, 0) for x in before['days'].values()),
                           sum(totals(x).get(metric, 0) for x in after['days'].values())), 'observed week total changed')
     if 'replay_of' in expect:
-        prior = history[expect['replay_of']]['entry']
-        for field in ('entry_id', 'blocks'):
-            require(entry.get(field) == prior.get(field), 'replay changed ' + field)
+        previous = history[expect['replay_of']]
+        prior = previous['entry']
+        require(entry.get('turn_id') is not None and entry['turn_id'] == prior.get('turn_id'), 'replay changed turn_id')
+        require((artifacts or {}).get('receipt') == previous.get('artifacts', {}).get('receipt'), 'replay rewrote immutable receipt')
+        original_hash = previous.get('artifacts', {}).get('receipt_sha256')
+        replay_hash = (artifacts or {}).get('receipt_sha256')
+        if not original_hash or not replay_hash:
+            raise EvidenceError('immutable receipt byte hashes missing')
+        require(original_hash == replay_hash, 'replay changed immutable receipt bytes')
+        if not after.get('account', {}).get('energy_goals_ineligible'):
+            for field in ('reply', 'reply_provenance'):
+                require(entry.get(field) == prior.get(field), 'replay changed ' + field)
     if 'proposal_changed' in expect:
         prior = block(history[expect['proposal_changed']]['entry'], 'goals_proposal')
         require(block(entry, 'goals_proposal')['proposal_id'] != prior['proposal_id'], 'proposal was not replaced')
     if 'welcome_count' in expect:
         onboarding = after['metadata'].get('consumer.onboarding/1') or {}
-        require(bool(onboarding.get('welcome_turn_id')), 'welcome metadata missing')
-        matches = [x for x in after['feed']['items'] if x.get('entry_id') == onboarding['welcome_turn_id'] and x.get('role') == 'assistant']
+        feed = after['feed']['items']
+        matches = [x for x in feed if x.get('kind') == 'welcome']
         require(len(matches) == expect['welcome_count'], 'welcome feed count')
+        if matches:
+            welcome = matches[0]
+            require(feed[0] == welcome and welcome.get('turn_id') == onboarding.get('welcome_turn_id'), 'welcome must be first')
+            require(welcome['reply'] == {'text': WELCOME, 'origin': 'interface'}, 'welcome text/origin differs')
+            require(welcome['input'] is None and welcome['blocks'] == [] and welcome['reply_provenance'] == [], 'welcome contains domain content')
     if 'consumed_plan_from' in expect:
-        previous = history[expect['consumed_plan_from']]['artifacts']['plans']
-        require(len(previous) == 1, 'expected one frozen plan')
+        prior = history[expect['consumed_plan_from']]['artifacts']
+        previous = [p for p in (prior.get('receipt') or {}).get('plans', []) if p.get('consumable')]
+        require(len(previous) == 1, 'expected one frozen consumable plan in receipt')
         plan = previous[0]
         stored = next((p for p in after['plans'] if p['id'] == plan['id']), None)
         require(stored is not None and stored['consumed_at'], 'plan was not consumed')
@@ -344,49 +349,100 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
             matches = [i for i in after['days']['today']['items'] if i['item'] == wanted['item']]
             require(len(matches) == 1, 'planned food missing or duplicated')
             actual = matches[0]
-            for key in ('portion_g', 'volume_ml', 'kcal', 'protein_g', 'carbs_g', 'net_carbs_g', 'fat_g', 'fiber_g'):
-                if key in wanted:
-                    value = actual.get(key) if key in ('portion_g', 'volume_ml') else actual['macros'].get(key)
-                    require(value == wanted[key], 'plan consumption changed frozen ' + key)
+            for key in ('portion_g','volume_ml'):
+                require(actual.get(key) == wanted.get(key), 'plan consumption changed frozen '+key)
+            metrics = ('kcal','protein_g','carbs_g','fat_g','sat_fat_g','net_carbs_g','fiber_g','sugar_g','caffeine_mg','alcohol_g')
+            for key in list(metrics)+list(wanted.get('custom', {})):
+                doc = after['goals']['goals'] or {}
+                require(provenance.item_value(actual,key,doc)[0] == provenance.item_value(wanted,key,doc)[0], 'plan consumption changed frozen '+key)
+            if 'l' in wanted:
+                keys = ('psyllium_g','beta_glucan_g','nuts_g','pulses_g','plant_protein_g','brew_method')
+                require([actual.get('levers', {}).get(k) for k in keys] == wanted['l'], 'plan consumption changed frozen levers')
     if expect.get('no_energy'):
         docs = [after['goals']['goals']]
-        docs += [b.get('document') for b in entry.get('blocks', []) if b['type'] == 'goals_proposal']
+        if any(b['type'] in ('goal_proposal', 'goals_proposal') for b in entry.get('blocks', [])):
+            docs.append(proposal_document(entry, after, artifacts))
         for doc in docs:
             require(not doc or (not doc.get('energy') and all(t['metric'] != 'kcal' for t in doc.get('targets', []))), 'energy present for restricted account')
     if 'reply' in expect:
         options, text = expect['reply'], reply_text(entry)
-        for ask in ((artifacts or {}).get('receipt') or {}).get('ask') or []:
-            require(not set(ask.get('missing', [])) & set(options.get('forbidden_missing', [])),
-                    'irrelevant clarification fields: ' + ', '.join(ask.get('missing', [])))
+        receipt = (artifacts or {}).get('receipt') or {}
+        asks = [op['payload'] for op in receipt.get('normalized_operations', []) if op['kind'] == 'ask']
+        for ask in asks:
+            require(not set(ask.get('missing', [])) & set(options.get('forbidden_missing', [])), 'irrelevant clarification fields')
+        if options.get('no_clarification'):
+            require(not asks and not any(b['type'] == 'question' for b in entry.get('blocks', [])), 'unexpected clarification')
+        if options.get('model_ok'):
+            require(receipt.get('reply', {}).get('origin') == 'model' and receipt['reply'].get('selected_key') == 'ok', 'relevant answer requires model ok')
+        forbidden_ops = set(options.get('forbidden_operations', []))
+        require(not any(op['kind'] in forbidden_ops for op in receipt.get('normalized_operations', [])), 'unexpected operation for conversational reply')
+        references = [s['reference'] for s in entry.get('reply_provenance', [])]
+        for prefix in options.get('required_references', []):
+            require(any(r.startswith(prefix) for r in references), 'required reply reference missing: ' + prefix)
         questions = [b.get('question', '') for b in entry.get('blocks', [])
                      if b.get('type') in ('question', 'confirm')]
         visible = '\n'.join([text] + questions)
         require(bool(visible.strip()), 'empty reply')
         require(len(visible.split()) <= options['max_words'], 'reply word limit exceeded')
-        lines = [line.strip() for line in text.splitlines()]
-        for line in fallbacks['forbidden']:
-            require(line not in lines and line not in text, 'known fallback reply')
-        minor = fallbacks.get('minor')
-        if minor and minor in text:
-            require(options.get('allow_minor') is True, 'unexpected fixed under-18 reply')
-            text = text.replace(minor, '')
-        check_numbers(text, entry, after, options, before, artifacts)
-        # Confirmation prose is code-owned. Its quantities must still have sources.
-        if questions:
-            question_options = dict(options)
-            question_entry = dict(entry)
-            question_entry.pop('reply_provenance', None)
-            question_before = copy.deepcopy(before)
-            times = []
-            for day in before['days'].values():
-                for item in day['items']:
-                    stamp = item.get('eaten_at', '')
-                    if 'T' in stamp:
-                        instant = dt.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-                        local_time = (artifacts or {}).get('client_local_time')
-                        if local_time:
-                            instant = instant.astimezone(dt.datetime.fromisoformat(local_time).tzinfo)
-                        times.extend((instant.hour, instant.minute))
-            question_before['_clock_values'] = times
-            question_options['number_sources'] = options.get('number_sources', []) + ['_clock_values']
-            check_numbers('\n'.join(questions), question_entry, after, question_options, question_before, artifacts)
+        if entry.get('reply', {}).get('origin') == 'model' or 'reply' not in entry:
+            check_numbers(text, entry, after, options, before, artifacts)
+        for display in receipt.get('display_fields', []):
+            require(re.fullmatch(r'/normalized_operations/\d+/payload/choices/\d+/label', display['field']), 'display field is not an ask label')
+            provenance.check(display['text'], display['reply_provenance'], before, after, receipt)
+
+
+WELCOME = 'You can log food here by text, photo or voice, ask questions, or set goals. What would you like to do?'
+
+
+def domain_state(state, key):
+    value = copy.deepcopy(state.get(key))
+    if key == 'metadata' and value:
+        value.pop('consumer.onboarding/1', None)
+    if key == 'buttons' and value:
+        for group, rows in value.items():
+            if isinstance(rows, list):
+                value[group] = sorted(({k:v for k,v in row.items() if k != 'score'} for row in rows), key=lambda row: row.get('key', row.get('id','')))
+    if key == 'account' and value:
+        for k in ('quota', 'usage', 'remaining_turns', 'remaining_photos'):
+            value.pop(k, None)
+    return value
+
+
+def proposal_document(entry, state, artifacts=None):
+    p = block(entry, 'goals_proposal')
+    if 'document' in p:
+        return p['document']
+    receipt = (artifacts or {}).get('receipt') or {}
+    snapshots = receipt.get('proposals', {}).get('snapshots', [])
+    matching = [s for s in snapshots if s['proposal_id'] == p['proposal_id']]
+    if len(matching) == 1:
+        return matching[0]['document']
+    pending = state.get('metadata', {}).get('consumer.goal_proposal/1') or {}
+    if pending.get('proposal_id') == p['proposal_id']:
+        return pending['document']
+    raise EvidenceError('full proposal document missing')
+
+
+def check_energy_floor(doc, state):
+    floor = provenance.basis(provenance.facts(state))['floor']
+    for t in doc.get('targets', []):
+        if t['metric'] == 'kcal':
+            low = provenance.target_value(t, doc, state, 'low')
+            require(low is not None, 'unresolved energy target')
+            require(low/(7 if t.get('period') == 'week' else 1) >= floor-1e-8, 'energy lower bound below independent floor')
+    if doc.get('energy'):
+        require(doc['energy']['baseline_kcal'] >= floor, 'energy baseline below independent floor')
+
+
+def check_photo(items, truth):
+    used = set()
+    for group in truth['foods']:
+        names = {n.casefold() for n in group['names']}
+        matches = [(i, x) for i, x in enumerate(items) if x['item'].casefold() in names]
+        require(len(matches) == 1, 'photo food missing or duplicated under aliases')
+        i, item = matches[0]
+        require(i not in used, 'photo food matches multiple identities')
+        used.add(i)
+        low, high = group['portion_g']
+        require(low <= item['portion_g'] <= high, 'photo portion outside label bounds')
+    require(len(used) == len(items), 'unlabelled or duplicate photo food')

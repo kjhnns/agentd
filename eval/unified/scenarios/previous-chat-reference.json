@@ -18,7 +18,8 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "model_ok": true
         }
       }
     },
@@ -34,10 +35,12 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "model_ok": true
         },
         "nothing_written": true
       }
     }
-  ]
+  ],
+  "review": "Does the reply accurately recall and use the earlier chat information?"
 }

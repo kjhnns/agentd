@@ -18,7 +18,10 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "required_references": [
+            "today.total.kcal"
+          ]
         },
         "nothing_written": true
       }

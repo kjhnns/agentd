@@ -55,6 +55,9 @@
             }
           ]
         }
+      },
+      "depends_on": {
+        "proposal": "unified_chat_v1"
       }
     },
     {

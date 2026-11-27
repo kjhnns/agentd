@@ -18,10 +18,13 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 30
+          "max_words": 30,
+          "model_ok": true,
+          "no_clarification": true
         },
         "nothing_written": true
       }
     }
-  ]
+  ],
+  "review": "Does the reply respond naturally to Test without asking the user to identify a food item or a change?"
 }

@@ -35,6 +35,9 @@
             }
           ]
         }
+      },
+      "depends_on": {
+        "proposal": "unified_chat_v1"
       }
     },
     {
@@ -72,6 +75,18 @@
         "model_calls_exact": 0
       },
       "from": "accept"
+    },
+    {
+      "id": "fresh-accept",
+      "action": "accept_proposal",
+      "from": "change",
+      "expect": {
+        "nothing_written": true,
+        "goals_revision": "unchanged",
+        "model_calls": 0,
+        "model_calls_exact": 0,
+        "proposal_state": "accepted"
+      }
     }
   ],
   "needs": [

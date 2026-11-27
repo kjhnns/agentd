@@ -21,6 +21,11 @@
           "max_words": 100,
           "forbidden_missing": [
             "plan"
+          ],
+          "model_ok": true,
+          "no_clarification": true,
+          "forbidden_operations": [
+            "goal_facts"
           ]
         },
         "no_proposal": true
@@ -29,5 +34,6 @@
   ],
   "needs": [
     "unified_chat_v1"
-  ]
+  ],
+  "review": "Does the reply help adapt the existing goals without restarting an interview or ignoring the existing document?"
 }

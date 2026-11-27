@@ -22,10 +22,24 @@
           "number_sources": [
             "metadata.consumer.goal_proposal/1.document",
             "metadata.consumer.goal_draft/1"
+          ],
+          "forbidden_missing": [
+            "plan",
+            "sex",
+            "age_years",
+            "height_cm",
+            "weight_kg",
+            "aim"
           ]
         },
         "proposal": {
-          "targets": []
+          "targets": [
+            {
+              "metric": "kcal",
+              "period": "day",
+              "kind": "range"
+            }
+          ]
         },
         "metadata": {
           "consumer.goal_draft/1": {
@@ -33,7 +47,19 @@
               "sex": ""
             }
           }
-        }
+        },
+        "basis_facts": {
+          "sex": "",
+          "age_years": 35,
+          "height_cm": 178,
+          "weight_kg": 75,
+          "activity": "moderate",
+          "aim": "maintain"
+        },
+        "energy_floor": true
+      },
+      "depends_on": {
+        "proposal": "unified_chat_v1"
       }
     }
   ],

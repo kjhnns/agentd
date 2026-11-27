@@ -7,7 +7,7 @@ from pathlib import Path
 import assertions as checks
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
-NAMES = {'empty', 'adult-current-goals', 'adult-complete-basis', 'day-with-32-items',
+NAMES = {'empty', 'three-day-week', 'adult-current-goals', 'adult-complete-basis', 'day-with-32-items',
          'one-food', 'twins', 'five-foods', 'unknown-nutrient', 'workout-and-weight', 'minor', 'pinned-food'}
 
 
@@ -45,6 +45,11 @@ def add_items(api, items, clock, day='today', hour=None):
 def seed(name, api, clock):
     if name not in NAMES:
         raise ValueError('unknown seed: ' + name)
+    if name == 'three-day-week':
+        if clock.today.weekday() < 2:
+            raise checks.EvidenceError('three-day week fixture requires Wednesday or later')
+        for day, kcal in [('today', 150), ('yesterday', 270), ('day_minus_2', 390)]:
+            add_items(api, [food('Week food '+day, 100, kcal)], clock, day=day, hour='12:00')
     if name in ('adult-current-goals', 'adult-complete-basis'):
         doc = owner_goals()
         doc['tz'] = clock.zone_name
@@ -85,10 +90,13 @@ def seed(name, api, clock):
 
 
 def verify(name, state):
-    counts = {'empty': 0, 'adult-current-goals': 0, 'adult-complete-basis': 0,
+    counts = {'three-day-week': 1, 'empty': 0, 'adult-current-goals': 0, 'adult-complete-basis': 0,
               'day-with-32-items': 32, 'one-food': 1, 'pinned-food': 1,
               'workout-and-weight': 1, 'twins': 2, 'five-foods': 5, 'unknown-nutrient': 1, 'minor': 0}
     checks.require(len(state['days']['today']['items']) == counts[name], 'seed ' + name + ': wrong item count')
+    if name == 'three-day-week':
+        checks.require(all(len(state['days'][d]['items']) == 1 for d in ('today','yesterday','day_minus_2')), 'three-day week fixture incomplete')
+        return
     checks.require(all(not day['items'] for key, day in state['days'].items() if key != 'today'),
                    'seed ' + name + ': unexpected food outside today')
     if name == 'day-with-32-items':

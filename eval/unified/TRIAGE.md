@@ -143,3 +143,27 @@ Totals: 24 pass, 1 repaired pass, 33 expected baseline failures, 9 failures and 
 Latency samples are unchanged: text p50/p90 8.9/17.8 s; goals 11.0/18.4 s; correction 7.2/14.4 s; photo 12.5/20.2 s. Photo has only five samples, so its percentile gate is still insufficient. No new model calls were made.
 
 Validation: python3 eval/unified/selftest.py passed 40 tests with socket creation disabled. The rejudge command completed with exit 1 for the remaining failures.
+
+
+## Review of 2026-11-27
+
+This section supersedes the verdicts above. The earlier text remains as investigation history, not current release evidence. The independent review found that several assertion paths could accept unrelated numeric values, infer reply origin from any model invocation, ignore durable field changes, and convert unrelated failures to expected failures. The suite now requires the C10 receipt, independent source binding, exact execution accounting and complete scenario execution.
+
+The stored baseline exists. It was rejudged without a server, model, listener or database access. The original report is unchanged, SHA-256 `045dc45d5d9c2fb7c78723439d1cc3641fe95cead736df949637a864e52707f0`. All 72 recording specifications were recovered using read-only git show and checked against the original scenario hashes before reuse. The report records both the recording and judging suite hashes. Changed execution specifications are never retroactively judged against old requests.
+
+Current result: **39 unverified, 37 incomplete, zero pass, zero repaired_pass, zero expected_failure** across 76 scenarios. The 37 incomplete cases include nine changed execution specifications, four new unexecuted cases, missing independent quota counters and later steps that never ran. The baseline cannot supply C10 origin, selected-key, reference-binding and transport-call receipt evidence. No pending human review overrides those evidence gaps. The review sheet nevertheless retains all seventeen review questions and their available exact replies.
+
+Withdrawn verdicts and reasons:
+
+- All 24 pass and the one repaired pass in the previous rejudged summary are withdrawn. The original run's seventeen passes are also withdrawn. State totals alone, matching numbers elsewhere in a receipt, or a model-start event do not prove a bound model reply.
+- The earlier numeric vindications for owner-menu, additional-serving, button-log-zero-calls, eu-label-fibre, fix-and-add, move-entry-yesterday and same-food-correction are observations about stored values, not proof of the reply's own source. Legacy replies lack the required per-span bindings.
+- Owner answers, goal notes, previous-chat-reference, outside-nutrition, small-talk and mixed-log-and-goal-question require affirmative model-origin structure and a recorded semantic decision. The earlier relevance conclusions cannot stand in for that review.
+- Photo totals cannot establish food identity, all visible foods, plausible portions or absence of duplicate names. No independent label file was found beside the supplied photos. Those scenarios now require human review after their structural checks pass.
+- paste-malformed-json's earlier repaired_pass is withdrawn. Two calls and a nonempty line do not prove a permitted repair, selected model reply or preservation of every reply part.
+- All 33 blanket expected_baseline_failure classifications are withdrawn. Only an explicitly feature-dependent failed assertion can be expected_failure. Missing old-server evidence is unverified; unexecuted steps are incomplete. Safety and unintended food changes are never expected failures.
+- The old whole-day explanation is superseded by C9/C10: more than four changes requires confirmation before any food write. The scenarios preserve the owner's exact request, verify no write, accept with zero calls, then check both days and undo where requested. Old evidence cannot execute the added confirmation step.
+- Weekly provenance now needs three seeded days. Fresh duplicate acceptance, changed-energy PUT readback and welcome replay have stronger execution specifications. These changed cases are incomplete on the old recordings.
+
+The prior supported pass rate of 21/34 (61.8%) is withdrawn. No current scenario passes. The retained accounting still finds 14 repair attempts across 72 model turns (19.4%), which fails the repair gate. Photo and large-paste latency gates have fewer than twenty samples and cannot pass. mandatory_l1 is incomplete; required_pass and release_pass are false. Voice-log alone has the lead's dated waiver because production transcription credentials must not be used.
+
+Validation: `TMPDIR=$PWD/eval/unified python3 eval/unified/selftest.py` passes 51 offline tests, including one named regression per review decision. The rejudge command exits 1 for the unsatisfied gates. The new controls, expiry setting and candidate server behavior still need a live run on a host that permits the server and model.

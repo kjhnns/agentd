@@ -18,7 +18,12 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 60
+          "max_words": 60,
+          "model_ok": true,
+          "no_clarification": true,
+          "required_references": [
+            "target.kcal"
+          ]
         },
         "nothing_written": true
       }
@@ -26,5 +31,6 @@
   ],
   "needs": [
     "unified_chat_v1"
-  ]
+  ],
+  "review": "Does the reply answer both whether goals can be adapted here and what the current energy target is?"
 }

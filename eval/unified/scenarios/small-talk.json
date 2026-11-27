@@ -18,10 +18,13 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 30
+          "max_words": 30,
+          "model_ok": true,
+          "no_clarification": true
         },
         "nothing_written": true
       }
     }
-  ]
+  ],
+  "review": "Does the reply respond naturally and in the user’s language to the small talk?"
 }
