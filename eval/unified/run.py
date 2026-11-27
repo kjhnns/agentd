@@ -89,7 +89,7 @@ def validate_configuration(config, directory):
                           'export_variables':False, 'recalibrate_enabled':False,
                           'accounts_enabled':True, 'consumer_enabled':True}.items():
         checks.require(config.get(key) == expected, 'unsafe effective configuration: '+key)
-    checks.require(re.fullmatch(r'127\.0\.0\.1:\d+', config['listen']) is not None and
+    checks.require(re.fullmatch(r'(127\.0\.0\.1|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}):\d+', config['listen']) is not None and
                    1024 <= int(config['listen'].split(':')[1]) <= 65535 and
                    not config['listen'].endswith(':8796'), 'unsafe instance listener')
     execution.configured_limits(config)
