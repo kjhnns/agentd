@@ -738,3 +738,504 @@ change is visible and reversible, and risky changes need a confirmation that cod
 - A turn with a photo can add foods and can correct an item with that photo as evidence.
   It cannot remove or move stored items.
 
+
+## C10. Unified chat (config `unified_chat_enabled`, default false)
+
+1. Scope and precedence. C10 changes conversation, admission and publication only when
+   the switch is on. C2 documents, C7 account calendars and authorization, C8 safety, C9 food selection, confirmation and undo remain authoritative except as stated here.
+   Startup refuses the switch without `consumer_enabled`, `turn_protocol_enabled` and
+   `turn_protocol_optimized`. Off preserves today's admission and response bytes. The additive readers in rule 25 remain enabled after rollback.
+   On, every natural-language consumer account turn on POST /fuel/log and Telegram uses
+   compact/4, including pasted JSON and legacy goals mode. No classifier, summarizer, separate goals assistant, provider fallback or interpretation retry is allowed.
+   Advertise `unified_chat_v1` and `chat_goal_proposals_v1` in account `features` only on.
+   Start text and photo effort at low. Keep the camera launch setting and composer chips. This contract authorizes no navigation reorganization beyond the lead's decision 7.
+
+2. Wire conventions. New objects have exactly the fields specified here; reject unknown
+   and duplicate keys. Every field is required unless explicitly called optional. Arrays are never null. Nullable fields use JSON null, not an empty string sentinel.
+   Numbers are finite JSON numbers; integers accept exact integral decimal/exponent forms.
+   Lengths count Unicode scalar values; reject invalid UTF-8 and unpaired surrogates. `ID` is a nonempty trimmed opaque string of at most 128 characters. `Revision` is
+   a lowercase SHA-256 hex string of 64 characters; absent goals have null revision. `Time` is UTC RFC3339 with seconds and optional fractional seconds, ending in Z.
+   `Date` is a valid YYYY-MM-DD. Operation ids match `[a-z][a-z0-9_]{0,63}` and are unique.
+   Goal revisions retain C7's hash of exact stored document bytes. Other revisions hash
+   the UTF-8 JSON value with recursively sorted keys, no insignificant whitespace, Unicode
+   unescaped, finite numbers in shortest decimal notation and negative zero written as 0.
+   Object key order is immaterial on the wire. Receipt replay preserves stored bytes. The files in `internal/fuel/turnproto/testdata/unified/` are normative examples.
+
+3. Request negotiation. The single marker is `X-Fuel-Chat: unified_chat_v1` on a request.
+   Do not infer it from a user agent, app build, mode, text or saved account preference.
+   It selects the unified representation for GET /fuel/feed, GET /fuel/entry/{id}, POST /fuel/log and POST /fuel/turn/{turn_id}/revert. Return `Vary: X-Fuel-Chat`.
+   Unknown or multiple marker values return 400 `bad_input`. The marker is not part of the idempotency hash and never selects the engine; rule 1 selects the engine.
+   Without it, return the current response envelopes and projection, including for new turns.
+   With it, POST and entry polling return one entry from rule 15, not LogResponse. Telegram uses the same stored resolved reply and code-owned cards, adapted to buttons.
+
+4. POST /fuel/log keeps client_id, text, local_time, intent_hint, intent, mode, confirm,
+   and multipart image/audio parts with their present limits and meanings. JSON remains text/control only, maximum 64 KiB; multipart remains 24 MiB, at most four images of
+   6 MiB each and one audio part of 10 MiB/120 seconds. Text is at most 16,000 characters after trimming for every unified turn. The transcript cap remains 12,000 characters.
+   `client_id` retains the existing UUID rule. New optional non-null fields require the
+   marker and are decoded in a new `internal/fuel/consumer_unified.go` ingress wrapper, dispatched after account authentication/lease acquisition in account routing, before
+   Service.Handler's legacy mux. Decode ordinary unified requests there too, to raise the
+   text cap. Do not register a duplicate mux pattern or round-trip new fields through readLogInput. `internal/fuel/http.go` stays byte-identical to commit 5209298.
+   A text turn may carry `proposal_id: ID`, context only, identifying an account proposal.
+   A tap is JSON `{client_id, proposal_action:{proposal_id:ID, action:"accept"}}` only.
+   It cannot contain text, local_time, media, mode, intent, confirm or proposal_id outside
+   proposal_action. A text proposal_id cannot accompany confirm and requires nonempty text.
+   Multipart supports proposal_id as one UTF-8 text part, not proposal_action; duplicate
+   singleton parts are errors. Ownership failures use 404, including foreign proposal ids. Example tap and linked text bodies (header required):
+   ```json
+   {"client_id":"00000000-0000-4000-8000-000000000001","proposal_action":{"proposal_id":"gp_protein","action":"accept"}}
+   ```
+   ```json
+   {"client_id":"00000000-0000-4000-8000-000000000002","text":"Keep my current calories.","local_time":"2026-11-27T12:00:00-03:00","proposal_id":"gp_protein"}
+   ```
+   Canonical request hashing includes both new fields and existing intent/time/media
+   content identities; absence differs from presence. Same client_id and same hash replay; same client_id and different hash return 409 `conflict`, without a model call.
+
+5. HTTP outcomes. Natural turns return 202 while processing, 200 for terminal entries,
+   including a model refusal, confirmation request or failed generation. A failed entry
+   has status failed; a pending confirmation has status done and outcome awaiting_confirmation.
+   Before admission: 400 `bad_input` (shape), 400 `empty_input`, 401 `unauthorized`,
+   403 `forbidden`, 404 `not_found`, 413 `too_large`, 415 `unsupported_media`, 429 `quota_exceeded` (account quota), or 503 `store_unavailable` (retryable).
+   Existing rate limiter errors retain 429 `rate_limited`. Read-only credentials cannot admit turns. A proposal tap returns 200 and an entry with empty reply text on success, including
+   a tap on an already accepted proposal. Expired/superseded/conflicted proposals return
+   409 `proposal_unavailable`; safety refusal returns 422 `invalid`; neither calls a model. A linked text turn may discuss a terminal proposal but cannot accept it.
+   Errors retain `{error:{code:string,message:string,retryable:boolean}}`; 422 also has `error.issues: [{path:string,code:string,message:string}]`. Example:
+   ```json
+   {"error":{"code":"proposal_unavailable","message":"This proposal is no longer available.","retryable":false}}
+   ```
+   A tap failure is recorded with its HTTP status and receipt for idempotent replay.
+   Replays never reserve quota or reexecute effects. No response asserts a commit until durable.
+
+6. Provider answer. Maximum 128 KiB, nesting depth 16, zero to 32 operations, at most
+   twelve new foods after expansion. All properties of the selected operation variant
+   are required. Empty operations is valid for a question, small talk or scope response. No legacy answer envelope or reply.parts is accepted as a compact/4 answer.
+   ```json
+   {"v":4,"context_id":"cx_question","clinical_topic":false,"operations":[],"reply":{"ok":"Yes. Your current energy target is {target.kcal.range} per day. Tell me what you would like to change.","fail":null,"restricted":null,"adjusted":null}}
+   ```
+   All four keys are present. ok is a trimmed nonempty string of at most 1,000 characters;
+   fail, restricted and adjusted are always nullable, otherwise the same string shape. Instructions request fail with operations, restricted with goal_facts/propose_goals,
+   adjusted with propose_goals. Null is never an error; an omitted key is a schema error.
+   Validate non-null unused branches, then ignore them. Drop optional branches with ref_syntax, ref_unknown, ref_unavailable or numeric_literal: set null and record
+   execution.issues under rule 22, without repair. Answer in the current message's language.
+   Aim for one or two sentences, at most 60 visible words, or 100 for a substantive question; these are product quality gates, not grounds for a second model interpretation.
+
+7. Existing operations keep compact/3 payloads, enums, numeric limits and defaults,
+   including add, fix, remove, move, move_day, relog, save_dishes, plan, undo_last, ask, accept_pending and reject_pending. Only undo_last omits payload entirely.
+   plan.label and save_dishes.title remain absent and code fills `Meal` internally. Food objects retain item, kind, portion_g, volume_ml, nutrients, details, l.
+   Include custom in the strict schema and answer only when active custom metrics exist;
+   otherwise omit custom and code fills {}. No other food key may be omitted in compact/4. Null kind fills food; null details fills
+   portion_basis unspecified, food_class other, scale_g null, staple_key null, assumption
+   empty. Non-null details has all five keys; individual nulls select those defaults. Null custom fills null for each active metric; zero values must be explicit.
+   Non-null custom has exactly the active metric keys, each number or null, as compact/3.
+   `l:null` fills unknown, `l:0` fills five known zeros and null brew_method; otherwise use
+   the existing six-column array. Never turn unknown into zero. Configured staple values
+   override known nutrient/lever fields as today. Relog and proportional fixes inherit stored values and carry no redundant food. Dish per_unit and l keep compact/3 rules.
+   These shorthands are the per-item trimming for this round; no new sparse food variant.
+   Null when uses admitted date/time; null duplicate has null question_id. Null fix evidence uses existing default and still has to pass the existing evidence guard.
+   Nutrients remain ten columns in C5.1 order. Example, with no active custom metrics:
+   ```json
+   {"op_id":"log","kind":"add","payload":{"foods":[{"item":"Banana","kind":null,"portion_g":120,"volume_ml":null,"nutrients":[107,1.3,27.4,0.4,0.1,24.3,3.1,14.7,0,0],"details":null,"l":0}],"when":null,"duplicate":null}}
+   ```
+   ask keeps `{purpose,choices,missing}`; extend missing with aim, sex, age_years, height_cm, weight_kg, activity, training_minutes_week, pace, diet, constraints, notes.
+   Maximum missing is 18 distinct values, choices remains 0..60, labels 1..80 characters. At most one ask; it may accompany goal_facts for a missing-fact clarification.
+   No fixed interview order, automatic completing proposal, first_missing or missing_group.
+   Never request a fact already supplied by the merged context. A normal goal question
+   uses no operation. Example: `{"op_id":"ask","kind":"ask","payload":{"purpose":"clarify","choices":[],"missing":["activity"]}}`.
+   No-image turns reject purpose no_food as `photo_required`; the model must never mention
+   an image as supplied without one. This semantic instruction has no phrase filter. Test and Thanks! each get a short model line and no operations. A menu question may
+   create a nonconsumable comparison plan, never food writes. Clinical flags retain existing
+   write restrictions; code selects a model branch, not a clinical sentence template.
+
+8. Goal facts. `{op_id,kind:"goal_facts",payload:{facts}}` occurs at most once and first.
+   Facts has exactly eleven required nullable keys, all shown below. Null means leave unchanged, not clear.
+   aim: lose|maintain|gain|performance|health; sex: male|female|"" (explicitly declined);
+   age_years: integer 0..100; height_cm: number 120..230; weight_kg: number 30..300; activity: sedentary|light|moderate|high; training_minutes_week: integer 0..10080;
+   pace: slow|normal|fast; diet, constraints, notes: strings 0..500. Empty free text clears
+   that fact. All-null is a no-op. Sparse semantic patches use required null slots on wire.
+   Example: `{"op_id":"facts","kind":"goal_facts","payload":{"facts":{"aim":"performance","sex":null,"age_years":null,"height_cm":null,"weight_kg":null,"activity":null,"training_minutes_week":null,"pace":null,"diet":null,"constraints":null,"notes":null}}}`.
+   Merge current profile, retained dated safety facts, weight observations and draft using
+   C8 precedence; never treat reference_weight_kg as a current weight for energy basis.
+   Ask only for facts needed for requested energy calculation. A protein-only edit does not require age, sex, height, activity or a completed energy basis.
+
+9. Goal proposals. Payload is exactly `{base_revision,source,set,remove,document}`.
+   base_revision is Revision|null. source is current|template|document. set is 0..24 complete provider target objects; remove is 0..24 identities; document is nullable.
+   Identity is `{metric:string,period:"day"|"week",workout_minutes_min:integer|null}`,
+   threshold 1..600 when present and legal only for day. No duplicate or overlapping identities in set/remove. A remove of an absent target is invalid_operation.
+   A provider target has all C2 target keys, including nullable period, tolerance, when,
+   and value with all five required nullable keys abs, per_kg, energy_frac, per_1000kcal,
+   of_energy. Exactly one value is non-null. Null period means day, null tolerance means
+   C2's range default, null when is unconditional. C2 bounds and compatibility apply. source current requires an existing document and null document. Replace set targets
+   in their existing positions; append new identities in set order, then remove identities.
+   Preserve every unrelated field, including notes, profile, energy and metric definitions.
+   source template requires null document; code calls Basis and Template after merging
+   this turn's facts, then applies set/remove with the same rules. Insufficient basis refuses the operation; no automatic proposal merely because facts became complete.
+   source document requires empty set/remove and the complete provider goals document from turnproto/goals.go's goalsProposalSchema (all optional C2 slots present as null).
+   Normalize nullable provider documents to sparse fuel.goals/1 before hashing/storage. Only source document changes definitions or other non-target fields. The document is
+   at most 64 KiB, 24 targets, 8 custom metrics. In proposal input only, absolute kcal and
+   energy baseline may be 0..7,000,000 so code can clamp; final C2/C8 limits still apply. Example current patch (the fixture uses an actual stored-byte revision):
+   ```json
+   {"op_id":"proposal","kind":"propose_goals","payload":{"base_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source":"current","set":[{"metric":"protein_g","kind":"floor","value":{"abs":150,"per_kg":null,"energy_frac":null,"per_1000kcal":null,"of_energy":null},"tolerance":null,"period":"day","when":null}],"remove":[],"document":null}}
+   ```
+   At most one propose_goals. Never propose and accept in one answer. accept_proposal is
+   `{op_id,kind:"accept_proposal",payload:{proposal_id:ID}}`; it stands alone except ask
+   purpose answer. It must name the one pending proposal supplied in context, not infer
+   an id from words. Example: `{"op_id":"accept","kind":"accept_proposal","payload":{"proposal_id":"gp_protein"}}`.
+   clear_goals is `{op_id,kind:"clear_goals",payload:{base_revision:Revision|null}}`, stands alone and always needs C9 confirmation, including when goals are absent.
+   Example: `{"op_id":"clear","kind":"clear_goals","payload":{"base_revision":null}}`. There is no goal undo. undo_last and the undo block retain food-only C9 meaning.
+
+10. Safety and atomicity. Run every C8 safety check on each goal-touching turn, including
+    acceptance and clear. Scan every admitted text/transcript for pasted JSON, and every raw model answer, including repairs and food answers, before typed decoding or error
+    returns. Retain duplicate-key and integral-number evidence semantics and calendar rules.
+    The same model call extracts prose ages into goal_facts. No lexical age classifier.
+    Sticky minor evidence and invalidation of pending energy proposals commit independently.
+    All other operations, draft changes, adult basis updates, plans and goal metadata commit
+    together with food and receipt, or none. No optional operation stripping or later goal
+    application may bypass this atomicity. Persist domain effects in the account transaction.
+    All C8 floors, clamps, weekly equivalence, range bounds, maxima, compatibility and clinical restrictions remain. Proposal construction clamps; acceptance and PUT validate
+    the frozen document without clamping. Recheck authorization, versions, expiry, goals revision and safety under the account guard immediately before committing.
+    For source current only, unchanged energy expressions copied from the pinned current document count as supplied provenance for the incomplete-basis check. Check their
+    resolved bounds again; never demand their numbers in the new message. A changed energy
+    expression still needs the C8 basis or an explicitly supplied number. This removes the
+    build-60 protein-edit trap without weakening any safety bound or creating new energy.
+    A restriction that aborts a mixed turn aborts its food too. Minor evidence alone does not prohibit an otherwise eligible food log or non-energy proposal.
+
+11. Branch selection is mechanical. Structural validation runs before normal effects.
+    Confirmation required: publish only confirm; store all reply branches with the pending
+    operations, including ok. No model text or proposal card is visible yet. Under-18 energy refusal selects restricted; other refused/failed commits select fail.
+    Null/dropped restricted uses goals.EnergySuspendedSentence; null/dropped fail uses
+    `I could not make that change. Nothing was changed.` Both have origin interface,
+    selected_key null and empty provenance. Successful energy adjustment selects adjusted
+    if available, otherwise ok; outcome stays adjusted and the card discloses adjustments.
+    All other success selects ok. No text matching selects branches. Transport/structural failure uses rule 14.
+    On confirmation acceptance, commit the frozen list, recompute receipt sources and publish
+    the stored ok with references resolved against that committed receipt. No generation. For a clamped proposal awaiting confirmation, ok must describe the final proposal;
+    the adjustment rows still disclose the clamp. Refusal publishes no stored model text.
+    A confirmation tap always costs zero; stale/unknown taps return 409 `confirmation_unavailable`
+    without a quota charge. C9's off-switch handling of invalid ids stays unchanged. A card acceptance changes card state with interface labels only and no new model text.
+    A verbal acceptance is a natural turn and publishes its own selected model branch.
+
+12. References. Scan only the four reply branches and ask choice labels. Reject Unicode
+    General_Category Nd, Nl and No outside a reference, exactly Go's unicode.IsNumber. Letters with numeric values, including CJK numerals in Lo, are allowed. Food names,
+    dish titles, plan labels, assumptions and every goals-document string are DATA fields:
+    keep compact/3 and C8 rules, allow digits, and never scan or expand references there. Examples: `Skyr 0.2%`, `7up`, `assumed 2 slices`. Structured fields are data too.
+    Stored/input strings inserted by references may contain digits; never scan them again.
+    A reference is `{name}` with name matching `[a-z][a-z0-9_]*(\.[a-z0-9_]+)+`, at most 160 ASCII characters. No nesting, escapes, literal braces, expressions or JSON paths.
+    Unknown name is ref_unknown; a known but absent/forbidden source is ref_unavailable.
+    A known source whose value is null is available and renders `?`, never zero. Validate all branch syntax and all referenced sources against their branch snapshot
+    before commit. ok/adjusted use simulated success; fail/restricted use unchanged state.
+    Proposal/change/new-item references are forbidden in fail/restricted. Do not publish
+    simulated values until the equivalent source is in a durable committed receipt. Invalid ok requires repair; invalid optional branches are dropped under rule 6.
+    Invalid ask labels are invalid_operation with the reference/numeric code as detail.
+    Do not build word, phrase or sentence filters. Semantic claims and image relevance need product evaluation.
+
+13. Complete reference catalogue for this round. `m` is one of kcal, protein_g, carbs_g,
+    fat_g, sat_fat_g, net_carbs_g, fiber_g, sugar_g, caffeine_mg, alcohol_g, water_ml, or a retained `x_` metric with its immutable unit. No other metric or path is legal.
+    Canonical target key `k` is `<metric>_<day|week>_<none|wN>` (N threshold, no leading zero).
+    `target.<m>` aliases only the single applicable daily target selected by C2 on admission;
+    canonical keys also identify inactive conditional and weekly targets without ambiguity.
+    proposal means this answer's created proposal, else the context's pending proposal; a linked terminal proposal supplies context only, not proposal references.
+    Existing items get aliases i1, i2, ... in date/eaten_at/item_id ascending order before
+    truncation. New add foods get `<op_id>_<one-based-index>`; plan items get p_<op_id>_<index>.
+    These aliases serve reply/ask-label references only, never references inside data fields.
+    Alias collision is invalid_operation. Context exposes every alias-to-id/version binding.
+    `op` means a supplied op_id; `p` means a plan op_id or server context plan alias.
+    The table is closed. Its patterns expand only over keys actually supplied or produced.
+
+    | Name pattern | Meaning and source state | Formatter | Unavailable when |
+    | --- | --- | --- | --- |
+    | target.<k>.<value|low|high|range> and target.<m>.<value|low|high|range> | Evaluated admission target, before turn | target | No target, alias ambiguous, suspended; unresolved is known null |
+    | target.<k>.remaining and target.<m>.remaining | Admission target minus final period intake; receipt after, before on failure | quantity | Target missing/suspended; incomplete intake gives null |
+    | today.total.<m>, yesterday.total.<m> | Complete receipt final day totals, local admission dates | quantity | Day read unavailable; any unknown contributor gives null |
+    | week.total.<m> | Receipt final totals, local Monday through today inclusive | quantity | Any source day unavailable; any unknown contributor gives null |
+    | item.<alias>.name | Pinned stored name or normalized new name; receipt final | text | Alias omitted, item absent/removed |
+    | item.<alias>.amount | Effective portion, g first except drink prefers ml; receipt final | quantity | Item absent; both amounts absent gives null |
+    | item.<alias>.<m> | Effective nutrient/custom value, water_ml reads volume_ml; receipt final | quantity | Alias omitted/removed; unknown nutrient gives null |
+    | plan.<p>.<m> | Frozen plan/comparison totals; simulation then receipt plans | quantity | Plan omitted, absent or wrong account; unknown contributor gives null |
+    | goal_basis.<bmr|tdee|floor> | Code basis after merged facts, simulation then receipt; unchanged basis on failure | quantity kcal | Restricted energy; incomplete bmr/tdee gives null, floor uses C8 fallback |
+    | proposal.<k>.<value|low|high|range> | Final frozen proposed target, simulation then receipt binding | target | No proposal, target absent/suspended; unresolved gives null |
+    | change.<op>.<before|after> | Single affected item's effective amount at each side; receipt changes | quantity | Multi-item/nonfood operation; absent side gives null |
+    | change.<op>.count | Distinct food identities affected, including move_day expansion; receipt changes | integer | Operation has no food selection |
+    | change.<op>.date | Single destination date (source for remove); receipt changes | date | No unique date |
+    | profile.<age_years|height_cm|weight_kg|reference_weight_kg|training_minutes_week> | Effective facts after merge, simulation then receipt; pre-turn on failure | profile | Missing fact gives null; unsupported field is unknown name |
+    | profile.<aim|sex|activity|pace|diet|constraints|notes> | Same effective fact source | text | Missing fact gives null |
+    | input.q<N> | Nth quantity token of current text followed by transcript, before turn | input | N absent |
+
+    Formatter version is `fuel.format/1`, language-neutral, decimal dot, no grouping.
+    quantity: kcal rounds half away from zero to integer; g, mg, ml, kg, cm, count and servings round half away to one decimal, strip trailing .0. Append one space and
+    unit symbol, except count/servings have no suffix. Custom nonzero magnitudes below one use two significant digits in plain decimal, never round them to zero.
+    integer has no unit. profile age is integer alone; training is integer plus ` min`; height uses ` cm`, weight ` kg`. text inserts raw stored text, without recursion.
+    date is ISO YYYY-MM-DD from the pinned local Date. Null and declined sex render `?`. target value/low/high are quantity alone. Range raw value is [low,high], renders
+    `low-high unit` with ASCII hyphen-minus, no spaces around it; equal bounds use one
+    value. Count/servings ranges omit unit. No formatter adds per day/per week. For floor/cap, low=high=value; remaining is centre minus consumed, signed, never clamped.
+    Missing period quantities remain unknown, not partial sums; interface text stays English.
+    input scans left to right for maximal signed Unicode decimal runs, optionally followed
+    by dot/comma and decimal digits, then optional spaces and one unit from kcal, g, mg, ml, kg, cm, min, minutes, h, hours, %, years (longest whole unit, case insensitive).
+    No exponent/grouping interpretation: each matched numeric run is separate. No word quantities or Unicode nondecimal numerals are extracted. N starts at one, includes
+    repeated occurrences, and is assigned before context truncation. Store literal span, scalar offsets, source text|transcript, parsed number and unit (empty if absent).
+    Input references repeat the exact token, including its original digits, spacing and unit; they do not assert nutritional truth. Example context token:
+    `{"name":"input.q1","source":"text","start":17,"end":22,"text":"150 g","value":150,"unit":"g"}`
+    Every rendered reference, including text and unknown, gets provenance. Shape:
+    `{start:integer,end:integer,reference:string,raw_value:number|string|null|[number,number],unit:string,formatter_version:"fuel.format/1",source_revision:Revision}`.
+    Offsets are zero-based Unicode scalar indices, end exclusive, into reply.text, not UTF-8 bytes, UTF-16 units or grapheme clusters. Spans are ordered and nonoverlapping.
+    Target source_revision is the pinned goals revision; other sources hash their frozen source object; input raw_value is the exact token string, with its request revision.
+    Only ask choice labels also store spans in receipt.display_fields. For the model text
+    `Here is the protein change to {proposal.protein_g_day_none.value} per day.`, the result is `Here is the protein change to 150 g per day.`:
+    `{"start":30,"end":35,"reference":"proposal.protein_g_day_none.value","raw_value":150,"unit":"g","formatter_version":"fuel.format/1","source_revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`. The fixtures pin the real source revision.
+
+14. Repair and time. At most two reasoning transport starts; repair only an answer schema
+    error, an invalid ok (ref_syntax/ref_unknown/ref_unavailable/numeric_literal), photo_required or invalid_operation. Optional-branch drops never start repair.
+    Invalid operation includes inherited decoder/validator faults and invalid ask labels;
+    retain their original code as detail. Revision races, safety refusal, unavailable evidence requiring clarification, transport errors and interpretation differences
+    never trigger repair. The raw-evidence scan runs even on an invalid/failed answer. Repair context contains `{issues:[{code,field,detail}]}`, JSON Pointer field paths,
+    nullable detail; never the validator's explanatory sentence. Example: `{"issues":[{"code":"numeric_literal","field":"/reply/ok","detail":null}]}`.
+    Current defaults are log_budget 90s, model_timeout 60s, Codex 45s text/75s photo unless codex_call_timeout overrides. For unified turns, cap the whole job at 90s
+    from completed body read (Telegram job start), or shorter configured log_budget, including queue, context and ASR. Effective call allowance C is min(model_timeout, 45s text or 60s photo,
+    codex_call_timeout when explicitly configured). Reserve 5s for validation/commit. First call deadline is min(now+C, job_deadline-5s); skip if no time remains.
+    Start repair only when remaining job time is at least C+5s, after pacing/semaphore acquisition and immediately before transport start. It receives a full C allowance.
+    With defaults, a text repair needs 50s remaining; a photo repair needs 65s. Both provider subprocess and network calls inherit these deadlines. No reset to a
+    provider's longer timeout, automatic transport retry or 200s repair is permitted.
+    Deadline -> existing timeout sentence; preserved minor evidence -> existing saved timeout sentence; rate_limited/unavailable -> existing busy sentence from C5.1.
+    Failed or budget-skipped structural repair -> fixed interface sentence: `I could not safely process that reply. Please send your request again.`
+    Nothing normal commits. Save receipt issues, repair attempted/skipped status and actual transport counts even when timeout produces no answer. Target repair rate <3%.
+
+15. Unified feed. GET /fuel/feed with the marker returns `{items:[Entry],next_before:string|null}`.
+    limit remains 1..100, default 50; before is an opaque cursor from this projection, never interchangeable with legacy cursors. Entries are chronological within a page;
+    initial page contains newest entries. Sort by durable admission sequence, not completion
+    or eaten_at; tie-break by turn_id. One Entry groups the input and reply of one turn.
+    Welcome sorts before all turns. Include historical C8 goals turns from durable turn storage, deduplicated by turn_id; never synthesize food from a goals document.
+    Entry has exactly `{turn_id,at,role,kind,status,outcome,input,reply,reply_provenance,blocks}`.
+    at is admission Time (creation Time for welcome); role is assistant. kind is turn|welcome. status is pending|done|failed. outcome is
+    processing|ok|refused|restricted|adjusted|awaiting_confirmation|cancelled|failed|welcome.
+    input is null for welcome/control-only taps, otherwise `{text:string,transcript:string|null,photo_ids:[ID]}`; text may be empty for media.
+    reply is `{text:string,origin:"model"|"interface"}`. Empty text is legal only for
+    processing, confirmation-only, or control-only state updates. Never show an empty bubble. reply_provenance is the span list from rule 13, [] for an interface reply.
+    blocks is an array of the exact variants in rules 16 and 18; no text block duplicates reply. Example complete entry:
+    ```json
+    {"turn_id":"en_test","at":"2026-11-27T15:00:00Z","role":"assistant","kind":"turn","status":"done","outcome":"ok","input":{"text":"Test","transcript":null,"photo_ids":[]},"reply":{"text":"I am here. What would you like help with?","origin":"model"},"reply_provenance":[],"blocks":[]}
+    ```
+    Later reads refresh item/card states; historical reply text and provenance stay frozen.
+    Historical compact/3 code replies have origin interface, historical goals/1 model text has origin model only if its receipt retained it verbatim; otherwise interface.
+    Legacy records lacking provenance use [] and are exempt from compact/4 numeric coverage.
+
+16. Item/confirmation/undo blocks. Reuse C9 discriminators confirm and undo.
+    `{"type":"items","items":[Item]}` contains current affected items, at most one block;
+    Item is `{item_id:ID,row_key:ID,version:ID,date:Date,eaten_at:Time,food:Food}`. Food uses all eight compact food keys with defaults materialized: kind
+    non-null, details complete/non-null, custom an object (possibly empty), l a six-column
+    array with nulls for unknown. Item names/assumptions remain literal data, without expansion.
+    Removed items are absent; dates/amounts follow current state, without rewriting receipts.
+    `{"type":"confirm","pending_id":"pa_move","question":"Move 31 items from Fri 27 Nov to Thu 26 Nov?","accept_label":"Yes","refuse_label":"No"}` is complete.
+    Only this block appears while confirmation waits. Labels/questions are interface text.
+    C9 expiry remains 30 minutes. A consumed/superseded/expired confirmation has no active
+    block on feed refresh; its turn keeps an interface cancelled/unavailable status line.
+    `{"type":"undo","turn_id":"en_food"}` is complete; show it only for a C9-revertible food change. Mixed turns can undo food only; proposal/goal state is unaffected.
+    No goal-only turn gets undo. Existing spread and widget block shapes remain legal for save-for-later and explicit widgets, unchanged from C5; they are interface-owned.
+
+17. Proposal lifecycle. Server alone creates pending at proposal commit, supersedes it
+    atomically when another proposal commits, accepts it after a tap/verbal acceptance or a matching legacy PUT, expires it at created_at+goal_proposal_ttl, or conflicts it when the
+    stored base revision changes. Expiry/conflict is reconciled before every read/accept. goal_proposal_ttl is a Go duration config string, default "24h", minimum "1s";
+    refuse invalid/shorter values at startup. Freeze expires_at at creation; config changes
+    do not extend existing proposals. Tests set a short TTL; no other test hook exists. Terminal states never transition again. Precedence while pending: minor restriction,
+    revision conflict, expiry, then requested transition. Minor restriction makes an energy proposal conflicted with reason safety_restricted and suppresses its block.
+    A changed draft makes the old pending proposal superseded unless replaced in that same transaction. PUT of the exact frozen document with matching base marks accepted;
+    other successful PUT/DELETE marks pending conflicted. Repeated acceptance of an accepted id is a zero-effect success and never overwrites later goals.
+    Durable events retain id, old/new states, reason, source turn and time. Keep the existing
+    `consumer.goal_proposal/1` pending document pointer; clear it on terminal transition.
+    Lifecycle history is durable account data, not inferred from the current pointer. App may show local accepting while a request is in flight; it is not a wire state.
+    pending shows `Use it` and `Change it`. Other states show only Accepted, Superseded,
+    Expired or Conflicted respectively, with disabled actions. Change it focuses the normal composer, sends nothing, and the later message carries proposal_id as context.
+
+18. Proposal block has exactly `{type:"goal_proposal",proposal_id,state,base_revision,rows,notes,adjustments,expires_at}`.
+    state is pending|accepted|superseded|expired|conflicted. notes is a literal data string,
+    0..500 characters. Rows contain the union of before/after identities, existing order
+    then new targets; maximum 48. Each row is `{key,label,before,after,unit,changed,raw}`.
+    key is canonical target key; label is the built-in/custom label plus ` (weekly)` or ` (workout >= N min)` when applicable. before/after are formatted target strings,
+    `not set` for absent target, `unknown` for unresolved. unit is kcal|g|mg|ml|count|servings.
+    Row values use rule 13's neutral quantity/range forms, with no period suffix; labels
+    and not-set/unknown strings stay English. Notes and metric labels are never expanded. changed is boolean comparing normalized full targets, not their rounded display.
+    raw is `{before:Target|null,after:Target|null,before_value:number|null,after_value:number|null,before_range:[number,number]|null,after_range:[number,number]|null}`.
+    Target is sparse C2 stored target; range is [low,high], with equal bounds for floor/cap.
+    adjustments has 0..25 code facts `{key,field,reason,before,after,unit}`; key is target
+    key or energy, field value|tolerance|baseline_kcal, reason energy_floor|energy_ceiling|
+    energy_range, before/after finite numbers, unit kcal or fraction. No model clamp sentence.
+    A pending block with one changed and two unchanged targets is pinned in `feed/proposal-pending.json`; it shows Energy 2400 to 2400, Protein 120 to 150,
+    Fibre 30 to 30, with the corresponding raw targets and changed=false,true,false.
+    All terminal-state fixtures retain those frozen rows and expires_at. Their state labels are interface text; they do not replace the original model explanation.
+    Complete adjustment example: `{"key":"kcal_day_none","field":"value","reason":"energy_floor","before":900,"after":1800,"unit":"kcal"}`.
+
+19. Welcome. Exact text: `You can log food here by text, photo or voice, ask questions, or set goals. What would you like to do?`
+    Under the account guard, on the first unified feed read or first unified admission, whichever wins, insert once only if the account has no admitted turn and no welcome.
+    Count all historical modes and failed/pending admissions. Accounts with turns never
+    get a welcome. Store metadata `consumer.onboarding/1` with exactly `{welcome_turn_id:ID|null,completed_at:Time|null}`. completed_at becomes the first
+    natural turn's admission time, not goal completion; existing accounts use their first
+    admission time and null welcome_turn_id. Feed-read initialization uses null completed_at.
+    Example: `{"welcome_turn_id":"welcome_account","completed_at":null}`. Welcome has kind welcome, outcome welcome, status done, role assistant, input null,
+    reply origin interface, the fixed text, empty provenance and blocks; see feed/welcome.json.
+    Store it atomically with metadata and ahead of a concurrent first turn. No model, quota, food, goals or separate welcome POST. Control taps do not complete onboarding.
+
+20. Context and speed. Every unified model call sees the following logical names, regardless
+    of compact encoding: turn (identity, revisions, local date/time/zone, mode, channel),
+    message (full current text/transcript, photo identities), goals.document and revision,
+    goals.notes, fixed_metrics, retained metric definitions, draft.facts, profile effective
+    facts with sources/dates, safety.ineligible, goal_basis (complete, missing, bmr, tdee,
+    floor), goal_template when computable, pending_proposal (id/base/document/expiry), linked_proposal if supplied, pending_confirmation, onboarding, days.today/yesterday
+    (ids/versions, effective amounts, all nutrients/custom unknowns, complete totals),
+    week (Monday through today complete totals/unknown counts), evaluated targets including
+    canonical keys, each target's period and remaining, selected plans, recent foods, staples/lever_settings,
+    duplicate guards, pinned undo candidate, current/evidence photos, history, unresolved
+    structured asks, reference bindings and input_quantities. Actual client capabilities
+    include channels and supported controls; never instruct a Telegram user to find an app view.
+    Required instructions: answer in the current message's language; write target periods in that language outside references; prefer words for near dates; describe unknowns
+    in words rather than reference null (`?` is fallback). Card/interface text stays English.
+    Merge facts already present in the document/profile with draft/safety before calculating
+    missing; profile-only accounts must not be asked again for the same supplied fact. Budget is 8,000 text tokens excluding image tokens, including instructions/schema and
+    current message. Allocation targets: instructions/schema 2,000; goals/facts 1,500; days 2,000; history 1,200; pending/references 800; week/time/capabilities 500.
+    Use provider tokenizer when available, else conservative UTF-8 byte count as tokens; record method, serialized bytes and actual usage. If protected content cannot fit,
+    use large-input budget 24,000, never silently truncate current message/goals. History is last six completed exchanges, at most twelve lines and 1,200 tokens,
+    ordered by admission with turn ids. Truncated historical paste has truncated=true.
+    Every bounded collection has `{items,complete:boolean,omitted_count:integer,unavailable:boolean}`;
+    complete iff read succeeded and omitted_count=0. Unavailable is not an empty result. Trim oldest history first, unrelated recent foods, unselected old plans, unselected
+    staples, then oldest unselected item rows. Protect safety, full goals/notes, current input, selected items/versions, plans, pending state and their reference bindings.
+    Totals remain complete despite omitted rows. Retain a complete server-side pinned day selection for move_day; never select later arrivals. Other missing individual
+    mutation evidence requires clarification. Drop alias bindings with dropped evidence.
+    If protected content exceeds 24,000, no call or normal effects; failed interface reply
+    from rule 14 with issue context_limit. No hidden summarizer. Measure tokens and timing.
+    Release gates retain text p50/p90 <=12s/20s, photo <=20s/35s, large paste p90 <=60s,
+    excluding deliberate pacing, at least twenty samples per cohort, no food-log slowdown.
+
+21. Receipt v2. Every terminal compact/4 admission, including failures and controls, stores
+    one immutable `fuel.turn.receipt/2`. Storage may use the failed-turn outcome slot for
+    failures; the read-only suite inspector returns it as artifacts.receipt. No public debug
+    endpoint. Complete examples are receipts/goal-proposal.json and receipts/food-repair.json.
+    Measure compact UTF-8 serialized bytes: a question about 2 KiB, a three-item food log
+    under 8 KiB; above 256 KiB is a defect. Do not retain unrelated state for convenience.
+    Exact top-level fields: schema, turn_id, client_id, request_hash, profile, context_id,
+    admitted_at, completed_at, http_status, status, outcome, input, normalized_operations,
+    food, goals, proposals, pending, plans, reply, reply_provenance, display_fields, reference_bindings, execution, quota, safety, issues. profile is compact/4 even for
+    controls; context_id is nullable only for zero-call controls. status/outcome use rule 15
+    terminal enums; http_status is the stored terminal HTTP status, 200 or rule 5 errors.
+    input is `{text,transcript,photo_ids,proposal_id,proposal_action,confirm,local_time,mode,intent_hint,intent,image_sha256,audio_sha256}`. transcript, proposal_id, proposal_action, confirm,
+    local_time, mode, intent_hint, intent and audio_sha256 are nullable; absent text is "".
+    local_time is the submitted offset RFC3339 string; mode is goals|null; intent_hint is
+    log|ask|later|null; intent is later|null. image_sha256 is an ordered array of original
+    upload hashes; audio_sha256 hashes original audio. Action/confirm use request shapes.
+    request_hash hashes this normalized input with photo_ids removed (allocated ids are not request identity); trims text/local_time like ingress and preserves media order.
+    normalized_operations is the validated compact operation list with defaults materialized,
+    preserving original op_id/groups and literal data; provider-null target/document slots become sparse C2.
+    Empty on structurally invalid final answers. Freeze move_day selection in food changes,
+    never rewrite it as model-selected individual moves. Goal source patches remain patches;
+    proposals retain the resulting complete document. No stored_answer is needed for replay.
+    food is exactly `{scope_dates:[Date],days:[Day],changes:[Change]}`; no item snapshots.
+    scope_dates is the sorted union of dates operations touched and resolved references
+    read; a week reference adds Monday..today. No food/date reads means all three arrays empty.
+    Day is `{date,before:Totals,after:Totals}`; Totals is `{values:{metric:number},unknown:{metric:integer}}`.
+    Include all fixed and retained metrics, zero unknown counts explicitly. Values are known
+    subtotals, not a substitute for null when unknown>0. Change is `{op_id,kind,before:Item|null,after:Item|null}`.
+    Include only actual food effects in changes, both null forbidden. days contains one Day per scope date. Move stores old/new identities and dates on its two sides.
+    goals is `{before:GoalState,after:GoalState,draft_before:object|null,draft_after:object|null}`;
+    GoalState is `{document:object|null,revision:Revision|null}`, sparse C2, byte-hash revision.
+    Always retain both revisions. Documents are non-null only when the turn accepted or
+    cleared goals or created a proposal; then before.document is the base and after.document
+    is the committed goals document, null if absent. Otherwise both documents are null.
+    Draft uses C8 `{facts,updated_at}`. proposals is `{snapshots:[Proposal],events:[Event]}`; snapshot is
+    `{proposal_id,base_revision,document,created_at,expires_at,state}` with sparse C2 document.
+    Event is `{proposal_id,from:null|state,to:state,reason,turn_id:ID|null,at:Time}`;
+    reason is created|accepted|replaced|draft_changed|revision_changed|expired|safety_restricted.
+    Snapshot only proposals created or moved to another state by this turn; read-only proposal references use safety.facts instead. A new pending event has from null.
+    pending is null or `{pending_id,source_turn_id,expires_at,reply:Branches}`. The private
+    pending record additionally freezes validated operations, source revisions and selection;
+    never store a raw model answer as executable authority. Confirmation receipts link source.
+    plans is 0..32 `{op_id,id,version,label,date,consumable,items:[Food],totals:Totals}`;
+    comparison estimates persist here even if not consumable or publicly shown as a block. reply is `{origin,text,selected_key,branches,source_turn_id}`; selected_key is
+    ok|fail|restricted|adjusted|null, branches is rule 6 object or null if no valid answer,
+    source_turn_id is this turn for model text, original pending turn for deferred ok,
+    null for interface. Public reply uses only origin/text. No invented model text on taps.
+    display_fields is an array `{field:string,text:string,reply_provenance:[Span]}` using JSON
+    Pointer paths into normalized_operations for ask choice labels only; text is resolved,
+    while normalized_operations retains the label template. No data-field display entries.
+    reference_bindings is an array `{reference,state,source_path,source_revision,raw_value,unit}`;
+    state is before|simulated_after|receipt; source_path is JSON Pointer into this receipt,
+    raw_value/unit match Span. Persist only receipt/before bindings in final receipts. Bind to values in days, changes or safety.facts; do not copy whole source objects.
+    Freeze other referenced values, including target/proposal ranges, unchanged item names,
+    plan values and external profile/basis/input facts in safety.facts. Source revisions still identify the pinned source. Store only facts needed by displayed references.
+    Input token facts preserve original token text. Tests verify numbers using API state
+    read before/after the turn together with receipt days, changes, bindings and safety.facts.
+    Every displayed reference has exactly one binding; repeated uses have separate spans.
+    Data fields are never reference templates; no name-resolution or alias dependency graph.
+
+22. Execution evidence keeps existing names attempts, input_tokens, cached_input_tokens,
+    output_tokens, reasoning_tokens, provider_ms, code_ms, profile. Add calls, repair,
+    timing, context and issues. Counts are nonnegative integers; milliseconds nonnegative numbers.
+    attempts counts actual transport starts, including failures, never polling/ASR.
+    calls is 0..2 `{index:1|2,kind:"initial"|"repair",started_at:Time,duration_ms:number,timeout_ms:integer,outcome:"ok"|"timeout"|"rate_limited"|"unavailable"|"invalid_output",input_tokens:integer|null,output_tokens:integer|null}`.
+    Unknown per-call token counts are null; legacy aggregate counters sum reported counts.
+    repair is `{attempted:boolean,status:"not_needed"|"succeeded"|"failed"|"skipped_budget",issues:[Issue]}`.
+    Issue is `{code:string,field:string,detail:string|null}`; field is a JSON Pointer. execution.issues is the repair-independent array of optional-branch drops from all
+    answers in arrival order: `{code:"branch_dropped",field:"/reply/fail",detail:"numeric_literal"}`.
+    field is /reply/fail, /reply/restricted or /reply/adjusted. Record one entry per failing
+    branch per answer, branches in that order; choose the first applicable detail in order
+    ref_syntax, ref_unknown, ref_unavailable, numeric_literal. Stored branches are null after dropping.
+    Top-level issues holds final refusal/failure issues, [] on success; repair.issues retains
+    initial faults on a successful repair. Code enum is schema|ref_syntax|ref_unknown|
+    ref_unavailable|numeric_literal|photo_required|invalid_operation|context_limit| stale_revision|safety_restricted|confirmation_unavailable|proposal_unavailable|
+    transport_timeout|transport_busy|commit_failed|interrupted|branch_dropped. detail is a validator code,
+    never model text. timing is `{queue_ms,upload_ms,transcription_ms,model_ms,code_ms,total_ms}`.
+    total_ms here ends at receipt construction; response telemetry may include commit/render.
+    context is `{budget_tokens:8000|24000,estimated_tokens:integer,serialized_bytes:integer,
+    estimator:"provider"|"utf8_bytes",history_exchanges:integer,omitted_items:integer}`.
+    Calls and issue fields are normative evidence, replacing inference from debug suffixes.
+
+23. Quota and safety evidence. quota is `{turns:0|1,photos:0|1,reservation_client_id:string|null}`.
+    Natural language costs one turn, plus one photo turn if it contains any image, as today.
+    Repair is not another quota turn. Confirmation/proposal taps, buttons, explicit revert
+    and welcome cost zero, including refusals. Replay records no new receipt or charge.
+    safety is `{before_ineligible:boolean,after_ineligible:boolean,evidence:[Evidence],facts:[Fact]}`.
+    Evidence is `{source:"message"|"answer",attempt:0|1|2,field:string,age_years:integer}`,
+    field is the raw JSON Pointer, age 0..17; message uses attempt 0. Birth-year evidence stores the age computed by the existing scan. Duplicate-key paths may repeat.
+    Fact is `{reference:string,value:number|string|null|[number,number],unit:string,source_revision:Revision}`
+    and freezes only referenced values not directly bound in days/changes. For input.qN, value is the
+    exact token string, unit from extraction; binding source_path points at this value. Retain every admitted input and any sticky evidence even when normal operations fail.
+    A question may write admission/receipt/onboarding metadata, but no domain mutation.
+
+24. Build 60. With the switch on, mode goals maps to compact/4 with the same text,
+    client_id, calendar and account, plus trusted `allowed_operations` limited to goal_facts, ask, propose_goals, accept_proposal, clear_goals. It retains text-only
+    ingress and food-write prohibition. It is a capability restriction, not another prompt pipeline. No mandatory interview or old automatic completing proposal survives.
+    It returns legacy LogResponse/entry shapes unless the marker is present. Map resolved reply to `{type:"text",text}`; map a visible pending proposal to C8
+    `{type:"goals_proposal",proposal_id,base_revision,document,summary}` with code summary.
+    Emit base_revision:null explicitly for absent goals. On terminal cards, return reply text alone to legacy clients; never return an obsolete actionable document.
+    PUT/DELETE /fuel/goals retain C7 request/response/status, direct authority, zero model
+    calls and zero turn quota. DELETE remains a direct legacy action, not clear_goals. They participate in guarded lifecycle events and clear the draft as today.
+    Legacy /goals and /done Telegram mode commands map to the same restriction adapter.
+    Other unmarked clients receive today's food items, text/confirm/undo blocks and snapshots;
+    pending new proposals use the C8 block above. Old C8 goals turns remain hidden there.
+
+25. Compatibility and rollback. Retain all old decoders, receipt/1 reading and replay.
+    Never reinterpret an old receipt using compact/4 rules or retroactively add provenance.
+    Off stops new compact/4 model admissions and feature advertising, not its readers,
+    replays, pending confirmation execution or proposal taps already issued by this server.
+    The marker still reads both projections and completes existing controls after rollback;
+    proposal_id is then unavailable for new text, returning 409 `proposal_unavailable`.
+    Replays return the original stored receipt with zero calls; feed reads may overlay card
+    lifecycle/current food state. Do not change immutable receipt state to implement a feed.
+    Before any public replay/feed projection, recheck current minor safety: suppress energy
+    proposal blocks and referenced energy guidance, replacing the affected reply with the
+    existing C7 interface restriction sentence and empty public provenance. Keep original receipt bytes for audit, never resurrect a pending proposal. This is the deliberate
+    safety exception to frozen public replay bytes; stored receipt replay stays immutable.
+
+26. Fixed interface sentences of C10. These are English, origin interface, with empty
+    provenance and selected_key null. They are exempt from rule 12. Exact text and trigger:
+
+    - Welcome, rule 19: `You can log food here by text, photo or voice, ask questions, or set goals. What would you like to do?`
+    - Failed or skipped structural repair (also context_limit), rule 14: `I could not safely process that reply. Please send your request again.`
+    - Null/dropped fail, rule 11: `I could not make that change. Nothing was changed.`
+    - Timeout without retained minor evidence, protocolTimeoutSentence in protocol_recovery.go: `That took too long, so nothing was changed. Try again with a smaller request.`
+    - Timeout with retained minor evidence, protocolTimeoutSavedSentence in protocol_recovery.go: `That took too long. Your message was saved, but no change was made. Try again with a smaller request.`
+    - Transport rate_limited/unavailable, protocolBusySentence in protocol_recovery.go: `Fuel is busy right now. Nothing was logged. Please try again in a minute.`
+    - Null/dropped restricted or safety-suppressed public replay, goals.EnergySuspendedSentence in goals/types.go (C7): `Energy goals are unavailable under age 18; please discuss nutrition goals with a clinician. If your age was entered by mistake, ask the person who runs this Fuel server to reset it.`
+    - Processing, existing protocol_recovery.go line: `Still processing this entry.`
+    - Cancelled confirmation, existing protocol_pending.go line: `Cancelled. Nothing changed.`
+    - Unavailable/superseded/expired confirmation, existing protocol_pending.go line: `This confirmation is unavailable. Please send your request again.`
+    - Photo attached to a fix confirmation, existing protocol_pending.go line: `Please confirm this change without a photo.`
+    - Photo attached to a remove/move confirmation, existing protocol_pending.go line: `Please send the removal or move request as text without a photo.`
+    - Unavailable proposal HTTP error, rule 5: `This proposal is no longer available.`
+
+    No adjusted fallback sentence exists; select ok and keep outcome adjusted. Card labels,
+    states, dynamic confirmation questions and row strings remain code-owned under rules 16-18.

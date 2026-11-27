@@ -1,0 +1,12 @@
+{
+  "v": 4,
+  "context_id": "cx_small_talk",
+  "clinical_topic": false,
+  "operations": [],
+  "reply": {
+    "ok": "I am here. What would you like help with?",
+    "fail": null,
+    "restricted": null,
+    "adjusted": null
+  }
+}

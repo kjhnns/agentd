@@ -1,0 +1,12 @@
+{
+  "v": 4,
+  "context_id": "cx_goal_question",
+  "clinical_topic": false,
+  "operations": [],
+  "reply": {
+    "ok": "Yes. Your current energy target is {target.kcal.range} per day. Tell me what you would like to change.",
+    "fail": null,
+    "restricted": null,
+    "adjusted": null
+  }
+}

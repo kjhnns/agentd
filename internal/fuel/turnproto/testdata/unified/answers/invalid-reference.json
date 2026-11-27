@@ -1,0 +1,12 @@
+{
+  "v": 4,
+  "context_id": "cx_invalid_reference",
+  "clinical_topic": false,
+  "operations": [],
+  "reply": {
+    "ok": "Your target is {target.secret.value}.",
+    "fail": null,
+    "restricted": null,
+    "adjusted": null
+  }
+}

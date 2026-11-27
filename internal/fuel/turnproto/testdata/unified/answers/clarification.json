@@ -1,0 +1,24 @@
+{
+  "v": 4,
+  "context_id": "cx_clarification",
+  "clinical_topic": false,
+  "operations": [
+    {
+      "op_id": "ask",
+      "kind": "ask",
+      "payload": {
+        "purpose": "clarify",
+        "choices": [],
+        "missing": [
+          "activity"
+        ]
+      }
+    }
+  ],
+  "reply": {
+    "ok": "How active are you in a typical week?",
+    "fail": "I could not make that change. Please try again.",
+    "restricted": null,
+    "adjusted": null
+  }
+}

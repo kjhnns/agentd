@@ -1,0 +1,15 @@
+{
+  "turn_id": "welcome_account",
+  "at": "2026-11-27T15:00:00Z",
+  "role": "assistant",
+  "kind": "welcome",
+  "status": "done",
+  "outcome": "welcome",
+  "input": null,
+  "reply": {
+    "text": "You can log food here by text, photo or voice, ask questions, or set goals. What would you like to do?",
+    "origin": "interface"
+  },
+  "reply_provenance": [],
+  "blocks": []
+}

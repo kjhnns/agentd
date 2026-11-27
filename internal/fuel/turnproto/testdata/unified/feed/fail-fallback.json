@@ -1,0 +1,19 @@
+{
+  "turn_id": "en_fail_fallback",
+  "at": "2026-11-27T15:00:00Z",
+  "role": "assistant",
+  "kind": "turn",
+  "status": "done",
+  "outcome": "refused",
+  "input": {
+    "text": "Change my energy goal.",
+    "transcript": null,
+    "photo_ids": []
+  },
+  "reply": {
+    "origin": "interface",
+    "text": "I could not make that change. Nothing was changed."
+  },
+  "reply_provenance": [],
+  "blocks": []
+}

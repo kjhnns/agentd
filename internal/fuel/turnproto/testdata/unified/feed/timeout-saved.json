@@ -1,0 +1,19 @@
+{
+  "turn_id": "en_timeout_saved",
+  "at": "2026-11-27T15:00:00Z",
+  "role": "assistant",
+  "kind": "turn",
+  "status": "failed",
+  "outcome": "failed",
+  "input": {
+    "text": "Test",
+    "transcript": null,
+    "photo_ids": []
+  },
+  "reply": {
+    "text": "That took too long. Your message was saved, but no change was made. Try again with a smaller request.",
+    "origin": "interface"
+  },
+  "reply_provenance": [],
+  "blocks": []
+}

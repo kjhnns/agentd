@@ -1,0 +1,31 @@
+{
+  "v": 4,
+  "context_id": "cx_move_day",
+  "clinical_topic": false,
+  "operations": [
+    {
+      "op_id": "move",
+      "kind": "move_day",
+      "payload": {
+        "from": "2026-11-27",
+        "when": {
+          "date": "2026-11-26",
+          "time": null
+        },
+        "except": [
+          {
+            "item_id": "it_sandwich",
+            "version": "v_sandwich",
+            "disambiguator": null
+          }
+        ]
+      }
+    }
+  ],
+  "reply": {
+    "ok": "Moved {change.move.count} items to {change.move.date}, keeping {item.i32.name} today.",
+    "fail": "I could not make that change. Please try again.",
+    "restricted": null,
+    "adjusted": null
+  }
+}

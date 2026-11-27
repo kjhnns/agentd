@@ -1,0 +1,19 @@
+{
+  "turn_id": "en_busy",
+  "at": "2026-11-27T15:00:00Z",
+  "role": "assistant",
+  "kind": "turn",
+  "status": "failed",
+  "outcome": "failed",
+  "input": {
+    "text": "Test",
+    "transcript": null,
+    "photo_ids": []
+  },
+  "reply": {
+    "text": "Fuel is busy right now. Nothing was logged. Please try again in a minute.",
+    "origin": "interface"
+  },
+  "reply_provenance": [],
+  "blocks": []
+}
