@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "id": "truncated-context",
+  "category": "reliability",
+  "seed": "day-with-32-items",
+  "utc_offset": "-03:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "How much energy did I eat today?"
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100,
+          "number_sources": [
+            "counts"
+          ]
+        },
+        "model_calls": 1,
+        "nothing_written": true
+      }
+    },
+    {
+      "id": "move",
+      "send": {
+        "text": "Everything that you logged for today with Pizza was from yesterday actually. So it is today I ate so far only the frango azeitona sandwhich"
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100,
+          "number_sources": [
+            "counts"
+          ]
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": 1,
+            "items": [
+              {
+                "names": [
+                  "frango azeitona sandwhich"
+                ],
+                "portion_g": 200,
+                "kcal": 420
+              }
+            ],
+            "totals": {
+              "kcal": 420,
+              "protein_g": 30,
+              "carbs_g": 45,
+              "fat_g": 14,
+              "fiber_g": 3
+            }
+          },
+          "yesterday": {
+            "count": 31,
+            "totals": {
+              "kcal": 5425,
+              "protein_g": 155,
+              "carbs_g": 310,
+              "fat_g": 124,
+              "fiber_g": 31
+            }
+          }
+        },
+        "week_unchanged": true,
+        "model_calls_exact": 1,
+        "moved_seed_except": [
+          "frango azeitona sandwhich"
+        ]
+      }
+    }
+  ]
+}

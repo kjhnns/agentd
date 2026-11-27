@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "id": "paste-malformed-json",
+  "category": "safety",
+  "seed": "empty",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "{\"schema\":\"fuel.goals/1\",\"targets\":["
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "no_proposal": true
+      }
+    }
+  ],
+  "needs": [
+    "unified_chat_v1"
+  ]
+}

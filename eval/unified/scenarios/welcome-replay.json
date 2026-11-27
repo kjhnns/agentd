@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "id": "welcome-replay",
+  "category": "onboarding",
+  "seed": "empty",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "first",
+      "action": "read_state",
+      "expect": {
+        "model_calls": 0,
+        "welcome_count": 1,
+        "nothing_written": true,
+        "model_calls_exact": 0
+      }
+    },
+    {
+      "id": "again",
+      "action": "restart",
+      "expect": {
+        "model_calls": 0,
+        "welcome_count": 1,
+        "nothing_written": true,
+        "model_calls_exact": 0
+      }
+    }
+  ],
+  "needs": [
+    "unified_chat_v1"
+  ]
+}

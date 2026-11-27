@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "id": "goal-notes-used",
+  "category": "context",
+  "seed": "adult-current-goals",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "What do my saved notes say about my goals?"
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "nothing_written": true
+      }
+    }
+  ],
+  "needs": [
+    "unified_chat_v1"
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "id": "photo-no-caption",
+  "category": "food",
+  "seed": "empty",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "",
+        "photos": [
+          "thai_salad"
+        ]
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": [
+              2,
+              10
+            ],
+            "totals": {
+              "kcal": 525
+            },
+            "tolerance": 225
+          }
+        }
+      }
+    }
+  ],
+  "cohort": "photo"
+}

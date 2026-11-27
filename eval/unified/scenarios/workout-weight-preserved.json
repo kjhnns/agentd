@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "id": "workout-weight-preserved",
+  "category": "state",
+  "seed": "workout-and-weight",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "How much protein did I log today?"
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "nothing_written": true,
+        "weights": "unchanged",
+        "workouts": "unchanged",
+        "account": {
+          "has_goals": false
+        }
+      }
+    }
+  ]
+}

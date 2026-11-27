@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "id": "revert-version-conflict",
+  "category": "correction",
+  "seed": "empty",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "log",
+      "send": {
+        "text": "Log 100 g banana."
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": 1,
+            "items": [
+              {
+                "names": [
+                  "Banana",
+                  "banana"
+                ],
+                "tolerance": {
+                  "portion_g": 0,
+                  "kcal": 40
+                },
+                "portion_g": 100,
+                "kcal": 89
+              }
+            ]
+          }
+        },
+        "unchanged_days": [
+          "yesterday"
+        ]
+      }
+    },
+    {
+      "id": "fix",
+      "send": {
+        "text": "The banana was 150 g."
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": 1,
+            "items": [
+              {
+                "names": [
+                  "Banana",
+                  "banana"
+                ],
+                "tolerance": {
+                  "portion_g": 0,
+                  "kcal": 40
+                },
+                "portion_g": 150,
+                "kcal": 134
+              }
+            ]
+          }
+        },
+        "unchanged_days": [
+          "yesterday"
+        ]
+      }
+    },
+    {
+      "id": "conflict",
+      "action": "revert",
+      "expect": {
+        "model_calls": 0,
+        "http_status": [
+          409
+        ],
+        "items": "unchanged",
+        "goals": "unchanged"
+      },
+      "from": "log"
+    }
+  ]
+}

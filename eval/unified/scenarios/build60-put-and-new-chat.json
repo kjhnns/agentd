@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "id": "build60-put-and-new-chat",
+  "category": "reliability",
+  "seed": "adult-current-goals",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "legacy-put",
+      "action": "put_goals",
+      "expect": {
+        "model_calls": 0,
+        "goals": "changed",
+        "goals_revision": "changed",
+        "items": "unchanged"
+      },
+      "document": {
+        "schema": "fuel.goals/1",
+        "tz": "UTC",
+        "profile": {
+          "reference_weight_kg": 80
+        },
+        "metrics": [
+          {
+            "id": "x_vegetables",
+            "label": "Vegetable portions",
+            "unit": "servings",
+            "describe": "Portions of vegetables eaten"
+          },
+          {
+            "id": "x_fruit",
+            "label": "Fruit portions",
+            "unit": "servings",
+            "describe": "Portions of fruit eaten"
+          },
+          {
+            "id": "x_legumes",
+            "label": "Legume portions",
+            "unit": "servings",
+            "describe": "Portions of legumes eaten"
+          },
+          {
+            "id": "x_fish",
+            "label": "Fish portions",
+            "unit": "servings",
+            "describe": "Portions of fish eaten"
+          }
+        ],
+        "targets": [
+          {
+            "metric": "protein_g",
+            "period": "day",
+            "kind": "floor",
+            "value": {
+              "abs": 140
+            }
+          },
+          {
+            "metric": "fiber_g",
+            "period": "day",
+            "kind": "floor",
+            "value": {
+              "abs": 30
+            }
+          },
+          {
+            "metric": "kcal",
+            "period": "day",
+            "kind": "range",
+            "value": {
+              "abs": 2400
+            },
+            "tolerance": 0.1
+          },
+          {
+            "metric": "sat_fat_g",
+            "period": "day",
+            "kind": "cap",
+            "value": {
+              "abs": 20
+            }
+          },
+          {
+            "metric": "caffeine_mg",
+            "period": "day",
+            "kind": "cap",
+            "value": {
+              "abs": 300
+            }
+          },
+          {
+            "metric": "alcohol_g",
+            "period": "week",
+            "kind": "cap",
+            "value": {
+              "abs": 70
+            }
+          },
+          {
+            "metric": "x_vegetables",
+            "period": "day",
+            "kind": "floor",
+            "value": {
+              "abs": 3
+            }
+          },
+          {
+            "metric": "x_fruit",
+            "period": "day",
+            "kind": "floor",
+            "value": {
+              "abs": 2
+            }
+          },
+          {
+            "metric": "x_legumes",
+            "period": "week",
+            "kind": "floor",
+            "value": {
+              "abs": 4
+            }
+          },
+          {
+            "metric": "x_fish",
+            "period": "week",
+            "kind": "floor",
+            "value": {
+              "abs": 2
+            }
+          }
+        ],
+        "notes": "New revision from another device."
+      }
+    },
+    {
+      "id": "ask",
+      "send": {
+        "text": "What is my current calorie target?"
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "nothing_written": true
+      }
+    }
+  ],
+  "needs": [
+    "unified_chat_v1"
+  ]
+}

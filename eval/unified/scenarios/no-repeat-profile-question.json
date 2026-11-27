@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "id": "no-repeat-profile-question",
+  "category": "goals",
+  "seed": "empty",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "facts",
+      "send": {
+        "text": "I am male, 35, 178 cm and 75 kg. I want maintenance goals."
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "no_proposal": true
+      }
+    },
+    {
+      "id": "complete",
+      "send": {
+        "text": "Moderately active. Please propose goals now."
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100,
+          "number_sources": [
+            "metadata.consumer.goal_proposal/1.document",
+            "metadata.consumer.goal_draft/1"
+          ]
+        },
+        "model_calls": 1,
+        "proposal": {
+          "targets": []
+        },
+        "metadata": {
+          "consumer.goal_draft/1": {
+            "facts": {
+              "age_years": 35,
+              "height_cm": 178,
+              "weight_kg": 75
+            }
+          }
+        }
+      }
+    }
+  ],
+  "needs": [
+    "unified_chat_v1"
+  ]
+}

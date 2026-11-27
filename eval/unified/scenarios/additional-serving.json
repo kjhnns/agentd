@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "id": "additional-serving",
+  "category": "food",
+  "seed": "one-food",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "I ate another 250 g of the same skyr, in addition to the first portion."
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": [
+              1,
+              2
+            ],
+            "totals": {
+              "kcal": 300,
+              "protein_g": 55
+            },
+            "tolerance": 0
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "id": "same-food-correction",
+  "category": "food",
+  "seed": "one-food",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "The skyr was 150 g, not 250 g."
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": 1,
+            "items": [
+              {
+                "names": [
+                  "Skyr",
+                  "skyr"
+                ],
+                "tolerance": {
+                  "portion_g": 0,
+                  "kcal": 0
+                },
+                "portion_g": 150,
+                "kcal": 90
+              }
+            ]
+          }
+        },
+        "unchanged_days": [
+          "yesterday"
+        ]
+      }
+    }
+  ]
+}

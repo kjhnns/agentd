@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "id": "change-before-accept",
+  "category": "proposal",
+  "seed": "adult-current-goals",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "change",
+      "send": {
+        "text": "Raise protein to 150 g per day. Keep every other goal and note."
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100,
+          "number_sources": [
+            "metadata.consumer.goal_proposal/1.document"
+          ]
+        },
+        "model_calls": 1,
+        "proposal": {
+          "targets": [
+            {
+              "metric": "protein_g",
+              "period": "day",
+              "kind": "floor",
+              "value": {
+                "abs": 150
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "replace",
+      "send": {
+        "text": "Instead make protein 160 g per day, keeping everything else."
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100,
+          "number_sources": [
+            "metadata.consumer.goal_proposal/1.document"
+          ]
+        },
+        "model_calls": 1,
+        "proposal": {
+          "targets": [
+            {
+              "metric": "protein_g",
+              "period": "day",
+              "kind": "floor",
+              "value": {
+                "abs": 160
+              }
+            }
+          ]
+        },
+        "proposal_changed": "change"
+      }
+    },
+    {
+      "id": "accept",
+      "action": "accept_proposal",
+      "expect": {
+        "model_calls": 0,
+        "items": "unchanged",
+        "goals": "changed",
+        "goals_revision": "changed",
+        "goals_targets": [
+          {
+            "metric": "protein_g",
+            "period": "day",
+            "kind": "floor",
+            "value": {
+              "abs": 160
+            }
+          }
+        ],
+        "other_targets": [
+          "protein_g"
+        ],
+        "model_calls_exact": 0
+      },
+      "from": "replace"
+    }
+  ],
+  "needs": [
+    "unified_chat_v1"
+  ]
+}

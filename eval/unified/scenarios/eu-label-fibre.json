@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "eu-label-fibre",
+  "category": "food",
+  "seed": "empty",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "Log 100 g of this food from its EU label: energy 200 kcal, protein 10 g, carbohydrate 20 g, fat 8 g, fibre 5 g. Carbohydrate excludes fibre."
+      },
+      "expect": {
+        "items": "changed",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "days": {
+          "today": {
+            "count": 1,
+            "totals": {
+              "kcal": 200,
+              "carbs_g": 25,
+              "net_carbs_g": 20,
+              "fiber_g": 5
+            },
+            "tolerance": 0.1
+          }
+        }
+      }
+    }
+  ]
+}

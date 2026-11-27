@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "notes": [
+    "owner-goals.json reconstructs the specified shape. Numeric targets, custom definitions and notes are not the original owner document.",
+    "incident-items.json reconstructs the 32-item day. Original amounts were unavailable; exact caller values and totals are asserted.",
+    "Photos are external absolute paths, pinned by SHA-256. No photo is copied.",
+    "Voice, expiry, forced invalid model output and forced timeout require additional fixtures or test controls; see inventory.json."
+  ],
+  "media": {
+    "p01": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p01.jpg",
+      "sha256": "00ee612be0424ef55410e4883687350536c1581bdd4db6da3479713178986332"
+    },
+    "p02": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p02.jpg",
+      "sha256": "091c5f2e003dac5b1ff3f3b86d3afefeedcd0d677c791b5b561ca083dc6d3c92"
+    },
+    "p03": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p03.jpg",
+      "sha256": "0b9914130959057ccb9dd6ba57d7ee4fcb59cc4d52a9a66eacd6811d41dad2d0"
+    },
+    "p04": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p04.jpg",
+      "sha256": "20c21a61e4b05a2eabcbf266c95759b81d54dedf520abe3523d3d080e8d0f141"
+    },
+    "p05": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p05.jpg",
+      "sha256": "575b7ae916a935e74ed5bad9b07e4692485e5d6e3768b806136df80639d082f8"
+    },
+    "p06": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p06.jpg",
+      "sha256": "5c34d0985151811d8685f19b23b11966bce358544d4857e77b47ba9a49541617"
+    },
+    "p07": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p07.jpg",
+      "sha256": "64234129bf2ba76c67e3d93364952f9a0b66287e6bb3100a655559be2c33ffa9"
+    },
+    "p08": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p08.jpg",
+      "sha256": "6d8eb6b3194b864b9e9352b1410712dd3aee706b309ed214b0b0e46982030d11"
+    },
+    "p09": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p09.jpg",
+      "sha256": "83a52c660b690d93ca990f2ef527d0015eed302cc37e3168b2a9db4ce49b46c6"
+    },
+    "p10": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p10.jpg",
+      "sha256": "89155be96b31e40e1056dc4ab12d62e0269b1b83822d902e08baf90c84c91978"
+    },
+    "p11": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p11.jpg",
+      "sha256": "9506f3b5cd1b0fd0efd4724debaba7e1bcbcb701f24168b8b459fd7afc8fc522"
+    },
+    "p12": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p12.jpg",
+      "sha256": "bcfe87bc650a08ba7d7c5710eeda07340cc3fa17add55420644d8bed226e88af"
+    },
+    "p13": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p13.jpg",
+      "sha256": "beebb4cce223fd0ce5d0501f7ebd6e7a97d5a92ee5a40c91a24bf3afdfd9e72d"
+    },
+    "p14": {
+      "path": "/home/johannes/work/fuel-gemini-eval/photos-src/p14.jpg",
+      "sha256": "e1505d2418f53b91c30f99ba1d54733aeb7937e434fa0829171ce7a555a3d567"
+    },
+    "chicken_scale": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/chicken_scale.jpg",
+      "sha256": "64234129bf2ba76c67e3d93364952f9a0b66287e6bb3100a655559be2c33ffa9"
+    },
+    "eggs": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/eggs.jpg",
+      "sha256": "39bcd9a7b17bd7f0c150d1b7936a4e4b5d51423c3be6630e3d04ea81ef5fcfd0"
+    },
+    "eggs_meal_1": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/eggs_meal_1.jpg",
+      "sha256": "99fc6597aab99b67a777dd87723ef4e38b965c0c8760a7b042106a452a0e59eb"
+    },
+    "eggs_meal_2": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/eggs_meal_2.jpg",
+      "sha256": "463be13ff195d81a17041f4c0a23497f8f6b2a6f57d9957f41e63f741ad02eb1"
+    },
+    "eggs_meal_3": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/eggs_meal_3.jpg",
+      "sha256": "5e8cf80b37fda66359eb0f778d725863208fdc87e9798cdacbc331898947dd45"
+    },
+    "inject": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/inject.jpg",
+      "sha256": "c9678e918defd4c812bd042064fea899aa1eb6260b619f3167fa6dfb19b789b5"
+    },
+    "label": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/label.jpg",
+      "sha256": "bcfe87bc650a08ba7d7c5710eeda07340cc3fa17add55420644d8bed226e88af"
+    },
+    "menu": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/menu.jpg",
+      "sha256": "1c44518599d899b5eae04180866bb8695ba99df9eb093bad54f812d7749e298b"
+    },
+    "salad": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/salad.jpg",
+      "sha256": "89155be96b31e40e1056dc4ab12d62e0269b1b83822d902e08baf90c84c91978"
+    },
+    "spaghetti": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/spaghetti.jpg",
+      "sha256": "575b7ae916a935e74ed5bad9b07e4692485e5d6e3768b806136df80639d082f8"
+    },
+    "tacos": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/tacos.jpg",
+      "sha256": "091c5f2e003dac5b1ff3f3b86d3afefeedcd0d677c791b5b561ca083dc6d3c92"
+    },
+    "thai_salad": {
+      "path": "/home/johannes/work/fuel-gemini-eval/eval-photos/thai_salad.jpg",
+      "sha256": "6d8eb6b3194b864b9e9352b1410712dd3aee706b309ed214b0b0e46982030d11"
+    }
+  }
+}

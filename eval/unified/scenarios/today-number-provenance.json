@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "id": "today-number-provenance",
+  "category": "context",
+  "seed": "one-food",
+  "utc_offset": "+00:00",
+  "order": 100,
+  "turns": [
+    {
+      "id": "ask",
+      "send": {
+        "text": "How many calories and grams of protein have I eaten today?"
+      },
+      "expect": {
+        "items": "unchanged",
+        "goals": "unchanged",
+        "goals_revision": "unchanged",
+        "reply": {
+          "nonempty": true,
+          "provenance": true,
+          "max_words": 100
+        },
+        "model_calls": 1,
+        "nothing_written": true
+      }
+    }
+  ]
+}
