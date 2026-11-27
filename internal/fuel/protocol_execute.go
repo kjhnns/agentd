@@ -61,10 +61,11 @@ type ProtocolExecuteRequest struct {
 }
 
 type ProtocolFailure struct {
-	Transport *CodexFailure      `json:"transport,omitempty"`
-	Code      string             `json:"code"`
-	Issues    []turnproto.Issue  `json:"issues,omitempty"`
-	Execution *ProtocolExecution `json:"execution,omitempty"`
+	SavedFacts bool               `json:"saved_facts,omitempty"`
+	Transport  *CodexFailure      `json:"transport,omitempty"`
+	Code       string             `json:"code"`
+	Issues     []turnproto.Issue  `json:"issues,omitempty"`
+	Execution  *ProtocolExecution `json:"execution,omitempty"`
 }
 
 // ProtocolResult distinguishes a durable failure from an unresolved commit.
@@ -89,6 +90,7 @@ type ProtocolResult struct {
 // Operation references in reply use local op_id; changes resolves stored IDs.
 // This receipt confirms local commit only. It makes no remote export claim.
 type ProtocolReceipt struct {
+	MoveDays       []ProtocolMoveDayReceipt     `json:"move_days,omitempty"`
 	ReplyMetrics   map[string]goals.Metric      `json:"reply_metrics,omitempty"`
 	RevertBindings []protocolItemBinding        `json:"revert_bindings,omitempty"`
 	Confirm        *ProtocolConfirmBlock        `json:"confirm,omitempty"`
@@ -161,6 +163,25 @@ type ProtocolPlanReceipt struct {
 }
 
 func (e *ProtocolExecutor) guarded(ctx context.Context, fn func() error) error {
+	// Track goal evidence under the write guard so another request cannot affect the reply.
+	if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok && clock.profile == turnproto.GoalsProfile {
+		run := fn
+		fn = func() error {
+			before, err := protocolReadGoalSafety(ctx, e.Service.local.db)
+			if err != nil {
+				return err
+			}
+			err = run()
+			after, readErr := protocolReadGoalSafety(context.WithoutCancel(ctx), e.Service.local.db)
+			if readErr == nil {
+				a, _ := json.Marshal(before)
+				b, _ := json.Marshal(after)
+				clock.savedFacts = clock.savedFacts || !bytes.Equal(a, b)
+			}
+			return errors.Join(err, readErr)
+		}
+	}
+
 	if e.Guard != nil {
 		return e.Guard(ctx, fn)
 	}
@@ -254,7 +275,26 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 	} else if req.Context.Turn.Mode != "auto" {
 		user.IntentHint = req.Context.Turn.Mode
 	}
-	err := e.guarded(ctx, func() error {
+	if req.Confirm != nil {
+		ctx = context.WithValue(ctx, protocolConfirmationAdmissionKey{}, protocolConfirmationAdmission{
+			accountID: s.o.AccountID,
+			validate: func(ctx context.Context) (string, error) {
+				s.stateMu.Lock()
+				defer s.stateMu.Unlock()
+				p, err := e.livePending(ctx, req.Confirm.PendingID)
+				if err != nil || p == nil || len(req.Context.CurrentPhotos) != 0 {
+					return "", err
+				}
+				return p.Receipt.Entry.ClientID, nil
+			},
+		})
+	}
+	loc, err := protocolLoadLocation(req.Context.Turn.TZ)
+	if err != nil {
+		return ProtocolResult{}, err
+	}
+	ctx = context.WithValue(ctx, protocolLocationKey{}, loc)
+	err = e.guarded(ctx, func() error {
 		f := s.feed
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -503,7 +543,7 @@ func (e *ProtocolExecutor) Execute(ctx context.Context, req ProtocolExecuteReque
 			targeted := false
 			for _, op := range answer.Operations {
 				switch op.Kind {
-				case turnproto.FixKind, turnproto.RemoveKind, turnproto.MoveKind, turnproto.RelogKind:
+				case turnproto.FixKind, turnproto.RemoveKind, turnproto.MoveKind, turnproto.MoveDayKind, turnproto.RelogKind:
 					targeted = true
 				}
 			}
@@ -599,6 +639,9 @@ func (e *ProtocolExecutor) fail(ctx context.Context, t sqlstore.Turn, code strin
 		issues = append(issues, turnproto.Issue{Code: "storage", Message: cause.Error()})
 	}
 	f := ProtocolFailure{Code: code, Issues: issues, Execution: protocolExecution(ctx)}
+	if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok {
+		f.SavedFacts = clock.savedFacts
+	}
 	var failure *CodexFailure
 	if code == "transport" && errors.As(cause, &failure) {
 		f.Code, f.Transport = failure.Class, failure
@@ -746,6 +789,9 @@ func (e *ProtocolExecutor) validationContext(ctx context.Context, b ProtocolCont
 		}
 	}
 	for i := -7; i <= 1; i++ {
+		if _, supplied := v.Dates[dateAdd(v.Today, i)]; !supplied {
+			v.IncompleteDates[dateAdd(v.Today, i)] = true
+		}
 		v.Dates[dateAdd(v.Today, i)] = turnproto.DateContext{Projected: i > 0}
 	}
 	for _, r := range c.Recent.Items {
@@ -872,12 +918,17 @@ func protocolMetricDelta(before, after ItemMetrics) ItemMetrics {
 	return out
 }
 
-func protocolAddAt(w turnproto.When, t ProtocolTurn) (time.Time, error) {
+func protocolAddAt(w turnproto.When, t ProtocolTurn, account bool) (time.Time, error) {
 	loc, err := protocolLoadLocation(t.TZ)
 	if err != nil {
 		return time.Time{}, err
 	}
-	_, at, refusal := resolveDay(&w.Date, w.Time, t.ReceivedAt, loc, t.Date, t.EffectiveAt)
+	day := &w.Date
+	if account && t.Via == "telegram" && w.Date == t.Date && w.Date == accountDate(t.EffectiveAt, loc) {
+		// A queued message keeps its clock when the model keeps its date.
+		day = nil
+	}
+	_, at, refusal := resolveDay(day, w.Time, t.ReceivedAt, loc, t.Date, t.EffectiveAt)
 	if refusal != "" {
 		return time.Time{}, errors.New("protocol: " + refusal)
 	}
@@ -990,7 +1041,11 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 	c := b.Context
 	at := s.o.Now()
 	for _, op := range n.Operations() {
-		if move, ok := op.Payload.(turnproto.Move); ok {
+		move, ok := op.Payload.(turnproto.Move)
+		if day, isDay := op.Payload.(turnproto.MoveDay); isDay {
+			move, ok = turnproto.Move{When: day.When}, true
+		}
+		if ok {
 			found := false
 			for _, d := range c.Days.Items {
 				found = found || d.Date == move.When.Date
@@ -1019,6 +1074,22 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 		}
 	}
 	receipt := ProtocolReceipt{Turn: c.Turn, Schema: "fuel.turn.receipt/1", TurnID: t.ID, ContextID: c.Turn.ContextID, Changes: []ProtocolChange{}, Days: map[string]ProtocolDayTotals{}, Plans: []ProtocolPlanReceipt{}, Spreads: []Spread{}, Ask: []turnproto.Ask{}, Checks: r.Checks}
+	for _, op := range n.Operations() {
+		if day, ok := op.Payload.(turnproto.MoveDay); ok {
+			count := 0
+			for _, step := range r.Steps {
+				if step.OpID == op.OpID && step.Kind == turnproto.MoveKind {
+					count++
+				}
+			}
+			if count == 0 && len(n.Operations()) == 1 {
+				receipt.FixedReply = "Nothing changed."
+			}
+			if count > 0 {
+				receipt.MoveDays = append(receipt.MoveDays, ProtocolMoveDayReceipt{OpID: op.OpID, From: day.From, To: day.When.Date, Count: count})
+			}
+		}
+	}
 	receipt.ReplyMetrics = map[string]goals.Metric{}
 	for _, m := range c.Goals.Metrics {
 		receipt.ReplyMetrics[m.ID] = goals.Metric{ID: m.ID, Label: m.Label, Unit: m.Unit}
@@ -1154,7 +1225,7 @@ func (e *ProtocolExecutor) materialize(ctx context.Context, t sqlstore.Turn, b P
 			localEntry := entry
 			localEntry.Date = ni.Item.When.Date
 			var err error
-			localEntry.EatenAt, err = protocolAddAt(ni.Item.When, c.Turn)
+			localEntry.EatenAt, err = protocolAddAt(ni.Item.When, c.Turn, s.o.AccountID != "")
 			if err != nil {
 				return fail(err)
 			}
@@ -1673,6 +1744,10 @@ func RunProtocolTurn(ctx context.Context, s *Service, req ProtocolTurnRequest) (
 		if photo.ID == "" {
 			return ProtocolTurnResponse{}, ErrProtocolTurnRequest
 		}
+	}
+	if _, ok := TelegramPrincipalFromContext(ctx); ok {
+		// The adapter timestamp carries no new phone offset.
+		req.Request.ClientOffset = nil
 	}
 	e.Transport, e.Effort = req.Transport, req.Effort
 	result, err := e.Execute(ctx, req.Request)

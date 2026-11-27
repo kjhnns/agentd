@@ -21,12 +21,13 @@ type ProtocolExecution struct {
 
 type protocolExecutionKey struct{}
 type protocolExecutionClock struct {
-	profile  string
-	start    time.Time
-	provider time.Duration
-	usage    TransportUsage
-	attempts int
-	raw      []byte
+	savedFacts bool
+	profile    string
+	start      time.Time
+	provider   time.Duration
+	usage      TransportUsage
+	attempts   int
+	raw        []byte
 }
 
 func protocolRecordUsage(ctx context.Context, usage TransportUsage, elapsed time.Duration) {

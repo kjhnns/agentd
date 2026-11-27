@@ -218,7 +218,8 @@ func TestRound30SizeBudgets(t *testing.T) {
 		got, baseline int
 	}{
 		{"food answer", len(answer), 593}, {"empty account context", len(context), 1675},
-		{"long schema", len(a), 18199}, {"compact schema", len(b), 12325},
+		// move_day adds one compact operation to both schemas.
+		{"long schema", len(a), 18779}, {"compact schema", len(b), 12905},
 		{"long instructions", len(ProtocolInstructions), 12236}, {"compact instructions", len(ProtocolOptimizedInstructions), 12252},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

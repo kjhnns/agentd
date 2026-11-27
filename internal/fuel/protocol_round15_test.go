@@ -199,7 +199,7 @@ func TestProtocolRound15DuplicateInputs(t *testing.T) {
 	}
 }
 func TestProtocolRound15AccountOffset(t *testing.T) {
-	for _, tc := range []struct{ name, local, goal, want string }{{"unknown", "", "", "UTC"}, {"east", "2026-10-01T15:30:00+05:30", "", "UTC+05:30"}, {"west", "2026-10-01T06:00:00-04:00", "", "UTC-04:00"}, {"goals win", "2026-10-01T15:30:00+05:30", "Europe/Zurich", "Europe/Zurich"}} {
+	for _, tc := range []struct{ name, local, goal, want string }{{"unknown", "", "", "UTC"}, {"east", "2026-10-01T15:30:00+05:30", "", "UTC+05:30"}, {"west", "2026-10-01T06:00:00-04:00", "", "UTC-04:00"}, {"phone wins", "2026-10-01T15:30:00+05:30", "Europe/Zurich", "UTC+05:30"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			seen := []string{}

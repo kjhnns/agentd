@@ -221,6 +221,7 @@ type ProtocolLeverSettings struct {
 }
 
 type ProtocolGoalsData struct {
+	PhoneCalendar bool
 	LeverSettings *ProtocolLeverSettings
 	Ineligible    bool
 	SafetyFacts   *goals.Facts
@@ -397,7 +398,7 @@ func BuildProtocolContext(ctx context.Context, r ProtocolReaders, req ProtocolCo
 		if issues, _ := goals.Validate(doc); len(issues) != 0 {
 			return out, fmt.Errorf("protocol: invalid goals: %s", issues[0].Message)
 		}
-		if doc.TZ != "" && doc.TZ != req.Turn.TZ {
+		if !gd.PhoneCalendar && doc.TZ != "" && doc.TZ != req.Turn.TZ {
 			return out, errors.New("protocol: goals timezone differs from accepted turn")
 		}
 		doc.SafetyFacts = gd.SafetyFacts
@@ -981,7 +982,15 @@ func (r *ProtocolServiceReader) ProtocolRecent(ctx context.Context) (ProtocolCol
 	if accepted, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
 		loc = accepted
 	}
-	if r.Service.o.Consumer {
+	if r.Service.o.Consumer && r.Service.o.AccountID != "" {
+		if _, ok := ctx.Value(protocolLocationKey{}).(*time.Location); !ok {
+			var err error
+			loc, err = r.Service.accountLocation(ctx)
+			if err != nil {
+				return ProtocolCollection[ProtocolRecent]{}, err
+			}
+		}
+	} else if r.Service.o.Consumer {
 		_, doc, err := consumerGoals(ctx, r.Service.local.db)
 		if err != nil {
 			return ProtocolCollection[ProtocolRecent]{}, err
@@ -1109,7 +1118,7 @@ func (r *ProtocolServiceReader) protocolLegacySnapshot(date string) (Snapshot, e
 
 func (r *ProtocolServiceReader) ProtocolGoals(ctx context.Context, date string) (ProtocolGoalsData, error) {
 	s := r.Service
-	out := ProtocolGoalsData{Inputs: protocolCollection([]ProtocolGoalInput{})}
+	out := ProtocolGoalsData{PhoneCalendar: s.o.Consumer && s.o.AccountID != "", Inputs: protocolCollection([]ProtocolGoalInput{})}
 	if targets, err := r.protocolTargets(); err == nil && targets != nil && targets.V2 != nil {
 		cfg := targets.V2.Levers
 		if cfg.Estimator != nil || cfg.CoffeeDefaultBrew != nil {

@@ -657,7 +657,8 @@ func TestC7ButtonLogProtocolDate(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		for _, tc := range []struct{ name, tz, local, want string }{
 			{"client offset", "", "2026-10-02T00:00:00+14:00", "2026-10-02"},
-			{"goals zone", "Europe/Zurich", "2026-10-02T00:00:00+14:00", "2026-10-01"},
+			{"phone before goals zone", "Europe/Zurich", "2026-10-02T00:00:00+14:00", "2026-10-02"},
+			{"goals fallback", "Europe/Zurich", "", "2026-10-01"},
 			{"saved offset", "", "", "2026-10-02"},
 		} {
 			t.Run(fmt.Sprintf("%s/protocol=%v", tc.name, enabled), func(t *testing.T) {

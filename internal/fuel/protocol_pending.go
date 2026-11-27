@@ -79,8 +79,52 @@ func (e *ProtocolExecutor) pending(ctx context.Context, id string) (*protocolPen
 		if p.ID == id {
 			return &p, nil
 		}
+		// A newer structured question supersedes the previous question.
+		return nil, nil
 	}
 	return nil, nil
+}
+
+// livePending checks the same frozen state for admission and execution.
+// The caller holds the domain write guard and state lock.
+func (e *ProtocolExecutor) livePending(ctx context.Context, id string) (*protocolPendingAction, error) {
+	p, err := e.pending(ctx, id)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	s := e.Service
+	now := s.o.Now()
+	if p.Consumed || now.Before(p.CreatedAt) || !now.Before(p.ExpiresAt) {
+		return nil, nil
+	}
+	goals, err := s.local.db.LocalMeta(ctx, consumerGoalsKey)
+	if err != nil || goals != p.Goals {
+		return nil, err
+	}
+	for _, op := range p.Commit.Operations {
+		if op.Consume != nil {
+			plan, err := s.local.db.GetPlan(ctx, op.Consume.ID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if plan.Version != op.Consume.Version || plan.ConsumedAt != nil {
+				return nil, nil
+			}
+		}
+	}
+	for _, b := range p.Bindings {
+		current, err := e.itemBinding(ctx, b.ID, b.Date)
+		if err != nil {
+			return nil, err
+		}
+		if current.Version != b.Version || current.Epoch != b.Epoch {
+			return nil, nil
+		}
+	}
+	return p, nil
 }
 func (e *ProtocolExecutor) itemBinding(ctx context.Context, id, date string) (protocolItemBinding, error) {
 	rows, err := e.protocolRows(ctx, date)
@@ -93,7 +137,14 @@ func (e *ProtocolExecutor) itemBinding(ctx context.Context, id, date string) (pr
 func protocolNeedsConfirmation(a turnproto.Answer, c turnproto.Context, newest, date string) bool {
 	ids := map[string]bool{}
 	for _, op := range a.Operations {
-		for _, ref := range turnproto.MutationRefs(op) {
+		if day, ok := op.Payload.(turnproto.MoveDay); ok {
+			for _, ref := range day.Except {
+				if ref.Disambiguator != nil && ref.Disambiguator.Kind == "order" {
+					return true
+				}
+			}
+		}
+		for _, ref := range turnproto.MutationRefsInContext(op, c) {
 			it := c.Items[ref.ItemID]
 			ids[it.ID] = true
 			if it.When.Date != date && (newest == "" || it.EntryID != newest) {
@@ -196,11 +247,11 @@ func (e *ProtocolExecutor) finishConfirmation(ctx context.Context, t sqlstore.Tu
 		if req.fixedReply != "" {
 			receipt.FixedReply = req.fixedReply
 		}
-		p, err := e.pending(ctx, confirm.PendingID)
+		p, err := e.livePending(ctx, confirm.PendingID)
 		if err != nil {
 			return err
 		}
-		valid := p != nil && !p.Consumed && !s.o.Now().Before(p.CreatedAt) && s.o.Now().Before(p.ExpiresAt)
+		valid := p != nil
 		if valid && confirm.Accept && len(req.Context.CurrentPhotos) > 0 {
 			for _, change := range p.Receipt.Changes {
 				if change.Kind == turnproto.FixKind {
@@ -211,29 +262,6 @@ func (e *ProtocolExecutor) finishConfirmation(ctx context.Context, t sqlstore.Tu
 					valid = false
 					receipt.FixedReply = "Please send the removal or move request as text without a photo."
 				}
-			}
-		}
-		if valid && confirm.Accept {
-			goals, err := s.local.db.LocalMeta(ctx, consumerGoalsKey)
-			if err != nil {
-				return err
-			}
-			valid = goals == p.Goals
-			for _, op := range p.Commit.Operations {
-				if op.Consume != nil {
-					plan, err := s.local.db.GetPlan(ctx, op.Consume.ID)
-					if err != nil && !errors.Is(err, sql.ErrNoRows) {
-						return err
-					}
-					valid = valid && err == nil && plan.Version == op.Consume.Version && plan.ConsumedAt == nil
-				}
-			}
-			for _, b := range p.Bindings {
-				current, err := e.itemBinding(ctx, b.ID, b.Date)
-				if err != nil {
-					return err
-				}
-				valid = valid && current.Version == b.Version && current.Epoch == b.Epoch
 			}
 		}
 		if valid {
@@ -432,7 +460,7 @@ func protocolRawRefusal(raw []byte, photo bool) string {
 	}
 	ids := map[string]bool{}
 	for _, op := range envelope.Operations {
-		if photo && (op.Kind == "remove" || op.Kind == "move") {
+		if photo && (op.Kind == "remove" || op.Kind == "move" || op.Kind == "move_day") {
 			return "Please send the removal or move request as text without a photo."
 		}
 		if op.Kind == "fix" || op.Kind == "remove" {
@@ -525,7 +553,19 @@ func protocolPendingTotals(rows []Value) ProtocolTotals {
 
 func protocolPendingQuestionText(r ProtocolReceipt) string {
 	parts := []string{}
+	summaries := map[string]ProtocolMoveDayReceipt{}
+	for _, day := range r.MoveDays {
+		summaries[day.OpID] = day
+	}
+	rendered := map[string]bool{}
 	for _, c := range r.Changes {
+		if day, ok := summaries[c.OpID]; ok && c.Kind == turnproto.MoveKind {
+			if !rendered[c.OpID] {
+				parts = append(parts, protocolMoveDayLine(day, true))
+				rendered[c.OpID] = true
+			}
+			continue
+		}
 		switch c.Kind {
 		case turnproto.FixKind:
 			if c.Before == nil || c.After == nil {

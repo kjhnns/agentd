@@ -240,3 +240,8 @@ func TestProtocolLiveWording(t *testing.T) {
 		})
 	}
 }
+
+// The owner supplied this request on 2026-11-27. The model answer is a fixture.
+func TestProtocolLiveWholeDayCorrection(t *testing.T) {
+	testMoveDayReplay(t, "Everything that you logged for today with Pizza was from yesterday actually. So it is today I ate so far only the frango azeitona sandwhich")
+}

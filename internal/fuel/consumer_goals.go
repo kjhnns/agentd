@@ -141,7 +141,7 @@ func (s *Service) consumerPutGoals(r *http.Request, db *sqlstore.Store, raw []by
 	}
 	var result any
 	err = db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
-		date, err := protocolGoalDecisionDate(ctx, tx, doc, at)
+		date, err := s.protocolGoalsDate(ctx, tx, doc, at)
 		if err != nil {
 			return err
 		}
@@ -232,6 +232,13 @@ func (s *Service) consumerToday(ctx context.Context, db consumerMetaReader) (str
 	_, doc, err := consumerGoals(ctx, db)
 	if err != nil {
 		return "", err
+	}
+	if s.o.Consumer && s.o.AccountID != "" {
+		loc, err := consumerCalendarLocation(ctx, db, doc, "")
+		if err != nil {
+			return "", err
+		}
+		return accountDate(s.o.Now(), loc), nil
 	}
 	if doc != nil && doc.TZ != "" {
 		loc, err := time.LoadLocation(doc.TZ)

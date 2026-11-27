@@ -2228,10 +2228,11 @@ func TestC6PendingTelegramReader(t *testing.T) {
 	for _, tc := range []struct {
 		name                           string
 		done, terminal, work, attempts int
-		kind, retry                    string
+		kind, retry, offset            string
 		foreign, want                  bool
 	}{
 		{name: "accepted", kind: "food", want: true},
+		{name: "remembered offset", kind: "food", offset: "-10800", want: true},
 		{name: "running", kind: "food", attempts: 1, want: true},
 		{name: "future retry", kind: "food", retry: "2099-01-01T00:00:00Z", want: true},
 		{name: "done", kind: "food", done: 1},
@@ -2267,6 +2268,9 @@ func TestC6PendingTelegramReader(t *testing.T) {
 			}
 			s, release := f.service(t, f.b.ID)
 			defer release()
+			if tc.offset != "" {
+				f.ownerWrite(t, s, func() error { return s.local.db.SetLocalMeta(context.Background(), "protocol.utc_offset", tc.offset) })
+			}
 			reader := &ProtocolServiceReader{Service: s, PendingTelegram: f.h}
 			out, err := reader.protocolPendingTelegram(context.Background())
 			if err != nil || !out.Complete || out.Unavailable {
@@ -2277,7 +2281,11 @@ func TestC6PendingTelegramReader(t *testing.T) {
 			}
 			if tc.want {
 				item := out.Items[0]
-				if item.Date != "2026-10-02" || item.Text != "rice\ndinner" || item.EntryID != "telegram:job-1" || item.State == "" {
+				wantDate := "2026-10-02"
+				if tc.offset != "" {
+					wantDate = "2026-10-01"
+				}
+				if item.Date != wantDate || item.Text != "rice\ndinner" || item.EntryID != "telegram:job-1" || item.State == "" {
 					t.Fatal(item)
 				}
 			}

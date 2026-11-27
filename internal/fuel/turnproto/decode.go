@@ -109,6 +109,8 @@ func decodePayload(k Kind, b []byte) (any, error) {
 		p = &Remove{}
 	case MoveKind:
 		p = &Move{}
+	case MoveDayKind:
+		p = &MoveDay{}
 	case RelogKind:
 		p = &Relog{}
 	case SaveDishesKind:

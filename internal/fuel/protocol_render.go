@@ -189,7 +189,19 @@ func protocolHasIntakeChanges(r ProtocolReceipt) bool {
 
 func protocolConfirmation(r ProtocolReceipt) string {
 	lines := []string{}
+	summaries := map[string]ProtocolMoveDayReceipt{}
+	for _, day := range r.MoveDays {
+		summaries[day.OpID] = day
+	}
+	rendered := map[string]bool{}
 	for i, c := range r.Changes {
+		if day, ok := summaries[c.OpID]; ok && c.Kind == turnproto.MoveKind {
+			if !rendered[c.OpID] {
+				lines = append(lines, protocolMoveDayLine(day, false))
+				rendered[c.OpID] = true
+			}
+			continue
+		}
 		name := ""
 		if c.After != nil {
 			name = protocolItemLabel(c.After.Item)
@@ -245,6 +257,9 @@ func protocolConfirmation(r ProtocolReceipt) string {
 				line += ", " + protocolNaturalList(parts)
 			}
 			for _, move := range r.Changes[i+1:] {
+				if _, bulk := summaries[move.OpID]; bulk {
+					continue
+				}
 				if move.Kind == turnproto.MoveKind && c.ItemID != "" && (move.PreviousItemID == c.ItemID || move.ItemID == c.ItemID) && move.Date != move.PreviousDate {
 					line += " and moved it to " + protocolDayWords(move.Date, r.Turn.Date)
 					if parts := protocolChangedPlacement(move); len(parts) > 0 {

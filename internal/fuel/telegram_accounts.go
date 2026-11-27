@@ -805,6 +805,15 @@ func (b *TelegramAccountsBot) execute(ctx context.Context, j telegramAcceptedJob
 				requestCtx = WithPrincipal(requestCtx, principal)
 				requestCtx = context.WithValue(requestCtx, accountLeaseKey{}, &requestLease{lease: lease, lifecycle: b.cfg.Lifecycle, principal: principal, kind: "telegram"})
 				requestCtx = context.WithValue(requestCtx, telegramLinkCheckKey{}, func(ctx context.Context) error { return b.checkLink(ctx, p) })
+				if service, ok := svc.(*Service); ok && service.o.Consumer {
+					loc, err := service.protocolRequestLocation(requestCtx, "")
+					if err != nil {
+						accountError(w, err)
+						return
+					}
+					// Keep the account calendar outside the legacy hashed request.
+					requestCtx = context.WithValue(requestCtx, protocolLocationKey{}, loc)
+				}
 				r.Header.Del("Authorization")
 				r = r.WithContext(requestCtx)
 				rec := httptest.NewRecorder()

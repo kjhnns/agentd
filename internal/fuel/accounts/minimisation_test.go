@@ -43,7 +43,7 @@ func scanPrivateValues(t *testing.T, s *Store, forbidden ...string) {
 		switch table {
 		case "telegram_modes", "accounts", "tokens", "link_codes", "telegram_links", "apple_revocations",
 			"usage", "sqlite_sequence", "invites", "admin_requests", "telegram_commands",
-			"telegram_link_versions", "admissions", "telegram_account_users",
+			"telegram_link_versions", "admissions", "confirmation_admissions", "telegram_account_users",
 			"account_lifecycle", "lifecycle_owner", "fuel_admin_imports", "fuel_admissions":
 		default:
 			t.Fatalf("unreviewed table in deletion scan: %s", table)
@@ -127,6 +127,7 @@ func TestMinimisationCleanup(t *testing.T) {
 			testCode(t, s, a.ID, PurposeWeb)
 			execSQL(t, s, "INSERT INTO usage VALUES (?, '2026-11-25', 2, 1)", a.ID)
 			execSQL(t, s, "INSERT INTO admissions VALUES (?, ?, ?, '2026-11-25', ?)", a.ID, sub, email, stamp(testNow))
+			execSQL(t, s, "INSERT INTO confirmation_admissions VALUES (?, ?, ?)", a.ID, sub, email)
 			execSQL(t, s, "INSERT INTO admin_requests(kind, account_id, argument, created_at, done_at) VALUES ('bind_apple', ?, ?, ?, ?)", a.ID, sub, stamp(testNow), stamp(testNow))
 			dir, err := AccountDir(filepath.Dir(s.path), a.ID)
 			if err != nil {

@@ -1693,7 +1693,11 @@ func (s *Service) itemStates(e Entry) []ItemState {
 // snapshotFor computes the snapshot of a date from the cache. Rows and the
 // revision are captured under the cache lock, so they always match.
 func (s *Service) snapshotFor(date string) (Snapshot, error) {
-	in, err := s.snapInputFor(date)
+	return s.snapshotForContext(context.Background(), date)
+}
+
+func (s *Service) snapshotForContext(ctx context.Context, date string) (Snapshot, error) {
+	in, err := s.snapInputForContext(ctx, date)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -1703,12 +1707,16 @@ func (s *Service) snapshotFor(date string) (Snapshot, error) {
 // snapInputFor captures ONE view of the cache for a date: what the snapshot
 // and the week view (section 19) are both computed from.
 func (s *Service) snapInputFor(date string) (snapInput, error) {
+	return s.snapInputForContext(context.Background(), date)
+}
+
+func (s *Service) snapInputForContext(ctx context.Context, date string) (snapInput, error) {
 	t, err := s.loadTargets()
 	if err != nil {
 		return snapInput{}, err
 	}
 	if s.o.Consumer {
-		loc, err := s.accountLocation(context.Background())
+		loc, err := s.accountLocation(ctx)
 		if err != nil {
 			return snapInput{}, err
 		}

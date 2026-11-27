@@ -53,7 +53,8 @@ the app must keep decoding every response of the server.
   Unknown keys are an error (strict decoding).
 - `tz` is an IANA zone name (checked with time.LoadLocation). `eating_window` has `start`
   and `end` as HH:MM with start before end. Both are data for the caller (day boundary and
-  pace); this package only validates them.
+  pace); this package only validates them. For consumer accounts, a stored `tz` is
+  a fallback after the request phone offset and remembered account offset.
 - `profile`: `sex` is `male`, `female` or `other`. `reference_weight_kg` (bounds as
   `weight_kg`) is a fixed mass for `per_kg` targets.
 - `energy.mode`: `fixed` or `baseline_plus_workouts`. `baseline_kcal` is required when the
@@ -333,6 +334,30 @@ from item names. The legacy path keeps its existing behaviour.
   named-item requests retain `remove` and its guards.
   Model replies must work in chat without directing the user to app controls;
   an answering `ask` that directs the user to controls is invalid and needs repair.
+- Both full and compact answers support
+  `{"op_id":"m","kind":"move_day","payload":{"from":"2026-11-27","when":{"date":"2026-11-26","time":null},"except":[{"item_id":"i1","version":"v1","disambiguator":null}]}}`.
+  `from` must be the supplied date for today or yesterday. `except` holds zero to
+  twelve item references from that day. Code moves every visible source item except
+  those references, preserving each stored clock time. The source must be complete
+  in the pinned turn context. Code never selects items arriving later. An absent
+  source day, same-day target, non-null time or invalid exception takes the existing
+  clarification path. An empty selection changes nothing and uses the existing
+  nothing-changed reply. The ordinary `move` operation and its twelve-target limit
+  stay unchanged. `move_day` may exceed that limit; existing confirmation, version,
+  ownership, photo and atomic-commit guards apply. Code renders one sentence with
+  the count and absolute day labels, such as "Moved 31 items from Fri 27 Nov to Thu 26 Nov."
+  Confirmation uses the same absolute labels. C9 undo
+  restores the entire accepted move as one turn.
+  Structured confirmations of moves, fixes and removals reuse the original quota
+  reservation once for a live question in the same account. Admission validates and
+  claims it under the account guard. Request and acceptance or refusal cost one turn
+  total; quota cannot block that response. Expired, superseded, invalidated, answered,
+  unknown and foreign pending ids use ordinary quota. Existing client ids still replay
+  without a charge.
+- Provider class `timeout` replies "That took too long, so nothing was changed. Try again with a smaller request."
+  If the goals turn already saved facts or minor evidence, it replies "That took too long. Your message was saved, but no change was made. Try again with a smaller request."
+  Minor evidence is never rolled back.
+  Classes `rate_limited` and `unavailable` keep "Fuel is busy right now. Nothing was logged. Please try again in a minute."
 - A food has `item`, `kind`, `portion_g`, `volume_ml`, `nutrients`, `custom`,
   `details`, and `l`. An add groups foods sharing `when` and `duplicate` in `foods`.
 - Nutrient columns are kcal, protein_g, carbs_g, fat_g, sat_fat_g, net_carbs_g,
@@ -484,6 +509,15 @@ before and after (no change).
 All routes need a token; scope `read` may call the GET routes. Errors use the existing
 error body. Bodies are JSON. A body over 64 KiB is refused.
 
+For `Consumer` with an `AccountID`, the calendar uses the offset of request
+`local_time`, then remembered `protocol.utc_offset`, then the goals document's `tz`,
+then UTC. The same resolver serves ingress, default dates, validation, day and week
+views, eating-window pace and goals chat. Telegram keeps its legacy UTC `local_time`
+in the hashed request. Its trusted in-process context carries the remembered offset,
+then the goals zone, then UTC as the admitted calendar. The message instant remains
+`EffectiveAt`, including its original clock across a processing midnight. Telegram
+never updates the remembered phone offset. Legacy mode without an `AccountID` keeps its existing goals-zone precedence.
+
 - `GET /fuel/goals` -> `{goals, revision, warnings}`; `goals` is null when none is set;
   `revision` is a hash of the stored document.
 - `PUT /fuel/goals` `{goals, base_revision}`: decoded with `goals.Decode`, validated,
@@ -545,6 +579,11 @@ from another chat, or loads a `fuel.goals/1` document. Food logging never needs 
   is saved or the user sends `/done`). Only a goals turn offers the goals operations to
   the model. Food turns keep their small schema and instructions. A goals turn never logs
   food. Goals turns are stored as turns and do not appear in `/fuel/feed`.
+- Account goals chat uses the C7 calendar fixed at admission through evaluation
+  and snapshot rendering. It never adds a phone zone to a goals document.
+  Proposals retain a valid `tz` explicitly stored through `PUT /fuel/goals`;
+  it serves as the calendar fallback. Legacy mode keeps its zone assignment. The under-18 earliest and latest
+  calendar-year rules are unchanged.
 - The draft: account store metadata `consumer.goal_draft/1` =
   `{facts: {aim, sex, age_years, height_cm, weight_kg, activity, training_minutes_week,
   pace, diet, constraints, notes}, updated_at}`. Every fact is optional. `aim` is one of
@@ -644,6 +683,7 @@ change is visible and reversible, and risky changes need a confirmation that cod
 - Every entry response of a chat turn that changed stored items carries an undo block of type `"undo"` with `turn_id`.
   `POST /fuel/turn/{turn_id}/revert` `{client_id}` (scope `full`) restores every item the
   turn added, changed, moved or removed to its state before the turn, in one transaction.
+  All items expanded by `move_day` belong to that one turn and undo together.
   It answers 409 and changes nothing when an affected item changed afterwards. A turn is
   reverted at most once. A revert cannot be reverted.
   Restored items retain usable row keys and current item versions for button actions and
@@ -688,7 +728,8 @@ change is visible and reversible, and risky changes need a confirmation that cod
   answers with `POST /fuel/log` `{client_id, confirm: {pending_id, accept}}` (no text, no
   photo, no model call): accept commits the stored operation list after a new check of the
   item versions; refuse discards it. A pending action expires after 30 minutes and is used
-  once. In a later text turn the model may only name the pending id; code runs the stored
+  once. A newer structured question supersedes the previous question. In a later text
+  turn the model may only name the pending id; code runs the stored
   list.
 - A confirmation is needed for: a change to an item of another day that is not part of the
   newest entry; a list that changes more than 4 stored items (above 12: refused); a twin

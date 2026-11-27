@@ -164,6 +164,9 @@ func TestGoalsConversation(t *testing.T) {
 	if err := json.Unmarshal(p.Document, &doc); err != nil {
 		t.Fatal(err)
 	}
+	if doc.TZ != "Europe/Zurich" {
+		t.Fatalf("legacy goals zone changed: %q", doc.TZ)
+	}
 	if *doc.Targets[0].Value.Abs != 2280 || len(p.Summary) != 3 {
 		t.Fatal(doc, p.Summary)
 	}
@@ -299,7 +302,7 @@ func TestGoalsGuards(t *testing.T) {
 }
 
 func TestGoalsFoodPrefixFrozen(t *testing.T) {
-	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "a374d70d202b5eab95bf477b43290856c11a9b438ccc1a182e6ebddb60a79dd2"}, {ProtocolOptimizedInstructions, "ec13e632837bee4e9cedd41f48b189f1c3c9175f75c99e5a6fc4284de30c25e9"}} {
+	for _, tc := range []struct{ text, sha string }{{ProtocolInstructions, "be18469a4c93381ef63f129882d356cb572ff4918e19e5f834d99c9f74b23905"}, {ProtocolOptimizedInstructions, "a228c464f537eb38ee3c56a9f3a3be6eac8f6461c35088d1243092f556278d59"}} {
 		if fmt.Sprintf("%x", sha256.Sum256([]byte(tc.text))) != tc.sha {
 			t.Fatal("food prefix instructions changed")
 		}

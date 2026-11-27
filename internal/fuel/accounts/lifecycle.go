@@ -127,11 +127,18 @@ func NewLifecycle(ctx context.Context, s *Store, owner *Owner, drainTimeout time
 	if _, err = tx.ExecContext(ctx, lifecycleSchema); err != nil {
 		return nil, err
 	}
+	if err = migrateConfirmationAdmissions(ctx, tx); err != nil {
+		return nil, err
+	}
 	l := &Lifecycle{store: s, owner: owner, drainTimeout: drainTimeout, pending: accountBarrier{gate: make(chan struct{}, 1)}}
 	if err = tx.QueryRowContext(ctx, "SELECT epoch FROM lifecycle_owner WHERE id = 1").Scan(&l.epoch); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	// Retry the scrub on every startup, including after an interrupted cleanup.
+	if err = truncateWAL(ctx, s.db); err != nil {
 		return nil, err
 	}
 	owner.lifecycle = l

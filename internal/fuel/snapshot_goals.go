@@ -52,13 +52,6 @@ func (s *Service) loadSnapshotGoals(in *snapInput) error {
 		g.workouts[w.RecordDate] = day
 	}
 	in.goals = g
-	// Keep all snapshot date checks on the same account calendar.
-	targets := *in.targets
-	targets.loc, err = accountLocation(doc, targets.loc)
-	if err != nil {
-		return err
-	}
-	in.targets = &targets
 	return nil
 }
 
@@ -135,7 +128,6 @@ func (in *snapInput) goalsResult(date string) goals.Result {
 
 func (in *snapInput) goalsPace(date string) (*Targets, float64, float64) {
 	t := *in.targets
-	t.loc, _ = accountLocation(&in.goals.doc, t.loc)
 	if w := in.goals.doc.EatingWindow; w != nil {
 		t.startMin, _ = parseHHMM(w.Start)
 		t.endMin, _ = parseHHMM(w.End)

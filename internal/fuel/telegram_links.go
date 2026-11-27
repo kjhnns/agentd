@@ -71,19 +71,9 @@ func (a *AccountHandler) ProtocolPendingTelegram(ctx context.Context, accountID 
 	if !ok {
 		return out, accounts.ErrInvalid
 	}
-	loc := time.UTC
-	if targets, err := s.loadTargets(); err != nil {
+	loc, err := s.protocolRequestLocation(ctx, "")
+	if err != nil {
 		return out, err
-	} else {
-		loc = targets.loc
-	}
-	if doc, _, err := s.consumerGoals(ctx); err != nil {
-		return out, err
-	} else if doc != nil && doc.TZ != "" {
-		loc, err = time.LoadLocation(doc.TZ)
-		if err != nil {
-			return out, err
-		}
 	}
 	u := url.URL{Scheme: "file", Path: queuePath}
 	u.RawQuery = "mode=ro"

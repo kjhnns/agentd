@@ -169,7 +169,7 @@ func (e *ProtocolExecutor) rememberGoalEvidence(ctx context.Context, raw []byte,
 
 // Merge only this turn's statements into the latest stored facts.
 func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.Facts, tz string) error {
-	return e.guarded(ctx, func() error {
+	err := e.guarded(ctx, func() error {
 		return e.Service.local.db.ConsumerTransact(ctx, func(tx *sqlstore.ConsumerTransaction) error {
 			safety, err := protocolReadGoalSafety(ctx, tx)
 			if err != nil {
@@ -222,6 +222,12 @@ func (e *ProtocolExecutor) rememberGoalSafety(ctx context.Context, patch goals.F
 			return protocolWriteGoalSafety(ctx, tx, safety)
 		})
 	})
+	if err == nil {
+		if clock, ok := ctx.Value(protocolExecutionKey{}).(*protocolExecutionClock); ok {
+			clock.savedFacts = true
+		}
+	}
+	return err
 }
 
 // protocolEarliestYear is the calendar year of the last time zone on Earth to
@@ -314,7 +320,7 @@ func protocolGoalDecisionDate(ctx context.Context, db consumerMetaReader, doc go
 }
 
 func (s *Service) protocolGoalInput(ctx context.Context, doc goals.Doc, at time.Time) (goals.Input, error) {
-	date, err := protocolGoalDecisionDate(ctx, s.local.db, doc, at)
+	date, err := s.protocolGoalsDate(ctx, s.local.db, doc, at)
 	if err != nil {
 		return goals.Input{}, err
 	}

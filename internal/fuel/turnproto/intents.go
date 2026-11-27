@@ -90,10 +90,11 @@ func buildWriteIntents(n *Normalized, r Result) []WriteIntent {
 					out = append(out, write)
 				}
 			}
-		case Fix, Move, Remove:
+		case Fix, Move, MoveDay, Remove:
 			for _, step := range r.Steps {
 				if step.OpID == o.OpID {
 					write := intent
+					write.Kind = step.Kind
 					write.Mutation = &MutationWrite{ItemID: step.ItemID, Before: *step.Before, After: step.After}
 					if fix, ok := p.(Fix); ok {
 						write.Mutation.Change = &fix.Change

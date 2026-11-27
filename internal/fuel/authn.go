@@ -375,6 +375,13 @@ func AccountOwnerCommit(ctx context.Context, lifecycle *accounts.Lifecycle, id s
 }
 
 type admissionKey struct{}
+
+// Validate a pending action under the admission guard before claiming its reservation.
+type protocolConfirmationAdmissionKey struct{}
+type protocolConfirmationAdmission struct {
+	accountID string
+	validate  func(context.Context) (string, error)
+}
 type admissionIdentity struct{ ClientID, Hash string }
 type quotaReceipt struct {
 	Limits  accounts.Limits
@@ -401,7 +408,13 @@ func (a *AccountHandler) admitOnce(ctx context.Context, id string, photo bool) e
 	if replay, err := a.legacyAdmission(ctx, id, identity); err != nil || replay {
 		return err
 	}
-	result, err := a.store.AdmitWithQuota(ctx, id, identity.ClientID, identity.Hash, photo, limits, day)
+	var result accounts.AdmissionResult
+	var err error
+	if pending, ok := ctx.Value(protocolConfirmationAdmissionKey{}).(protocolConfirmationAdmission); ok && pending.accountID == id {
+		result, err = a.store.AdmitConfirmation(ctx, id, identity.ClientID, identity.Hash, photo, limits, day, pending.validate)
+	} else {
+		result, err = a.store.AdmitWithQuota(ctx, id, identity.ClientID, identity.Hash, photo, limits, day)
+	}
 	if err != nil {
 		return err
 	}

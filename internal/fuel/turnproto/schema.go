@@ -58,7 +58,8 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	}
 	d := map[string]any{}
 	d["id"] = str(128)
-	d["when"] = obj(fields{"date": dateSchema(), "time": nullable(fields{"type": "string", "pattern": `^([01][0-9]|2[0-3]):[0-5][0-9]$`})})
+	d["date"] = dateSchema()
+	d["when"] = obj(fields{"date": ref("date"), "time": nullable(fields{"type": "string", "pattern": `^([01][0-9]|2[0-3]):[0-5][0-9]$`})})
 	d["item_ref"] = obj(fields{"item_id": ref("id"), "version": ref("id"), "disambiguator": nullable(obj(fields{"kind": enum("amount", "time", "order"), "value": str(32), "user_span": fields{"type": "string", "minLength": 0, "maxLength": 200}}))})
 	d["dish_ref"] = obj(fields{"save_op_id": ref("id"), "dish_index": integer(0, 19), "unit_count": fields{"type": "number", "exclusiveMinimum": float64(0)}})
 	d["duplicate"] = obj(fields{"question_id": nullable(str(128))})
@@ -95,9 +96,10 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 		"undo_last":      obj(fields{}),
 		"remove":         obj(fields{"target": ref("item_ref")}),
 		"move":           obj(fields{"targets": array(ref("item_ref"), 1, 12), "when": ref("when")}),
+		"move_day":       obj(fields{"from": ref("date"), "when": ref("when"), "except": array(ref("item_ref"), 0, 12)}),
 		"relog":          obj(fields{"source": ref("relog_source"), "scale": number(0.5, 2), "when": ref("when"), "duplicate": ref("duplicate")}),
 		"save_dishes":    obj(fields{"title": str(60), "photo_indexes": set(integer(0, 3), 1, 4), "dishes": array(ref("dish"), 1, 20)}),
-		"plan":           obj(fields{"label": str(60), "date": dateSchema(), "purpose": enum("meal", "comparison"), "items": array(ref("food"), 1, 12)}),
+		"plan":           obj(fields{"label": str(60), "date": ref("date"), "purpose": enum("meal", "comparison"), "items": array(ref("food"), 1, 12)}),
 		"ask":            obj(fields{"purpose": enum("answer", "clarify", "scope", "identity", "no_food"), "choices": array(ref("choice"), 0, 60), "missing": set(enum("item", "date", "amount", "photo", "source", "plan", "duplicate"), 0, 7)}),
 	}
 	if profile == Minimum {
@@ -113,6 +115,10 @@ func fullSchema(profile Profile, customIDs []string) (map[string]any, error) {
 	for _, kind := range kinds {
 		if kind == string(UndoLastKind) {
 			variants = append(variants, obj(fields{"op_id": ref("id"), "kind": enum(kind)}))
+			continue
+		}
+		if kind == string(MoveDayKind) {
+			variants = append(variants, obj(fields{"op_id": ref("id"), "kind": enum(kind), "payload": payloads[kind]}))
 			continue
 		}
 		d[kind] = payloads[kind]

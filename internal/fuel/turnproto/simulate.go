@@ -113,6 +113,15 @@ func run(n *Normalized, normalize bool) (Result, []Issue) {
 	}
 	for oi, o := range n.operations {
 		c.CurrentOperationID = o.OpID
+		c.dayMoveTargets = nil
+		if p, ok := o.Payload.(MoveDay); ok {
+			refs, err := MoveDayRefs(p, c)
+			if err != nil {
+				return fail(o.OpID, err)
+			}
+			c = dayMoveContext(c, refs)
+			o.Kind, o.Payload = MoveKind, Move{Targets: refs, When: p.When}
+		}
 		switch p := o.Payload.(type) {
 		case Add:
 			if p.Template != nil {

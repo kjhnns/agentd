@@ -97,7 +97,7 @@ func (s *Store) completeCleanup(ctx context.Context, accountID string) error {
 			return err
 		}
 	}
-	for _, table := range []string{"telegram_modes", "tokens", "link_codes", "telegram_links", "telegram_account_users", "usage", "admissions", "admin_requests"} {
+	for _, table := range []string{"telegram_modes", "tokens", "link_codes", "telegram_links", "telegram_account_users", "usage", "confirmation_admissions", "admissions", "admin_requests"} {
 		if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE account_id = ?", accountID); err != nil {
 			return err
 		}

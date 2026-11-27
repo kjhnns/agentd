@@ -28,6 +28,7 @@ const (
 	RemoveKind        Kind = "remove"
 	UndoLastKind      Kind = "undo_last"
 	MoveKind          Kind = "move"
+	MoveDayKind       Kind = "move_day"
 	RelogKind         Kind = "relog"
 	SaveDishesKind    Kind = "save_dishes"
 	PlanKind          Kind = "plan"
@@ -43,7 +44,7 @@ type Answer struct {
 	Reply         json.RawMessage `json:"reply"`
 }
 
-// Payload is a value of Add, Fix, Remove, Move, Relog, SaveDishes, Plan,
+// Payload is a value of Add, Fix, Remove, Move, MoveDay, Relog, SaveDishes, Plan,
 // ProposeGoals or Ask. UndoLastKind has no payload.
 // Decode and Validate check its kind and shape.
 type Operation struct {
@@ -108,6 +109,11 @@ type Remove struct {
 type Move struct {
 	Targets []ItemRef `json:"targets"`
 	When    When      `json:"when"`
+}
+type MoveDay struct {
+	From   string    `json:"from"`
+	When   When      `json:"when"`
+	Except []ItemRef `json:"except"`
 }
 type Relog struct {
 	Source    RelogSource       `json:"source"`
@@ -278,6 +284,7 @@ func (e Issue) Error() string { return e.Path + ": " + e.Code + ": " + e.Message
 // Candidate construction, natural-language evidence and target evaluation
 // belong to the caller. Absent authorization fails closed.
 type Context struct {
+	dayMoveTargets map[string]string
 	// ConfirmationTargets permits simulation only for a code-owned pending action.
 	ConfirmationTargets map[string]string
 	CoffeeDefaultBrew   string

@@ -27,6 +27,12 @@ func accountDate(at time.Time, loc *time.Location) string {
 
 // accountLocation is shared by ingress, default dates and date validation.
 func (s *Service) accountLocation(ctx context.Context) (*time.Location, error) {
+	if s.o.Consumer && s.o.AccountID != "" {
+		if loc, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
+			return loc, nil
+		}
+		return s.protocolRequestLocation(ctx, "")
+	}
 	t, err := s.loadTargets()
 	if err != nil {
 		return nil, err
@@ -38,12 +44,6 @@ func (s *Service) accountLocation(ctx context.Context) (*time.Location, error) {
 	var doc *goals.Doc
 	if s.o.Consumer && s.local != nil {
 		_, doc, err = consumerGoalsDocument(ctx, s.local.db)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if s.o.Consumer && s.o.AccountID != "" && s.local != nil {
-		fallback, err = protocolCalendarFallback(ctx, s.local.db)
 		if err != nil {
 			return nil, err
 		}
@@ -85,39 +85,74 @@ func protocolOffsetZone(offset int) *time.Location {
 	return time.FixedZone(name, seconds)
 }
 func (s *Service) protocolRequestLocation(ctx context.Context, localTime string) (*time.Location, error) {
+	if p, ok := TelegramPrincipalFromContext(ctx); ok && s.o.Consumer && p.AccountID == s.o.AccountID {
+		if loc, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
+			return loc, nil
+		}
+	}
 	if s.o.AccountID == "" {
 		return s.accountLocation(ctx)
 	}
-	fallback, err := protocolCalendarFallback(ctx, s.local.db)
+	if !s.o.Consumer {
+		fallback, err := protocolCalendarFallback(ctx, s.local.db)
+		if err != nil {
+			return nil, err
+		}
+		if localTime != "" {
+			fallback, err = consumerCalendarLocation(ctx, s.local.db, nil, localTime)
+			if err != nil {
+				return nil, err
+			}
+		}
+		doc, _, err := s.consumerGoals(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return accountLocation(doc, fallback)
+	}
+	_, doc, err := consumerGoalsDocument(ctx, s.local.db)
 	if err != nil {
 		return nil, err
 	}
+	return consumerCalendarLocation(ctx, s.local.db, doc, localTime)
+}
+
+// consumerCalendarLocation shares the phone calendar across account readers.
+func consumerCalendarLocation(ctx context.Context, db consumerMetaReader, doc *goals.Doc, localTime string) (*time.Location, error) {
 	if localTime != "" {
 		at, err := time.Parse(time.RFC3339, localTime)
 		if err != nil {
 			return nil, err
 		}
 		_, offset := at.Zone()
-		fallback = protocolOffsetZone(offset)
 		if offset < -12*3600 || offset > 14*3600 {
 			return nil, errf(400, "bad_input", false, "offset must be between -12:00 and +14:00")
 		}
+		return protocolOffsetZone(offset), nil
 	}
-	doc, _, err := s.consumerGoals(ctx)
-	if err != nil {
-		return nil, err
+	loc, err := protocolRememberedLocation(ctx, db)
+	if err != nil || loc != nil {
+		return loc, err
 	}
-	return accountLocation(doc, fallback)
+	return accountLocation(doc, time.UTC)
 }
 
 // protocolCalendarFallback supplies one account calendar fallback for every reader.
 func protocolCalendarFallback(ctx context.Context, db consumerMetaReader) (*time.Location, error) {
+	loc, err := protocolRememberedLocation(ctx, db)
+	if loc == nil && err == nil {
+		loc = time.UTC
+	}
+	return loc, err
+}
+
+func protocolRememberedLocation(ctx context.Context, db consumerMetaReader) (*time.Location, error) {
 	saved, err := db.LocalMeta(ctx, "protocol.utc_offset")
 	if err != nil {
 		return nil, err
 	}
 	if saved == "" {
-		return time.UTC, nil
+		return nil, nil
 	}
 	offset, err := strconv.Atoi(saved)
 	if err != nil || offset < -12*3600 || offset > 14*3600 {
@@ -135,4 +170,32 @@ func (s *Service) protocolRememberOffset(ctx context.Context, offset *int) error
 		return errf(400, "bad_input", false, "offset must be between -12:00 and +14:00")
 	}
 	return s.local.db.SetLocalMeta(ctx, "protocol.utc_offset", strconv.Itoa(*offset))
+}
+
+// protocolGoalsDate keeps legacy proposal calendars and shares the account calendar.
+func (s *Service) protocolGoalsDate(ctx context.Context, db consumerMetaReader, doc goals.Doc, at time.Time) (string, error) {
+	if !s.o.Consumer || s.o.AccountID == "" {
+		return protocolGoalDecisionDate(ctx, db, doc, at)
+	}
+	if loc, ok := ctx.Value(protocolLocationKey{}).(*time.Location); ok {
+		return accountDate(at, loc), nil
+	}
+	_, stored, err := consumerGoalsDocument(ctx, db)
+	if err != nil {
+		return "", err
+	}
+	loc, err := consumerCalendarLocation(ctx, db, stored, "")
+	if err != nil {
+		return "", err
+	}
+	return accountDate(at, loc), nil
+}
+
+// protocolSnapshot uses the admitted calendar during publication and recovery.
+func (s *Service) protocolSnapshot(ctx context.Context, date string, turn ProtocolTurn) (Snapshot, error) {
+	loc, err := protocolLoadLocation(turn.TZ)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return s.snapshotForContext(context.WithValue(ctx, protocolLocationKey{}, loc), date)
 }

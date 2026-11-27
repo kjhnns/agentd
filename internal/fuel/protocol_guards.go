@@ -163,6 +163,8 @@ func protocolGuardAnswer(c turnproto.Context, a turnproto.Answer, issues []turnp
 			refs = []turnproto.ItemRef{p.Target}
 		case turnproto.Move:
 			refs = p.Targets
+		case turnproto.MoveDay:
+			refs = p.Except
 		case turnproto.Relog:
 			refs = []turnproto.ItemRef{{ItemID: p.Source.Key, Version: p.Source.Version}}
 		case turnproto.Ask:

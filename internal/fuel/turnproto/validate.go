@@ -108,7 +108,7 @@ func selected(r ItemRef, c Context, group bool) (Item, error) {
 	if strings.TrimSpace(c.Message) == "" && len(c.PhotoIDs) == 0 {
 		return Item{}, issue("target", "target_guard", "stored items need user text")
 	}
-	if err := checkTwin(it, r.Disambiguator, c); err != nil && c.ConfirmationTargets[it.ID] != it.Version {
+	if err := checkTwin(it, r.Disambiguator, c); err != nil && c.ConfirmationTargets[it.ID] != it.Version && c.dayMoveTargets[it.ID] != it.Version {
 		return Item{}, err
 	}
 	return it, nil
@@ -117,6 +117,7 @@ func validateSequence(n *Normalized, reply json.RawMessage) []Issue {
 	c := n.context
 	seen := map[string]bool{}
 	stages := map[string]int{}
+	ordinaryTargets := map[string]bool{}
 	saves := 0
 	answeringAsks := 0
 	fail := func(op string, e error) []Issue { return []Issue{pathError(op, e)} }
@@ -134,6 +135,7 @@ func validateSequence(n *Normalized, reply json.RawMessage) []Issue {
 	}
 	for _, o := range n.operations {
 		c.CurrentOperationID = o.OpID
+		c.dayMoveTargets = nil
 		if seen[o.OpID] {
 			return fail(o.OpID, issue("op_id", "duplicate", "duplicate operation ID"))
 		}
@@ -151,7 +153,7 @@ func validateSequence(n *Normalized, reply json.RawMessage) []Issue {
 		if c.Mode == "later" && o.Kind != AskKind && o.Kind != SaveDishesKind {
 			return fail(o.OpID, issue("kind", "mode", "later allows save_dishes and ask only"))
 		}
-		if len(c.PhotoIDs) > 0 && (o.Kind == RemoveKind || o.Kind == MoveKind) {
+		if len(c.PhotoIDs) > 0 && (o.Kind == RemoveKind || o.Kind == MoveKind || o.Kind == MoveDayKind) {
 			return fail(o.OpID, issue("photo", "photo_mutation", "Please send the removal or move request as text without a photo."))
 		}
 		refs := []ItemRef{}
@@ -231,6 +233,14 @@ func validateSequence(n *Normalized, reply json.RawMessage) []Issue {
 			if err := validateMoveWhen(p.When, c); err != nil {
 				return fail(o.OpID, err)
 			}
+		case MoveDay:
+			var err error
+			refs, err = MoveDayRefs(p, c)
+			if err != nil {
+				return fail(o.OpID, err)
+			}
+			c = dayMoveContext(c, refs)
+			stage = 2
 		case Remove:
 			refs = []ItemRef{p.Target}
 			stage = 3
@@ -278,10 +288,13 @@ func validateSequence(n *Normalized, reply json.RawMessage) []Issue {
 				return fail(o.OpID, issue("target", "sequence", "only one fix, move and remove, in that order"))
 			}
 			stages[it.ID] = stage
+			if o.Kind != MoveDayKind {
+				ordinaryTargets[it.ID] = true
+			}
 
 		}
 	}
-	if mutationCount(n.operations, c) > 12 || len(stages) > c.Limits.MutationTargets {
+	if mutationCount(n.operations, c) > 12 || len(ordinaryTargets) > c.Limits.MutationTargets {
 		return []Issue{issue("operations", "target_guard", "at most twelve stored items may change; do this in steps")}
 	}
 	if c.Mode == "later" && saves == 0 {

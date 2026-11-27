@@ -209,6 +209,12 @@ func (e *ProtocolExecutor) goalContext(ctx context.Context, req ProtocolExecuteR
 		c.SuspensionReason = goals.EnergySuspendedSentence
 	}
 	c.Draft.Facts.TZ = protocolGoalTZ(req.Context.Turn.TZ)
+	if s.o.AccountID != "" {
+		c.Draft.Facts.TZ = ""
+		if doc != nil {
+			c.Draft.Facts.TZ = doc.TZ
+		}
+	}
 	p, err := s.local.db.LocalMeta(ctx, goalProposalKey)
 	if err != nil {
 		return c, "", "", err
@@ -284,6 +290,7 @@ func (e *ProtocolExecutor) executeGoals(ctx context.Context, req ProtocolExecute
 	if err != nil {
 		return ProtocolResult{}, ErrProtocolTurnRequest
 	}
+	ctx = context.WithValue(ctx, protocolLocationKey{}, loc)
 	req.Context.Turn.TurnID = newID("en_")
 	req.Context.Turn.ContextID = newID("cx_")
 	if req.Context.Turn.ReceivedAt.IsZero() {
@@ -516,7 +523,10 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 		}
 		r.DraftChanged = !reflect.DeepEqual(next, r.Draft.Facts)
 		r.Draft.Facts = next
-		r.Draft.Facts.TZ = protocolGoalTZ(tz)
+		r.Draft.Facts.TZ = c.Draft.Facts.TZ
+		if e.Service.o.AccountID == "" {
+			r.Draft.Facts.TZ = protocolGoalTZ(tz)
+		}
 		if r.DraftChanged {
 			r.Draft.UpdatedAt = e.Service.o.Now()
 		}
@@ -588,6 +598,13 @@ func (e *ProtocolExecutor) checkGoalsAnswer(ctx context.Context, c ProtocolGoals
 				if err != nil {
 					return nil, err
 				}
+				p.Document, err = json.Marshal(doc)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if e.Service.o.AccountID != "" && !pasted {
+				doc.TZ = c.Draft.Facts.TZ
 				p.Document, err = json.Marshal(doc)
 				if err != nil {
 					return nil, err
@@ -837,7 +854,7 @@ func (e *ProtocolExecutor) goalsTurnResponse(ctx context.Context, result Protoco
 		}
 		s.stateMu.Lock()
 		defer s.stateMu.Unlock()
-		snap, err := s.snapshotFor(metadata.Turn.Date)
+		snap, err := s.protocolSnapshot(ctx, metadata.Turn.Date, metadata.Turn)
 		if err != nil {
 			return err
 		}

@@ -268,7 +268,7 @@ func (e *ProtocolExecutor) repairLegacyProtocolReply(ctx context.Context, result
 		return err
 	}
 	s.stateMu.RLock()
-	snap, err := s.snapshotFor(r.Entry.Date)
+	snap, err := s.protocolSnapshot(ctx, r.Entry.Date, r.Turn)
 	var rendered ProtocolRenderedReply
 	if err == nil {
 		rendered, err = RenderProtocolReply(*r, ProtocolReplySnapshot{Snapshot: snap, Items: s.itemStates(r.Entry)})
@@ -376,7 +376,7 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 				return err
 			}
 			r := result.Receipt
-			snap, err := s.snapshotFor(r.Entry.Date)
+			snap, err := s.protocolSnapshot(ctx, r.Entry.Date, r.Turn)
 			if err != nil {
 				return err
 			}
@@ -397,7 +397,7 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 				return err
 			}
 			date := accountDate(metadata.Turn.EffectiveAt, loc)
-			snap, err := s.snapshotFor(date)
+			snap, err := s.protocolSnapshot(ctx, date, metadata.Turn)
 			if err != nil {
 				return err
 			}
@@ -512,16 +512,25 @@ func (e *ProtocolExecutor) projectProtocolFailure(ctx context.Context, out *Prot
 	})
 }
 
-// protocolBusyLine is the fixed reply for a provider that was throttled, slow or unreachable.
+// Provider failures have fixed replies.
 const protocolBusySentence = "Fuel is busy right now. Nothing was logged. Please try again in a minute."
+
+const protocolTimeoutSentence = "That took too long, so nothing was changed. Try again with a smaller request."
 
 func protocolBusyLine(f *ProtocolFailure) string {
 	if f == nil || f.Transport == nil {
 		return ""
 	}
 	switch f.Transport.Class {
-	case "rate_limited", "timeout", "unavailable":
+	case "timeout":
+		if f.SavedFacts {
+			return protocolTimeoutSavedSentence
+		}
+		return protocolTimeoutSentence
+	case "rate_limited", "unavailable":
 		return protocolBusySentence
 	}
 	return ""
 }
+
+const protocolTimeoutSavedSentence = "That took too long. Your message was saved, but no change was made. Try again with a smaller request."
