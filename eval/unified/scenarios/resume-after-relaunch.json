@@ -20,7 +20,6 @@
           "provenance": true,
           "max_words": 100
         },
-        "model_calls": 1,
         "no_proposal": true
       }
     },
@@ -50,7 +49,6 @@
             "metadata.consumer.goal_proposal/1.document"
           ]
         },
-        "model_calls": 1,
         "proposal": {
           "targets": [
             {

@@ -295,6 +295,62 @@ class Inspector:
                 receipt = json.loads(row[0]) if row and row[0] else None
         return {'plans': plans, 'receipt': receipt}
 
+    def repair(self, entry_id, execution):
+        return repair_evidence(self.root, self.account_id, entry_id, execution)
+
+
+def repair_evidence(root, account_id, entry_id, execution):
+    evidence = {'verified': False}
+    if not entry_id or (execution or {}).get('attempts') != 2:
+        return evidence
+    paths = sorted(p for p in Path(root).rglob(entry_id + '*.json')
+                   if account_id in p.parts and p.parent.name == 'protocol-debug')
+    names = {p.name for p in paths}
+    # The executor writes this suffix only in its structural validation loop.
+    evidence['files'] = [{'path': str(p.relative_to(root)), 'sha256': digest(p)} for p in paths]
+    evidence['verified'] = names == {entry_id + '.json', entry_id + '-repair-1.json'}
+    evidence['attempted'] = (evidence['verified'] or
+                             (execution.get('profile') == 'compact/3' and entry_id + '.json' in names))
+    evidence['basis'] = 'protocol_execute.go structural repair debug suffix and receipt attempts'
+    return evidence
+
+
+def judge_turn(record, turn, before, after, fallbacks, seed_state, history):
+    entry = record['entry']
+    artifacts = record.get('artifacts', {})
+    fixed_minor = (turn['expect'].get('reply', {}).get('allow_minor')
+                   and checks.reply_text(entry).strip() == fallbacks.get('minor'))
+    if 'send' in turn and not fixed_minor:
+        checks.require(record['model_calls'] >= 1, 'no model-origin evidence for conversational reply')
+    execution = (artifacts.get('receipt') or {}).get('execution')
+    record['execution'] = execution
+    if execution and turn.get('action') != 'replay':
+        checks.require(execution['attempts'] == record['transport_attempts'], 'receipt and journal attempt counts disagree')
+    checks.require(not record.get('failure_class'), 'model transport failure: ' + str(record.get('failure_class')))
+    if entry.get('status') == 'failed':
+        raise checks.CheckError('terminal status: failed')
+    asks = (artifacts.get('receipt') or {}).get('ask') or []
+    if any(a.get('purpose') == 'no_food' for a in asks):
+        request = record.get('request')
+        checks.require(bool(request and any(m[0] == 'image' for m in request[3])),
+                       'photo-only no_food outcome on a text-only turn')
+    if turn.get('action') == 'isolation':
+        evidence = record['action_evidence']
+        checks.require(evidence['foreign_status'] == evidence['absent_status'] == 404
+                       and evidence['foreign_body'] == evidence['absent_body'], 'cross-account entry disclosed')
+        checks.require(not evidence['peer_day']['items'], 'peer account unexpectedly has food')
+    number_artifacts = dict(artifacts, client_local_time=(record.get('request') or [None, None, {}])[2].get('local_time')
+                            if (record.get('request') or [None, None, None])[2] else None)
+    checks.check(turn['expect'], before, after, entry, record['model_calls'], fallbacks,
+                 seed_state, history, record['http_status'], number_artifacts, record.get('repair'))
+    checks.require(record['transport_attempts'] >= record['model_calls'], 'missing journal call evidence')
+
+
+def expected_failure(record, missing):
+    return (bool(missing) and record.get('failure_stage') == 'assertion'
+            and not record.get('failure_class') and record.get('http_status', 500) < 500
+            and record.get('entry', {}).get('status') != 'failed')
+
 
 def snapshot(api, clock, inspector):
     days = {name: api('GET', '/fuel/day?date=' + date) for name, date in clock.dates.items()}
@@ -481,9 +537,9 @@ class Runner:
                 entry_id = prior['entry']['entry_id']
                 code, result = self.peer.transport.request('GET', '/fuel/entry/' + entry_id)
                 other_code, other = self.peer.transport.request('GET', '/fuel/entry/nonexistent-entry')
-                checks.require(code == other_code == 404 and result == other, 'cross-account entry disclosed')
                 peer_day = self.peer('GET', '/fuel/day?date=' + self.clock.dates['today'])
-                checks.require(not peer_day['items'], 'peer account unexpectedly has food')
+                self.action_evidence = {'foreign_status': code, 'foreign_body': result,
+                                        'absent_status': other_code, 'absent_body': other, 'peer_day': peer_day}
                 return 200, {}, ('GET', '/fuel/entry/[foreign-account]', None, [])
         request = (method, path, body, media)
         self.active_request = request
@@ -497,7 +553,9 @@ class Runner:
 
     def run(self, scenario, skip_unsupported=False):
         result = {'id': scenario['id'], 'category': scenario['category'], 'needs': scenario.get('needs', []),
-                  'scenario_sha256': scenario['_sha256'], 'turns': [], 'outcome': 'pass'}
+                  'scenario_sha256': scenario['_sha256'], 'specification': scenario, 'turns': [], 'outcome': 'pass'}
+        if scenario.get('baseline_note'):
+            result['baseline_note'] = scenario['baseline_note']
         try:
             seed_marker = self.evidence.mark()
             account = self.api('GET', '/fuel/account')
@@ -522,6 +580,7 @@ class Runner:
             before = after = None
             finished = None
             self.active_request, self.active_entry = None, {}
+            self.action_evidence = {}
             marker = self.evidence.mark()
             started = time.monotonic()
             stage = 'snapshot'
@@ -531,7 +590,8 @@ class Runner:
                 started = time.monotonic()
                 code, entry, request = self.perform(turn, before)
                 finished = time.monotonic()
-                record.update(entry=entry, request=request, http_status=code, reply=checks.reply_text(entry))
+                record.update(entry=entry, request=request, http_status=code, reply=checks.reply_text(entry),
+                              action_evidence=self.action_evidence)
                 stage = 'snapshot'
                 after = self.state()
                 artifacts = self.inspector.artifacts(entry.get('entry_id'))
@@ -540,18 +600,13 @@ class Runner:
                 record['end_to_end'] = finished-started
                 record['latency_without_pacing'] = max(0, record['end_to_end']-record['queue_wait'])
                 stage = 'assertion'
-                fixed_minor = (turn['expect'].get('reply', {}).get('allow_minor')
-                               and checks.reply_text(entry).strip() == self.fallbacks.get('minor'))
-                if 'send' in turn and not fixed_minor:
-                    checks.require(record['model_calls'] >= 1, 'no model-origin evidence for conversational reply')
                 execution = (artifacts.get('receipt') or {}).get('execution')
-                record['execution'] = execution
-                if execution and turn.get('action') != 'replay':
-                    checks.require(execution['attempts'] == record['transport_attempts'], 'receipt and journal attempt counts disagree')
-                checks.check(turn['expect'], before, after, entry, record['model_calls'], self.fallbacks,
-                             seed_state, self.history, code)
-                if record['model_calls']:
-                    checks.require(record['transport_attempts'] >= record['model_calls'], 'missing journal call evidence')
+                record['repair'] = (self.inspector.repair(entry.get('entry_id'), execution)
+                                    if hasattr(self.inspector, 'repair') else {'verified': False})
+                record['repaired'] = record['model_calls'] == 2 and record['repair'].get('attempted', record['repair']['verified'])
+                judge_turn(record, turn, before, after, self.fallbacks, seed_state, self.history)
+                if record['repaired']:
+                    record['outcome'] = 'repaired_pass'
             except Exception as error:
                 record.update(outcome='fail', failure_stage=stage, failed_assertion=str(error))
                 if 'entry' not in record:
@@ -566,16 +621,17 @@ class Runner:
                         record['state_error'] = str(state_error)
             record['state_diff'] = {k: {'before': before.get(k), 'after': after.get(k)} for k in after or {}
                                     if before is not None and before.get(k) != after.get(k)}
+            record.update(state_before=before, state_after=after)
             self.history[turn['id']] = record
             result['turns'].append(record)
-            if record['outcome'] != 'pass':
-                expected = (bool(missing) and record['failure_stage'] == 'assertion'
-                            and not record.get('failure_class') and record.get('http_status', 500) < 500
-                            and record.get('entry', {}).get('status') != 'failed')
+            if record['outcome'] not in ('pass', 'repaired_pass'):
+                expected = expected_failure(record, missing)
                 result['outcome'] = 'expected_baseline_failure' if expected else 'fail'
                 for rest in scenario['turns'][len(result['turns']):]:
                     result['turns'].append({'id': rest['id'], 'outcome': 'blocked', 'failed_assertion': 'earlier turn failed'})
                 break
+        if result['outcome'] == 'pass' and any(t.get('repaired') for t in result['turns']):
+            result['outcome'] = 'repaired_pass'
         return result
 
 
@@ -597,10 +653,11 @@ class Evidence:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--fueld', required=True)
+    parser.add_argument('--fueld')
+    parser.add_argument('--rejudge', metavar='RUN_DIR', help='judge stored evidence offline without starting a server')
     parser.add_argument('--scenario-dir', default=str(HERE/'scenarios'))
     parser.add_argument('--scenarios', nargs='+', help='ids, separated by spaces or commas')
-    parser.add_argument('--run-dir', required=True)
+    parser.add_argument('--run-dir')
     parser.add_argument('--port', type=int, default=8896)
     parser.add_argument('--codex-home', default='/home/johannes/.codex-olli')
     parser.add_argument('--codex-bin', default='/home/johannes/.local/bin/codex')
@@ -613,6 +670,12 @@ def main(argv=None):
     parser.add_argument('--skip-unsupported', action='store_true')
     args = parser.parse_args(argv)
     os.umask(0o077)
+    if args.rejudge:
+        from rejudge import rejudge
+        result = rejudge(args.rejudge, args.scenario_dir, args.baseline)
+        print(json.dumps(result['summary']['categories'], indent=2))
+        return 0 if result['summary']['gate']['all_selected_l1'] else 1
+    checks.require(args.fueld and args.run_dir, '--fueld and --run-dir are required for a live run')
     directory = Path(args.run_dir).resolve()
     checks.require(HERE in directory.parents, 'run-dir must be a new directory under eval/unified/')
     checks.require(1024 <= args.port <= 65535 and args.port != 8796, 'invalid or production port')
@@ -676,7 +739,7 @@ def main(argv=None):
             print(scenario['id'] + ': ' + result['outcome'], flush=True)
             from report import write_reports
             write_reports(directory, redactor.clean(report), args.baseline)
-        exit_code = 0 if all(s['outcome'] == 'pass' for s in report['scenarios']) else 1
+        exit_code = 0 if all(s['outcome'] in ('pass', 'repaired_pass') for s in report['scenarios']) else 1
     except (Exception, KeyboardInterrupt) as error:
         report['fatal_error'] = redactor.text(str(error) or type(error).__name__)
     finally:

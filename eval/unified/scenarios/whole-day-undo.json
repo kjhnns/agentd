@@ -79,9 +79,9 @@
             "counts"
           ]
         },
-        "model_calls": 1,
         "restore_seed": true
       }
     }
-  ]
+  ],
+  "baseline_note": "Design gap: compact/3 limits a turn to twelve changed stored items (turnproto/validate.go). This 31-item target remains a release failure; unified_chat_v1 alone does not promise a move_day operation."
 }

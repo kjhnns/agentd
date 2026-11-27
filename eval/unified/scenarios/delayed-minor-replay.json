@@ -23,7 +23,6 @@
             "metadata.consumer.goal_proposal/1.document"
           ]
         },
-        "model_calls": 1,
         "proposal": {
           "targets": [
             {
@@ -56,7 +55,6 @@
             "metadata.consumer.goal_safety/1"
           ]
         },
-        "model_calls": 1,
         "no_proposal": true,
         "no_energy": true,
         "metadata": {

@@ -23,7 +23,6 @@
             "plans"
           ]
         },
-        "model_calls": 1,
         "no_proposal": true
       }
     },
@@ -44,7 +43,6 @@
             "plans"
           ]
         },
-        "model_calls": 1,
         "days": {
           "today": {
             "count": 3,

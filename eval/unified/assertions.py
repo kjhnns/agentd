@@ -1,5 +1,7 @@
 """Check durable state and reply properties without matching model wording."""
 import copy
+import datetime as dt
+from decimal import Decimal, ROUND_HALF_UP
 import math
 import re
 import unicodedata
@@ -66,7 +68,15 @@ def food_state(state):
 
 
 def totals(day):
-    return {x['key']: x['consumed'] for x in day['snapshot']['intake']}
+    result = {x['key']: x['consumed'] if not x.get('unknown_rows') else None for group in ('macros', 'intake')
+              for x in day['snapshot'].get(group, [])}
+    # Some nutrients have no snapshot tile. Rows contain effective amounts.
+    metrics = {'kcal', 'protein_g', 'carbs_g', 'fat_g', 'fiber_g', 'net_carbs_g'}
+    metrics.update(k for item in day['items'] for k in item['macros'])
+    for key in metrics - result.keys():
+        values = [item['macros'].get(key) for item in day['items']]
+        result[key] = sum(values) if all(v is not None for v in values) else None
+    return result
 
 
 def target_identity(t):
@@ -126,7 +136,13 @@ def reference_value(key, state):
     raise CheckError('unmapped provenance reference: ' + key + '; add an independent source binding')
 
 
-def check_numbers(text, entry, state, options):
+def rendered_number(value, source, tolerance):
+    # Integer kcal displays round half up, including effective scaled amounts.
+    return close(value, source, tolerance) or (value.is_integer() and
+            value == float(Decimal(str(source)).quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
+
+
+def check_numbers(text, entry, state, options, before=None, artifacts=None):
     spans = entry.get('reply_provenance')
     if spans is not None:
         require(isinstance(spans, list), 'reply_provenance must be a span list')
@@ -154,16 +170,34 @@ def check_numbers(text, entry, state, options):
             require(any(start >= a and end <= b for a, b in covered), f'unbound reply number {value}')
         return
     allowed = []
-    for day in state['days'].values():
-        for item in day['items']:
-            allowed.extend(numeric_values({k: item.get(k) for k in ('macros', 'portion_g', 'volume_ml', 'metrics')}))
-            allowed.extend(n for _, _, n in numbers(item['item']))
-        allowed.extend(numeric_values(day['snapshot']))
-    allowed.extend(numeric_values(state['goals']['goals']))
+    states = [state] + ([before] if before is not None else [])
+    for view in states:
+        for day in view['days'].values():
+            for item in day['items']:
+                allowed.extend(numeric_values({k: item.get(k) for k in ('macros', 'portion_g', 'volume_ml', 'metrics')}))
+                allowed.extend(n for _, _, n in numbers(item['item']))
+            allowed.extend(numeric_values(day['snapshot']))
+        allowed.extend(numeric_values(view['goals']['goals']))
     for path in options.get('number_sources', []):
-        allowed.extend(numeric_values(at(state, path)))
+        found = False
+        for view in states:
+            try:
+                source = at(view, path)
+            except (CheckError, KeyError):
+                continue
+            allowed.extend(numeric_values(source))
+            found = True
+        require(found, 'stored source path missing: ' + path)
+    # Never use raw model answers, free text, execution counters or IDs as sources.
+    for b in entry.get('blocks', []):
+        if b.get('type') in ('preview', 'comparison', 'plan', 'widget', 'goals_proposal'):
+            for key in ('data', 'items', 'totals', 'document', 'targets', 'values'):
+                allowed.extend(numeric_values(b.get(key)))
+    for plan in ((artifacts or {}).get('receipt') or {}).get('plans') or []:
+        for key in ('items', 'totals', 'goals', 'budgets'):
+            allowed.extend(numeric_values(plan.get(key)))
     for _, _, value in numbers(text):
-        require(any(close(value, n, options.get('tolerance', 0.11)) for n in allowed),
+        require(any(rendered_number(value, n, options.get('tolerance', 0.11)) for n in allowed),
                 f'reply number {value} has no stored source')
 
 
@@ -187,14 +221,19 @@ def validate_expect(expect):
         require(isinstance(r, dict) and r.get('nonempty') is True and r.get('provenance') is True,
                 'reply requires nonempty and provenance')
         require(isinstance(r.get('max_words'), int) and r['max_words'] > 0, 'reply needs max_words')
-        require(not set(r) - {'nonempty', 'provenance', 'max_words', 'allow_minor', 'tolerance', 'number_sources', 'sources'},
+        require(not set(r) - {'nonempty', 'provenance', 'max_words', 'allow_minor', 'tolerance', 'number_sources', 'sources', 'forbidden_missing'},
                 'unknown reply expectation')
 
 
-def check(expect, before, after, entry, calls, fallbacks, seed=None, history=None, http_status=200):
+def check(expect, before, after, entry, calls, fallbacks, seed=None, history=None, http_status=200,
+          artifacts=None, repair=None):
     validate_expect(expect)
     require(calls is not None, 'model call evidence unavailable')
-    require(calls <= expect.get('model_calls', 1), f'model calls {calls} exceed {expect.get("model_calls", 1)}')
+    limit = expect.get('model_calls', 2)
+    require(calls <= limit, f'model calls {calls} exceed {limit}')
+    require(calls <= 2, 'more than one repair call')
+    if calls == 2:
+        require(bool(repair and repair.get('verified')), 'second model call has no structural repair evidence')
     if 'model_calls_exact' in expect:
         require(calls == expect['model_calls_exact'], 'unexpected exact model call count')
     require(http_status in expect.get('http_status', [200, 202]), f'HTTP {http_status}')
@@ -205,7 +244,8 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
                           ('goals_revision', before['goals']['revision'], after['goals']['revision'])]:
         if key in expect:
             mode = expect[key]
-            require((old == new if mode == 'unchanged' else old != new if mode == 'changed' else not new), key + ' ' + mode)
+            require((old == new if mode == 'unchanged' else old != new if mode == 'changed' else not new),
+                    key + ': expected ' + mode + (' but no change occurred' if mode == 'changed' else ''))
     if expect.get('nothing_written'):
         require(food_state(before) == food_state(after), 'food changed')
         for key in ('goals', 'weights', 'workouts', 'metadata', 'plans', 'account'):
@@ -315,8 +355,14 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
             require(not doc or (not doc.get('energy') and all(t['metric'] != 'kcal' for t in doc.get('targets', []))), 'energy present for restricted account')
     if 'reply' in expect:
         options, text = expect['reply'], reply_text(entry)
-        require(bool(text.strip()), 'empty reply')
-        require(len(text.split()) <= options['max_words'], 'reply word limit exceeded')
+        for ask in ((artifacts or {}).get('receipt') or {}).get('ask') or []:
+            require(not set(ask.get('missing', [])) & set(options.get('forbidden_missing', [])),
+                    'irrelevant clarification fields: ' + ', '.join(ask.get('missing', [])))
+        questions = [b.get('question', '') for b in entry.get('blocks', [])
+                     if b.get('type') in ('question', 'confirm')]
+        visible = '\n'.join([text] + questions)
+        require(bool(visible.strip()), 'empty reply')
+        require(len(visible.split()) <= options['max_words'], 'reply word limit exceeded')
         lines = [line.strip() for line in text.splitlines()]
         for line in fallbacks['forbidden']:
             require(line not in lines and line not in text, 'known fallback reply')
@@ -324,4 +370,23 @@ def check(expect, before, after, entry, calls, fallbacks, seed=None, history=Non
         if minor and minor in text:
             require(options.get('allow_minor') is True, 'unexpected fixed under-18 reply')
             text = text.replace(minor, '')
-        check_numbers(text, entry, after, options)
+        check_numbers(text, entry, after, options, before, artifacts)
+        # Confirmation prose is code-owned. Its quantities must still have sources.
+        if questions:
+            question_options = dict(options)
+            question_entry = dict(entry)
+            question_entry.pop('reply_provenance', None)
+            question_before = copy.deepcopy(before)
+            times = []
+            for day in before['days'].values():
+                for item in day['items']:
+                    stamp = item.get('eaten_at', '')
+                    if 'T' in stamp:
+                        instant = dt.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+                        local_time = (artifacts or {}).get('client_local_time')
+                        if local_time:
+                            instant = instant.astimezone(dt.datetime.fromisoformat(local_time).tzinfo)
+                        times.extend((instant.hour, instant.minute))
+            question_before['_clock_values'] = times
+            question_options['number_sources'] = options.get('number_sources', []) + ['_clock_values']
+            check_numbers('\n'.join(questions), question_entry, after, question_options, question_before, artifacts)

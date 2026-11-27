@@ -18,6 +18,7 @@ import assertions as checks
 import report
 import run
 import seeds
+import rejudge
 
 HERE = Path(__file__).resolve().parent
 FIX = json.loads((HERE/'fixtures/responses.json').read_text())
@@ -39,7 +40,7 @@ class FakeClock:
 def state():
     empty = copy.deepcopy(FIX['day'])
     empty['items'] = []
-    for metric in empty['snapshot']['intake']:
+    for metric in empty['snapshot']['macros'] + empty['snapshot']['intake']:
         metric['consumed'] = 0
     return {'days': {'today': copy.deepcopy(FIX['day']), 'yesterday': empty},
             'goals': copy.deepcopy(FIX['goals']), 'account': copy.deepcopy(FIX['account']),
@@ -73,11 +74,11 @@ class FakeTransport:
             if path == '/fuel/goals': return 200, copy.deepcopy(self.goals)
             if path.startswith('/fuel/day'):
                 day = copy.deepcopy(self.day)
-                for metric in day['snapshot']['intake']:
+                for metric in day['snapshot']['macros'] + day['snapshot']['intake']:
                     metric['consumed'] = sum(i['macros'].get(metric['key'], 0) or 0 for i in day['items'])
                 if '2026-11-27' not in path:
                     day['items'] = []
-                    for metric in day['snapshot']['intake']: metric['consumed'] = 0
+                    for metric in day['snapshot']['macros'] + day['snapshot']['intake']: metric['consumed'] = 0
                 return 200, day
             if path.startswith('/fuel/weights'): return 200, {'weights': []}
             if path.startswith('/fuel/workouts'): return 200, {'workouts': []}
@@ -129,6 +130,191 @@ class Tests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=HERE, prefix='.selftest-')
         self.addCleanup(temp.cleanup)
         return Path(temp.name)
+
+    def test_macros_intake_and_effective_row_totals(self):
+        day = copy.deepcopy(FIX['day'])
+        self.assertEqual(checks.totals(day)['kcal'], 150)
+        self.assertEqual(checks.totals(day)['fluids_ml'], 0)
+        self.assertEqual(checks.totals(day)['fat_g'], .5)
+        self.assertIsNone(checks.totals(day)['fiber_g'])
+        day['snapshot']['macros'].append({'key': 'fiber_g', 'consumed': 0, 'unknown_rows': 1})
+        self.assertIsNone(checks.totals(day)['fiber_g'])
+        day['items'][0]['macros']['kcal'] = 133.5
+        next(m for m in day['snapshot']['macros'] if m['key'] == 'kcal')['consumed'] = 133.5
+        self.assertEqual(checks.totals(day)['kcal'], 133.5)
+        view = state()
+        view['days']['today'] = day
+        expect = {'days': {'today': {'totals': {'kcal': 133.5}}}}
+        checks.check(expect, view, view, {}, 0, {'forbidden': []})
+        day['items'][0]['macros']['kcal'] = 100
+        with self.assertRaisesRegex(checks.CheckError, 'item sum'):
+            checks.check(expect, view, view, {}, 0, {'forbidden': []})
+
+    def test_numbers_use_before_and_after_but_not_arbitrary_text(self):
+        before, after = state(), state()
+        before['days']['today']['items'][0]['portion_g'] = 291
+        checks.check_numbers('291 g to 250 g', {}, after, {}, before)
+        with self.assertRaisesRegex(checks.CheckError, 'no stored source'):
+            checks.check_numbers('292 g', {}, after, {}, before)
+        artifacts = {'receipt': {'stored_answer': {'reply': {'number': 987}},
+                                 'execution': {'output_tokens': 987}}}
+        with self.assertRaises(checks.CheckError):
+            checks.check_numbers('987 kcal', {'blocks': [{'type': 'text', 'text': '987 kcal'}]}, after, {}, before, artifacts)
+
+    def test_structured_preview_and_frozen_receipt_numbers(self):
+        current = state()
+        for entry, artifacts in [({'blocks': [{'type': 'comparison', 'data': {'kcal': 690}}]}, {}),
+                                  ({}, {'receipt': {'plans': [{'totals': {'values': {'kcal': 690}}}]}})]:
+            checks.check_numbers('690 kcal', entry, current, {}, artifacts=artifacts)
+            with self.assertRaises(checks.CheckError):
+                checks.check_numbers('691 kcal', entry, current, {}, artifacts=artifacts)
+        with self.assertRaises(checks.CheckError):
+            checks.check_numbers('690 kcal', {}, current, {}, artifacts={'receipt': {'plans': [{'assumption': '690 kcal'}]}})
+
+    def test_integer_display_rounding_and_strict_provenance(self):
+        current = state()
+        current['days']['today']['items'][0]['macros']['kcal'] = 133.5
+        checks.check_numbers('134 kcal', {}, current, {})
+        for bad in ('133 kcal', '135 kcal', '134.3 kcal'):
+            with self.assertRaises(checks.CheckError): checks.check_numbers(bad, {}, current, {})
+        entry = {'reply_provenance': [{'start': 0, 'end': 3, 'reference': 'today.total.kcal',
+                  'raw_value': 150, 'unit': 'kcal', 'formatter_version': '1', 'source_revision': 'a'}]}
+        with self.assertRaises(checks.CheckError):
+            checks.check_numbers('134 kcal', entry, current, {}, current,
+                                 {'receipt': {'plans': [{'totals': {'kcal': 134}}]}})
+
+    def test_question_blocks_and_local_clock_are_not_empty(self):
+        view = state()
+        expect = {'nothing_written': True, 'reply': {'nonempty': True, 'provenance': True, 'max_words': 20}}
+        for kind in ('confirm', 'question'):
+            entry = {'blocks': [{'type': kind, 'question': 'Remove Skyr (250 g) logged at 09:00?',
+                                'accept_label': 'Yes', 'refuse_label': 'No'}]}
+            checks.check(expect, view, view, entry, 1, {'forbidden': []},
+                         artifacts={'client_local_time': '2026-11-27T10:00:00-03:00'})
+            entry['blocks'][0]['question'] = 'Remove 999 g?'
+            with self.assertRaises(checks.CheckError): checks.check(expect, view, view, entry, 1, {'forbidden': []})
+        with self.assertRaisesRegex(checks.CheckError, 'empty reply'):
+            checks.check(expect, view, view, {'blocks': [{'type': 'confirm'}]}, 1, {'forbidden': []})
+        expect['reply']['max_words'] = 1
+        with self.assertRaisesRegex(checks.CheckError, 'word limit'):
+            checks.check(expect, view, view, {'blocks': [{'type': 'question', 'question': 'Which one?'}]}, 1, {'forbidden': []})
+
+    def test_one_structural_repair_default_and_explicit_cost_limits(self):
+        view, expect = state(), {'nothing_written': True}
+        checks.check(expect, view, view, {}, 2, {'forbidden': []}, repair={'verified': True})
+        with self.assertRaisesRegex(checks.CheckError, 'structural repair evidence'):
+            checks.check(expect, view, view, {}, 2, {'forbidden': []})
+        for limit, calls in ((0, 1), (1, 2), (3, 3)):
+            with self.assertRaises(checks.CheckError):
+                checks.check(dict(expect, model_calls=limit), view, view, {}, calls, {'forbidden': []}, repair={'verified': True})
+
+    def test_repair_debug_evidence_is_bound_to_account_and_entry(self):
+        root = self.temp()
+        directory = root/'accounts'/'account-a'/'protocol-debug'
+        directory.mkdir(parents=True)
+        (directory/'entry.json').write_text('{}')
+        execution = {'attempts': 2, 'profile': 'compact/3'}
+        proof = run.repair_evidence(root, 'account-a', 'entry', execution)
+        self.assertFalse(proof['verified'])
+        self.assertTrue(proof['attempted'])
+        (directory/'entry-repair-1.json').write_text('{}')
+        self.assertTrue(run.repair_evidence(root, 'account-a', 'entry', execution)['verified'])
+        self.assertFalse(run.repair_evidence(root, 'other', 'entry', execution)['verified'])
+        (directory/'entry-repair-2.json').write_text('{}')
+        self.assertFalse(run.repair_evidence(root, 'account-a', 'entry', execution)['verified'])
+
+    def test_no_food_requires_a_photo_and_irrelevant_goal_clarification(self):
+        view = state()
+        turn = {'send': {'text': 'Test'}, 'expect': {'nothing_written': True}}
+        record = {'entry': {}, 'artifacts': {'receipt': {'ask': [{'purpose': 'no_food'}]}},
+                  'model_calls': 1, 'transport_attempts': 1, 'http_status': 200,
+                  'request': ['POST', '/fuel/log', {'text': 'Test'}, []]}
+        with self.assertRaisesRegex(checks.CheckError, 'text-only'):
+            run.judge_turn(record, turn, view, view, {'forbidden': []}, view, {})
+        record['request'][3] = [('image', 'menu')]
+        run.judge_turn(record, turn, view, view, {'forbidden': []}, view, {})
+        expect = {'nothing_written': True, 'reply': {'nonempty': True, 'provenance': True,
+                  'max_words': 20, 'forbidden_missing': ['plan']}}
+        with self.assertRaisesRegex(checks.CheckError, 'irrelevant clarification'):
+            checks.check(expect, view, view, {'blocks': [{'type': 'text', 'text': 'Which plan?'}]}, 1,
+                         {'forbidden': []}, artifacts={'receipt': {'ask': [{'missing': ['plan']}]}})
+
+    def test_reconstruct_uses_immediate_before_not_seed(self):
+        seed = state()
+        changed = copy.deepcopy(seed)
+        changed['days']['today']['items'][0]['portion_g'] = 333
+        first = {'state_diff': {'days': {'before': seed['days'], 'after': changed['days']}}}
+        before, after = rejudge.reconstruct(first, seed)
+        next_before, next_after = rejudge.reconstruct({'state_diff': {}}, after)
+        self.assertEqual(next_before, changed)
+        self.assertEqual(next_after, changed)
+        self.assertEqual(before, seed)
+        with self.assertRaises(rejudge.MissingEvidence): rejudge.reconstruct({}, seed)
+        with self.assertRaises(rejudge.MissingEvidence): rejudge.reconstruct({'state_error': 'timeout'}, seed)
+
+    def test_category_repaired_pass_supported_denominator_and_rates(self):
+        data = {'manifest': {}, 'scenarios': []}
+        for status, needs, repaired in [('pass', [], False), ('repaired_pass', [], True),
+                                         ('expected_baseline_failure', ['unified_chat_v1'], True),
+                                         ('incomplete', [], False)]:
+            data['scenarios'].append({'id': status, 'category': 'food', 'needs': needs, 'outcome': status,
+                                      'turns': [{'id': 't', 'outcome': status, 'model_calls': 2 if repaired else 1,
+                                                 'repaired': repaired}]})
+        summary = report.summarize(data)
+        category = summary['categories']['food']
+        self.assertEqual(category['pass_rate'], 2/3)
+        self.assertEqual(category['repair_rate'], .5)
+        self.assertEqual(category['repaired_pass'], 1)
+        self.assertFalse(summary['gate']['all_selected_l1'])
+
+    def test_rejudge_offline_preserves_originals_and_marks_unrun_steps(self):
+        directory = self.temp()
+        specs = directory/'scenarios'
+        specs.mkdir()
+        spec = {'version': 1, 'id': 'offline', 'category': 'food', 'seed': 'empty', 'utc_offset': '+00:00',
+                'turns': [{'id': 'ask', 'send': {'text': 'Test'}, 'expect': {'nothing_written': True,
+                           'reply': {'nonempty': True, 'provenance': True, 'max_words': 20}}},
+                          {'id': 'later', 'action': 'read_state', 'expect': {'nothing_written': True, 'model_calls': 0}}]}
+        (specs/'offline.json').write_text(json.dumps(spec))
+        runner = self.make_runner(FakeTransport())
+        loaded = run.load_scenarios(specs)[0]
+        recorded = runner.run(loaded)
+        self.assertEqual(recorded['outcome'], 'pass')
+        self.assertIn('state_before', recorded['turns'][0])
+        recorded['turns'][0].update(outcome='fail', failed_assertion='old erroneous judgment')
+        recorded['turns'][1] = {'id': 'later', 'outcome': 'blocked'}
+        data = {'version': 1, 'manifest': {'fallbacks': run.load_fallbacks()}, 'scenarios': [recorded]}
+        source = directory/'report.json'
+        source.write_text(json.dumps(data))
+        original = source.read_bytes()
+        (directory/'report.html').write_text('original')
+        with mock.patch.object(run.subprocess, 'Popen', side_effect=AssertionError('process forbidden')), \
+             mock.patch.object(run.Transport, 'request', side_effect=AssertionError('HTTP forbidden')):
+            result = rejudge.rejudge(directory, specs)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual((directory/'report.html').read_text(), 'original')
+        self.assertEqual(result['scenarios'][0]['outcome'], 'incomplete')
+        self.assertEqual(result['scenarios'][0]['turns'][0]['outcome'], 'pass')
+        self.assertTrue((directory/'report.rejudged.html').exists())
+        self.assertIn('never executed', result['rejudgment']['missing_evidence'][0])
+
+    def test_live_isolation_stores_and_rechecks_peer_reads(self):
+        transport = FakeTransport()
+        runner = self.make_runner(transport)
+        runner.peer = run.API(FakeTransport())
+        runner.history['log'] = {'entry': {'entry_id': 'foreign'}}
+        turn = {'id': 'isolation', 'action': 'isolation', 'from': 'log',
+                'expect': {'nothing_written': True, 'model_calls': 0}}
+        current = state()
+        code, entry, request = runner.perform(turn, current)
+        record = {'entry': entry, 'request': request, 'http_status': code, 'model_calls': 0,
+                  'transport_attempts': 0, 'artifacts': {}, 'action_evidence': runner.action_evidence}
+        run.judge_turn(record, turn, current, current, {'forbidden': []}, current, {})
+        self.assertEqual(record['action_evidence']['foreign_status'], 404)
+        self.assertIn('peer_day', record['action_evidence'])
+        record['action_evidence']['foreign_status'] = 200
+        with self.assertRaisesRegex(checks.CheckError, 'cross-account'):
+            run.judge_turn(record, turn, current, current, {'forbidden': []}, current, {})
 
     def test_load_and_owner_order(self):
         scenarios = run.load_scenarios(HERE/'scenarios')

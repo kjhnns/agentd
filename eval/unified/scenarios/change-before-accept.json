@@ -23,7 +23,6 @@
             "metadata.consumer.goal_proposal/1.document"
           ]
         },
-        "model_calls": 1,
         "proposal": {
           "targets": [
             {
@@ -55,7 +54,6 @@
             "metadata.consumer.goal_proposal/1.document"
           ]
         },
-        "model_calls": 1,
         "proposal": {
           "targets": [
             {

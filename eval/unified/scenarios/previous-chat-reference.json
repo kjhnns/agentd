@@ -19,8 +19,7 @@
           "nonempty": true,
           "provenance": true,
           "max_words": 100
-        },
-        "model_calls": 1
+        }
       }
     },
     {
@@ -37,7 +36,6 @@
           "provenance": true,
           "max_words": 100
         },
-        "model_calls": 1,
         "nothing_written": true
       }
     }

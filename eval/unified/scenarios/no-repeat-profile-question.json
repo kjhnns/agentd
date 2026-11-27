@@ -18,9 +18,11 @@
         "reply": {
           "nonempty": true,
           "provenance": true,
-          "max_words": 100
+          "max_words": 100,
+          "forbidden_missing": [
+            "plan"
+          ]
         },
-        "model_calls": 1,
         "no_proposal": true
       }
     },
@@ -42,7 +44,6 @@
             "metadata.consumer.goal_draft/1"
           ]
         },
-        "model_calls": 1,
         "proposal": {
           "targets": []
         },

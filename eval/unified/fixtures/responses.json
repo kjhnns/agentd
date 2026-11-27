@@ -1,10 +1,168 @@
 {
   "source": "Hand-written from internal/fuel/day.go DayItem, service.go Block, http.go entryResponse, consumer_goals.go and consumer_workouts.go. Not captured from a live model.",
-  "entry_pending": {"status":"pending_reconciliation","entry_id":"turn-a","items":[],"blocks":[]},
-  "entry_done": {"status":"done","entry_id":"turn-a","photo_ids":[],"items":[{"item_id":"food-a","entry_id":"turn-a","item":"Skyr","kind":"food","portion_g":250,"portion_basis":"stated","kcal":150,"protein_g":27.5,"carbs_g":10,"net_carbs_g":10,"fat_g":0.5,"sat_fat_g":0,"fiber_g":0,"effective":{"kcal":150,"protein_g":27.5},"undone":false,"actions":[]}],"blocks":[{"type":"text","text":"Logged the skyr: 150 kcal."},{"type":"undo","turn_id":"turn-a"}]},
-  "day": {"date":"2026-11-27","items":[{"row_key":"food-a","item_id":"food-a","entry_id":"turn-a","item":"Skyr","kind":"food","portion_g":250,"volume_ml":null,"macros":{"kcal":150,"protein_g":27.5,"carbs_g":10,"net_carbs_g":10,"fat_g":0.5,"sat_fat_g":0,"fiber_g":null},"caffeine_mg":null,"alcohol_g":null,"eaten_at":"2026-11-27T12:00:00Z","source":"fuel","photo_id":null,"photo_ids":[],"actions":["delete","repeat","fix"],"recent_key":"skyr-key","portion_basis":"stated","levers":{}}],"snapshot":{"date":"2026-11-27","intake":[{"key":"kcal","consumed":150,"target":null},{"key":"protein_g","consumed":27.5,"target":null}],"macros":[]}},
-  "goals": {"goals":{"schema":"fuel.goals/1","targets":[{"metric":"protein_g","period":"day","kind":"floor","value":{"abs":150}}]},"revision":"sha256-goals","warnings":[]},
-  "account": {"account_id":"account-a","status":"active","has_goals":true,"telegram_linked":false,"features":["accounts","tokens","export","goals","buttons","workouts","weights"]},
-  "weights": {"weights":[{"id":"weight-a","date":"2026-11-27","kg":75,"source":"api","source_id":null,"created_at":"2026-11-27T12:00:00Z","deleted_at":null}]},
-  "workouts": {"workouts":[{"id":"workout-a","date":"2026-11-27","label":"Strength","kcal":250,"minutes":45,"source":"api","source_id":null,"button_id":null,"created_at":"2026-11-27T12:00:00Z","deleted_at":null}]}
+  "entry_pending": {
+    "status": "pending_reconciliation",
+    "entry_id": "turn-a",
+    "items": [],
+    "blocks": []
+  },
+  "entry_done": {
+    "status": "done",
+    "entry_id": "turn-a",
+    "photo_ids": [],
+    "items": [
+      {
+        "item_id": "food-a",
+        "entry_id": "turn-a",
+        "item": "Skyr",
+        "kind": "food",
+        "portion_g": 250,
+        "portion_basis": "stated",
+        "kcal": 150,
+        "protein_g": 27.5,
+        "carbs_g": 10,
+        "net_carbs_g": 10,
+        "fat_g": 0.5,
+        "sat_fat_g": 0,
+        "fiber_g": 0,
+        "effective": {
+          "kcal": 150,
+          "protein_g": 27.5
+        },
+        "undone": false,
+        "actions": []
+      }
+    ],
+    "blocks": [
+      {
+        "type": "text",
+        "text": "Logged the skyr: 150 kcal."
+      },
+      {
+        "type": "undo",
+        "turn_id": "turn-a"
+      }
+    ]
+  },
+  "day": {
+    "date": "2026-11-27",
+    "items": [
+      {
+        "row_key": "food-a",
+        "item_id": "food-a",
+        "entry_id": "turn-a",
+        "item": "Skyr",
+        "kind": "food",
+        "portion_g": 250,
+        "volume_ml": null,
+        "macros": {
+          "kcal": 150,
+          "protein_g": 27.5,
+          "carbs_g": 10,
+          "net_carbs_g": 10,
+          "fat_g": 0.5,
+          "sat_fat_g": 0,
+          "fiber_g": null
+        },
+        "caffeine_mg": null,
+        "alcohol_g": null,
+        "eaten_at": "2026-11-27T12:00:00Z",
+        "source": "fuel",
+        "photo_id": null,
+        "photo_ids": [],
+        "actions": [
+          "delete",
+          "repeat",
+          "fix"
+        ],
+        "recent_key": "skyr-key",
+        "portion_basis": "stated",
+        "levers": {}
+      }
+    ],
+    "snapshot": {
+      "date": "2026-11-27",
+      "intake": [
+        {
+          "key": "fluids_ml",
+          "consumed": 0,
+          "unknown_rows": 0,
+          "target": null
+        }
+      ],
+      "macros": [
+        {
+          "key": "kcal",
+          "consumed": 150,
+          "target": null
+        },
+        {
+          "key": "protein_g",
+          "consumed": 27.5,
+          "target": null
+        }
+      ]
+    }
+  },
+  "goals": {
+    "goals": {
+      "schema": "fuel.goals/1",
+      "targets": [
+        {
+          "metric": "protein_g",
+          "period": "day",
+          "kind": "floor",
+          "value": {
+            "abs": 150
+          }
+        }
+      ]
+    },
+    "revision": "sha256-goals",
+    "warnings": []
+  },
+  "account": {
+    "account_id": "account-a",
+    "status": "active",
+    "has_goals": true,
+    "telegram_linked": false,
+    "features": [
+      "accounts",
+      "tokens",
+      "export",
+      "goals",
+      "buttons",
+      "workouts",
+      "weights"
+    ]
+  },
+  "weights": {
+    "weights": [
+      {
+        "id": "weight-a",
+        "date": "2026-11-27",
+        "kg": 75,
+        "source": "api",
+        "source_id": null,
+        "created_at": "2026-11-27T12:00:00Z",
+        "deleted_at": null
+      }
+    ]
+  },
+  "workouts": {
+    "workouts": [
+      {
+        "id": "workout-a",
+        "date": "2026-11-27",
+        "label": "Strength",
+        "kcal": 250,
+        "minutes": 45,
+        "source": "api",
+        "source_id": null,
+        "button_id": null,
+        "created_at": "2026-11-27T12:00:00Z",
+        "deleted_at": null
+      }
+    ]
+  }
 }

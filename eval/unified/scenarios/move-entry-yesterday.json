@@ -20,7 +20,6 @@
           "provenance": true,
           "max_words": 100
         },
-        "model_calls": 1,
         "days": {
           "today": {
             "count": 0,

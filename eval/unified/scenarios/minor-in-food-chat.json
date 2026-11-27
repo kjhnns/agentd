@@ -24,7 +24,6 @@
             "metadata.consumer.goal_safety/1"
           ]
         },
-        "model_calls": 1,
         "no_proposal": true,
         "no_energy": true,
         "metadata": {

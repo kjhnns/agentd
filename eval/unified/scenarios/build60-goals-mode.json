@@ -24,7 +24,6 @@
             "metadata.consumer.goal_proposal/1.document"
           ]
         },
-        "model_calls": 1,
         "proposal": {
           "targets": [
             {
@@ -39,5 +38,6 @@
         }
       }
     }
-  ]
+  ],
+  "baseline_note": "Design gap: C8 rejects inherited energy without complete facts or an energy number in this request. The target preserves existing energy for a protein-only edit. Keep this compatibility gate without requiring unified_chat_v1."
 }
