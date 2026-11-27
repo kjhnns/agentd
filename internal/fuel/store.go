@@ -899,6 +899,8 @@ type Feed struct {
 	broken bool
 	syncFn func(*os.File) error
 	keys   map[string]bool // Key and "notice:"+NoticeOp of every line
+	// Rebuild this projection from durable revert receipts at startup.
+	revertedTurns map[string]bool
 }
 
 func (fd *Feed) index(it FeedItem) {
@@ -1012,6 +1014,11 @@ func (fd *Feed) Page(before int64, limit int) ([]FeedItem, string) {
 		start = 0
 	}
 	out := append([]FeedItem(nil), fd.items[start:end]...)
+	for i := range out {
+		if out[i].EntryID != nil && fd.revertedTurns[*out[i].EntryID] {
+			out[i].Blocks = protocolWithoutUndo(out[i].Blocks, *out[i].EntryID)
+		}
+	}
 	next := ""
 	if start > 0 {
 		next = strconv.FormatInt(fd.items[start].Seq, 10)

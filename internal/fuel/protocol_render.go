@@ -166,7 +166,7 @@ func RenderProtocolReply(receipt ProtocolReceipt, current ProtocolReplySnapshot)
 		}
 		blocks = append(blocks, textBlock(line))
 	}
-	if protocolHasIntakeChanges(receipt) && receipt.RevertedTurnID == "" {
+	if protocolHasIntakeChanges(receipt) && receipt.RevertedTurnID == "" && !current.Reverted {
 		blocks = append(blocks, Block{Type: "undo", TurnID: receipt.TurnID})
 	}
 	photos := append([]string{}, receipt.Entry.PhotoIDs...)

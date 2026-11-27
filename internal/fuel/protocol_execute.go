@@ -3,6 +3,7 @@ package fuel
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,8 @@ type ProtocolExecutor struct {
 	Transport Transport
 	Guard     ProtocolCommitGuard
 	Effort    string
+	// revertCommit overrides COMMIT for fault injection.
+	revertCommit func(context.Context, *sql.Conn) error
 }
 
 type ProtocolExecuteRequest struct {

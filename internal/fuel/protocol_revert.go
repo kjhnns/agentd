@@ -1,6 +1,7 @@
 package fuel
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -138,6 +139,7 @@ func (e *ProtocolExecutor) revertTurn(ctx context.Context, id, clientID string, 
 				return err
 			}
 			result = ProtocolResult{TurnID: priorID, State: sqlstore.TurnCommitted, Replay: true, Receipt: &receipt, ReceiptJSON: raw}
+			s.protocolMarkTurnReverted(receipt.RevertedTurnID)
 			return nil
 		}
 		if admitted != nil {
@@ -293,17 +295,56 @@ func (e *ProtocolExecutor) revertTurn(ctx context.Context, id, clientID string, 
 		if _, err := conn.ExecContext(ctx, `INSERT INTO store_metadata(key,value) VALUES('last_write',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, at+":"+turnID); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-			return err
+		if e.revertCommit != nil {
+			err = e.revertCommit(ctx, conn)
+		} else {
+			_, err = conn.ExecContext(ctx, "COMMIT")
+		}
+		if err != nil {
+			// Read through another connection so uncommitted rows cannot confirm success.
+			// Keep the guards while reconciling a lost commit acknowledgement.
+			var committed []byte
+			readErr := db.QueryRowContext(context.WithoutCancel(ctx), "SELECT outcome FROM turn_receipts WHERE turn_id=?", turnID).Scan(&committed)
+			if readErr != nil || !bytes.Equal(committed, raw) {
+				return errors.Join(err, readErr)
+			}
 		}
 		result = ProtocolResult{TurnID: turnID, State: sqlstore.TurnCommitted, Receipt: &receipt, ReceiptJSON: raw}
 		s.journal.mu.Lock()
 		s.journal.apply(journal)
 		protocolRevertJournal(s.journal, old)
 		s.journal.mu.Unlock()
-		return s.cache.refreshLocalLocked(ctx, receipt.Entry.Date)
+		s.protocolMarkTurnReverted(id)
+		return s.cache.refreshLocalLocked(context.WithoutCancel(ctx), receipt.Entry.Date)
 	})
 	return result, err
+}
+
+func (s *Service) protocolMarkTurnReverted(id string) {
+	s.feed.mu.Lock()
+	defer s.feed.mu.Unlock()
+	if s.feed.revertedTurns == nil {
+		s.feed.revertedTurns = map[string]bool{}
+	}
+	s.feed.revertedTurns[id] = true
+}
+
+// protocolTurnReverted reads the commit-maintained projection under its lock.
+func (s *Service) protocolTurnReverted(id string) bool {
+	s.feed.mu.Lock()
+	defer s.feed.mu.Unlock()
+	return s.feed.revertedTurns[id]
+}
+
+// protocolWithoutUndo removes a current offer without changing stored blocks.
+func protocolWithoutUndo(blocks []Block, turnID string) []Block {
+	current := make([]Block, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Type != "undo" || block.TurnID != turnID {
+			current = append(current, block)
+		}
+	}
+	return current
 }
 
 // protocolRevertJournal projects row tombstones into the item operation index.

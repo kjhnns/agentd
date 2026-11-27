@@ -226,12 +226,14 @@ func (e *ProtocolExecutor) RebuildProtocolMemory(ctx context.Context) error {
 	s.journal.itemOps, s.journal.fractions, s.journal.spreads = js.itemOps, js.fractions, js.spreads
 	s.journal.doneByDay, s.journal.idents, s.journal.pairUndo = js.doneByDay, js.idents, js.pairUndo
 	s.feed.items, s.feed.keys = []FeedItem{}, map[string]bool{}
+	s.feed.revertedTurns = map[string]bool{}
 	s.idem.recs = map[string]*idemRec{}
 	for _, event := range events {
 		e.publishProtocolEvent(event)
 	}
 	for _, receipt := range reverted {
 		protocolRevertJournal(s.journal, receipt)
+		s.feed.revertedTurns[receipt.TurnID] = true
 	}
 	unlock()
 	return s.cache.refreshLocalLocked(ctx, s.today(ctx))
@@ -271,7 +273,7 @@ func (e *ProtocolExecutor) repairLegacyProtocolReply(ctx context.Context, result
 	snap, err := s.protocolSnapshot(ctx, r.Entry.Date, r.Turn)
 	var rendered ProtocolRenderedReply
 	if err == nil {
-		rendered, err = RenderProtocolReply(*r, ProtocolReplySnapshot{Snapshot: snap, Items: s.itemStates(r.Entry)})
+		rendered, err = RenderProtocolReply(*r, ProtocolReplySnapshot{Snapshot: snap, Items: s.itemStates(r.Entry), Reverted: s.protocolTurnReverted(r.TurnID)})
 	}
 	s.stateMu.RUnlock()
 	if err != nil {
@@ -338,6 +340,9 @@ func PollProtocolTurn(ctx context.Context, s *Service, id string) (ProtocolTurnR
 			return err
 		}
 		out.Entry.Snapshot, out.Entry.Items = snap, s.itemStates(entry)
+		if s.protocolTurnReverted(id) {
+			out.Entry.Blocks = protocolWithoutUndo(out.Entry.Blocks, id)
+		}
 		return nil
 	})
 	return out, err
@@ -380,7 +385,7 @@ func (e *ProtocolExecutor) protocolTurnResponse(ctx context.Context, result Prot
 			if err != nil {
 				return err
 			}
-			rendered, err := RenderProtocolReply(*r, ProtocolReplySnapshot{Snapshot: snap, Items: s.itemStates(r.Entry)})
+			rendered, err := RenderProtocolReply(*r, ProtocolReplySnapshot{Snapshot: snap, Items: s.itemStates(r.Entry), Reverted: s.protocolTurnReverted(r.TurnID)})
 			if err != nil {
 				return err
 			}

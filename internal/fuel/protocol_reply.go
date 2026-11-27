@@ -15,6 +15,7 @@ import (
 
 // ProtocolReplySnapshot is one account-scoped view captured after commit.
 // Items holds current legacy cards, including associations and correction state.
+// Reverted reports whether a later receipt reverted this turn.
 // Foods and Plans supply optional references absent from the receipt.
 // Weeks uses context week keys. Metrics includes retained custom definitions.
 // The caller supplies request predicates and prior advice from trusted context.
@@ -22,6 +23,7 @@ import (
 type ProtocolReplySnapshot struct {
 	Snapshot                Snapshot
 	Items                   []ItemState
+	Reverted                bool
 	Foods                   map[string]turnproto.Food
 	Plans                   []ProtocolPlanReceipt
 	Weeks                   map[string]ProtocolDayTotals
