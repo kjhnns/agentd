@@ -57,6 +57,7 @@ TOKEN='YOUR_TOKEN'</code></pre>
 </section>
 <section><h2>Repeat buttons</h2>
 <h3>GET /fuel/buttons</h3><p>Read pinned and suggested foods, plus workout buttons. limit defaults to 12 and may be at most 40. Empty response:</p>
+<p>Optional q searches slot item names and stored labels for every food used in the last 400 days: every whitespace-separated word must match a substring after lowercasing both sides. It is trimmed, allows at most 60 Unicode code points (otherwise 400 bad_input), and leaves the response unchanged when empty. Search returns matching pins and up to limit suggested matches, with scored slots in their usual ranking followed by zero-score slots by newest use descending and key ascending; workouts stay unchanged.</p>
 <pre><code>curl "$BASE/fuel/buttons?limit=12" -H "Authorization: Bearer $TOKEN"</code></pre>
 <pre><code data-example="buttons-response">{"pinned":[],"suggested":[],"workouts":[]}</code></pre>
 <h3>PUT /fuel/buttons/{key}</h3><p>Use a URL-encoded key from the list to pin, hide, relabel or scale a button. Null clears a preference. This request pins it first:</p>

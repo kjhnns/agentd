@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kjhnns/agentd/internal/fuel/sqlstore"
 )
@@ -43,10 +44,24 @@ func consumerWorkoutButton(b sqlstore.WorkoutButton) consumerWorkoutButtonView {
 	return consumerWorkoutButtonView{ID: b.ID, Label: b.Label, Kcal: b.Kcal, Minutes: b.Minutes, CreatedAt: b.CreatedAt}
 }
 
+func buttonMatchesQuery(item, label, q string) bool {
+	item, label = strings.ToLower(item), strings.ToLower(label)
+	for _, word := range strings.Fields(strings.ToLower(q)) {
+		if !strings.Contains(item, word) && !strings.Contains(label, word) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) consumerGetButtons(r *http.Request, db *sqlstore.Store, _ []byte) (any, error) {
 	limit, err := consumerLimit(r, "limit", 12, 40)
 	if err != nil {
 		return nil, err
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if utf8.RuneCountInString(q) > 60 {
+		return nil, errf(400, "bad_input", false, "q must be at most 60 characters")
 	}
 	uses, err := s.consumerButtonUses(r, db)
 	if err != nil {
@@ -66,7 +81,23 @@ func (s *Service) consumerGetButtons(r *http.Request, db *sqlstore.Store, _ []by
 		prefs = append(prefs, ButtonPreference{Key: p.Key, PinRank: p.PinRank, Hidden: p.Hidden, Label: p.Label, Scale: p.Scale})
 	}
 	pinned, suggested := []consumerButtonView{}, []consumerButtonView{}
-	for _, b := range RankButtons(uses, prefs, s.o.Now(), limit) {
+	var ranked []RankedButton
+	var searchLabels map[string]string
+	if q != "" {
+		ranked = rankSearchButtons(uses, prefs, s.o.Now())
+		searchLabels = make(map[string]string, len(prefs))
+		for _, p := range prefs {
+			if p.Label != nil {
+				searchLabels[p.Key] = *p.Label
+			}
+		}
+	} else {
+		ranked = RankButtons(uses, prefs, s.o.Now(), limit)
+	}
+	for _, b := range ranked {
+		if q != "" && (!buttonMatchesQuery(b.Item, searchLabels[b.Key], q) || (b.PinRank == nil && len(suggested) >= limit)) {
+			continue
+		}
 		view := consumerButtonView{Key: b.Key, Item: b.Item, Kind: b.Kind, Label: b.Label,
 			PortionG: b.PortionG, VolumeML: b.VolumeML, Scale: b.Scale, Kcal: b.Kcal, ProteinG: b.ProteinG,
 			Pinned: b.Pinned, PinRank: b.PinRank, Score: b.Score}

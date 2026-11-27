@@ -78,6 +78,16 @@ func newerButtonUse(a, b ButtonUse) bool {
 // Otherwise the smallest preference key wins. Final ties use the slot key.
 // Preferences have unique keys. Nonpositive limits return an empty list.
 func RankButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time, limit int) []RankedButton {
+	return rankButtons(uses, prefs, now, limit, false)
+}
+
+// rankSearchButtons includes zero-score slots and returns all candidates.
+// The caller supplies uses from the 400-day window.
+func rankSearchButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time) []RankedButton {
+	return rankButtons(uses, prefs, now, len(uses)+len(prefs), true)
+}
+
+func rankButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time, limit int, includeZeroScore bool) []RankedButton {
 	out := []RankedButton{}
 	if limit <= 0 {
 		return out
@@ -166,7 +176,7 @@ func RankButtons(uses []ButtonUse, prefs []ButtonPreference, now time.Time, limi
 				selected = &p
 			}
 		}
-		if hidden || (s.score == 0 && (selected == nil || selected.PinRank == nil)) {
+		if hidden || (!includeZeroScore && s.score == 0 && (selected == nil || selected.PinRank == nil)) {
 			continue
 		}
 		b := RankedButton{Key: s.newest.Key, Item: s.newest.Item, Kind: s.newest.Kind, Label: s.newest.Item, LastUsedAt: s.newest.At, Score: s.score, source: s.newest.source}

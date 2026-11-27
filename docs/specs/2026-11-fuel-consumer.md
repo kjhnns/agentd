@@ -511,6 +511,11 @@ error body. Bodies are JSON. A body over 64 KiB is refused.
   preferences, plus the workout buttons. `PUT /fuel/buttons/{key}` `{pin_rank, hidden,
   label, scale}` (each optional; null clears). `POST /fuel/workout-buttons` `{label, kcal,
   minutes}` -> the button; `DELETE /fuel/workout-buttons/{id}`.
+  Optional `q` is trimmed; empty or absent `q` preserves the existing response.
+  More than 60 Unicode code points after trimming returns 400 `bad_input`.
+  Every whitespace-separated word must occur in the slot item name or stored label, using `strings.ToLower` on both sides.
+  Search covers every food slot used in the last 400 days, including zero-score slots, before limiting suggested matches to `limit`; matching pins do not consume that limit.
+  Suggested matches keep the scored ranking first, then zero-score slots by newest use descending and key ascending; the response shape, workouts, families and portions stay unchanged.
 - `POST /fuel/workouts` `{client_id, date, label, kcal, minutes, button_id, source,
   source_id}` (date defaults to today in the account zone; idempotent by `client_id`, and
   by `source` plus `source_id` when given) -> the workout. `GET /fuel/workouts?date=`,
