@@ -38,6 +38,7 @@ type SessionObs struct {
 	StartedAt  time.Time
 	Title      string // custom title, else the first prompt
 	TitleIsSet bool   // Title is a custom title (a rename wins over everything)
+	Socket     string // the session's messaging socket (for replies)
 }
 
 // Observe folds one scan into the feed. When the scan was complete, rows of
@@ -54,6 +55,9 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 			continue
 		}
 		seen[o.SessionID] = true
+		if o.Socket != "" {
+			f.sockets[o.SessionID] = o.Socket
+		}
 		r := f.rows[o.SessionID]
 		if r == nil {
 			r = &FeedSession{ID: o.SessionID, StartedAt: o.StartedAt, State: FeedDone, UpdatedAt: o.StatusAt}
@@ -124,6 +128,7 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 	for _, r := range f.rows {
 		if complete && !seen[r.ID] && r.Live {
 			r.Live = false
+			delete(f.sockets, r.ID)
 			changed = true
 		}
 		if complete && !seen[r.ID] && r.State != FeedEnded && r.BridgeID != "" {
@@ -194,6 +199,7 @@ type sessionFile struct {
 	StatusUpdatedAt json.Number `json:"statusUpdatedAt"`
 	UpdatedAt       json.Number `json:"updatedAt"`
 	BridgeSessionID string      `json:"bridgeSessionId"`
+	MessagingSocket string      `json:"messagingSocketPath"`
 }
 
 func msTime(n json.Number) time.Time {
@@ -258,6 +264,9 @@ func (s *Scanner) Scan() (out []SessionObs, complete bool) {
 			SessionID: sf.SessionID, BridgeID: sf.BridgeSessionID, Host: s.Host, Cwd: sf.Cwd,
 			Busy: sf.Status == "busy", Background: children[pid], StatusAt: statusAt,
 			StartedAt: msTime(sf.StartedAt),
+		}
+		if strings.HasPrefix(sf.MessagingSocket, "/") {
+			o.Socket = sf.MessagingSocket
 		}
 		o.Title, o.TitleIsSet = s.title(sf.SessionID)
 		out = append(out, o)

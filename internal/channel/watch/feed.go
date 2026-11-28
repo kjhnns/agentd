@@ -87,6 +87,10 @@ type FeedSession struct {
 	// Live: the scanner saw the session's process in its last complete
 	// scan. A live session is never pruned, however old its last change.
 	Live bool `json:"live,omitempty"`
+	// The last reply from the app (feed_reply.go): "sending", "sent" or
+	// "failed: ...", and when.
+	ReplyStatus string    `json:"reply_status,omitempty"`
+	ReplyAt     time.Time `json:"reply_at,omitempty"`
 }
 
 // FeedEvent is what the hook posts. Fields are the hook's own input, trimmed.
@@ -112,11 +116,16 @@ type Feed struct {
 	now    func() time.Time
 	notify func(FeedSession)
 	dirty  bool // the last save failed; the next call retries it
+	// sockets maps a live session to its Claude Code messaging socket (from
+	// the scanner); never written to disk or sent to a client.
+	sockets map[string]string
+	relay   Relay
+	limits  relayLimits
 }
 
 // OpenFeed loads the feed file (a missing file is an empty feed).
 func OpenFeed(path string) (*Feed, error) {
-	f := &Feed{path: path, rows: map[string]*FeedSession{}, wake: make(chan struct{}),
+	f := &Feed{path: path, rows: map[string]*FeedSession{}, wake: make(chan struct{}), sockets: map[string]string{},
 		now: func() time.Time { return time.Now().UTC() }}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

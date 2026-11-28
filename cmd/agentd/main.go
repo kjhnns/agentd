@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		os.Exit(checkConfig(os.Args[2:], os.Stdout, os.Stderr, true))
+	case "relay-guard":
+		os.Exit(watch.RelayGuard(os.Stdin, os.Stdout))
 	case "check-config":
 		os.Exit(checkConfig(os.Args[2:], os.Stdout, os.Stderr, false))
 	case "chat":
@@ -639,6 +642,16 @@ func serve(args []string) {
 							log.Printf("agentd: feed notice to telegram failed: %v", err)
 						}
 					})
+				}
+				if bin, err := exec.LookPath("claude"); err == nil {
+					self, serr := os.Executable()
+					if serr != nil {
+						log.Printf("agentd: agent feed replies off: %v", serr)
+					} else {
+						feed.WithRelay(watch.ClaudeRelay(bin, self+" relay-guard", "haiku"))
+					}
+				} else {
+					log.Printf("agentd: agent feed replies off: no claude binary in PATH")
 				}
 				if home, err := os.UserHomeDir(); err == nil {
 					host, _ := os.Hostname()

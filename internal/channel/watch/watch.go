@@ -280,6 +280,7 @@ func (a *Adapter) Handler() http.Handler {
 	mux.HandleFunc("/watch/feed", a.handleFeed)
 	mux.HandleFunc("/watch/feed/seen", a.handleFeedMark(false))
 	mux.HandleFunc("/watch/feed/hide", a.handleFeedMark(true))
+	mux.HandleFunc("/watch/feed/reply", a.handleFeedReply)
 	gated := a.auth(mux)
 
 	// The UI route runs BEFORE the gate: it owns the sign-in flow (it turns a
@@ -1060,6 +1061,9 @@ func (a *Adapter) features() []string {
 	f := []string{"conversations"}
 	if a.feed != nil {
 		f = append(f, "feed")
+		if a.feed.relay != nil {
+			f = append(f, "feed_reply")
+		}
 	}
 	return f
 }
