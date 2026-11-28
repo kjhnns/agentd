@@ -2,6 +2,7 @@ package watch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -206,7 +207,7 @@ func TestFeedWaitWakes(t *testing.T) {
 		_ = f.Apply(FeedEvent{Event: "prompt", SessionID: "s", Prompt: "x"})
 	}()
 	start := time.Now()
-	f.Wait(t.Context(), seq, 5*time.Second)
+	f.Wait(context.Background(), seq, 5*time.Second)
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("wait did not wake on a change")
 	}

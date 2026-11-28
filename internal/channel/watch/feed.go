@@ -77,6 +77,13 @@ type FeedSession struct {
 	// event that arrives late is dropped, so a delayed "activity" can never
 	// undo a "stop" or a "permission".
 	LastTS int64 `json:"last_ts,omitempty"`
+	// From the scanner (feed_scan.go): the claude.ai session id (the app
+	// opens claude.ai/code/<id>), the number of background processes, and
+	// where the title came from.
+	BridgeID      string `json:"bridge_id,omitempty"`
+	Background    int    `json:"background,omitempty"`
+	CustomTitle   bool   `json:"custom_title,omitempty"`
+	TitleFromScan bool   `json:"title_from_scan,omitempty"`
 }
 
 // FeedEvent is what the hook posts. Fields are the hook's own input, trimmed.
@@ -287,7 +294,7 @@ func (f *Feed) Snapshot() ([]FeedSession, int64) {
 			continue // a session that never got a prompt is not interesting
 		}
 		c := *r
-		c.Quiet = c.State == FeedWorking && now.Sub(c.UpdatedAt) > feedQuietAfter
+		c.Quiet = c.State == FeedWorking && c.Background == 0 && now.Sub(c.UpdatedAt) > feedQuietAfter
 		out = append(out, c)
 	}
 	rank := map[string]int{FeedNeeds: 0, FeedWorking: 1, FeedDone: 2, FeedEnded: 3}

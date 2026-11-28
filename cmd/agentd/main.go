@@ -640,7 +640,11 @@ func serve(args []string) {
 						}
 					})
 				}
-				log.Printf("agentd: agent feed on (/watch/feed, notify=%v)", c.FeedNotify)
+				if home, err := os.UserHomeDir(); err == nil {
+					host, _ := os.Hostname()
+					go feed.RunScanner(ctx, watch.NewScanner(home, host), 10*time.Second)
+				}
+				log.Printf("agentd: agent feed on (/watch/feed, notify=%v, scanner every 10s)", c.FeedNotify)
 			}
 		}
 		srv.MountPublic("/watch/", wch.Handler())
