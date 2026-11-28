@@ -624,6 +624,25 @@ func serve(args []string) {
 		if err := wch.WithArtifacts(filepath.Join(cfg.Server.StateDir, "watch-artifacts"), wsRoot); err != nil {
 			log.Printf("agentd: watch artifacts disabled (%v); continuing an earlier conversation will fail with a notice", err)
 		}
+		if ft := config.ResolveToken(c.FeedToken); ft != "" {
+			feed, err := watch.OpenFeed(filepath.Join(cfg.Server.StateDir, "agent-feed.json"))
+			if err != nil {
+				log.Printf("agentd: agent feed: %v; feed off", err)
+			} else {
+				wch.WithFeed(feed, ft)
+				if c.FeedNotify && tg != nil && len(tgAllow) > 0 {
+					chat := tgAllow[0]
+					feed.OnTransition(func(s watch.FeedSession) {
+						mctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+						defer cancel()
+						if _, err := tg.Send(mctx, channel.OutboundMsg{ChatID: chat, Text: watch.FeedNotice(s)}); err != nil {
+							log.Printf("agentd: feed notice to telegram failed: %v", err)
+						}
+					})
+				}
+				log.Printf("agentd: agent feed on (/watch/feed, notify=%v)", c.FeedNotify)
+			}
+		}
 		srv.MountPublic("/watch/", wch.Handler())
 		hub.Register(wch)
 		log.Printf("agentd: watch channel started (routes /watch/*, shared_session=%v, mirror=%v, conversations=on)", shared, c.Mirror)

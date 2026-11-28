@@ -61,6 +61,9 @@ type Adapter struct {
 	codexUsage *usageReader
 	// artifactDir is where conversation artifacts are exported (R4).
 	artifactDir string
+	// feed is the agent session feed (feed.go); feedToken gates its hook.
+	feed      *Feed
+	feedToken string
 }
 
 // New builds a watch adapter gated by its own bearer token (NOT the API
@@ -274,6 +277,9 @@ func (a *Adapter) Handler() http.Handler {
 	mux.HandleFunc("/watch/transcribe", a.handleTranscribe)
 	mux.HandleFunc("/watch/conversations", a.handleConversations)
 	mux.HandleFunc("/watch/conversations/", a.handleConversation)
+	mux.HandleFunc("/watch/feed", a.handleFeed)
+	mux.HandleFunc("/watch/feed/seen", a.handleFeedMark(false))
+	mux.HandleFunc("/watch/feed/hide", a.handleFeedMark(true))
 	gated := a.auth(mux)
 
 	// The UI route runs BEFORE the gate: it owns the sign-in flow (it turns a
@@ -281,6 +287,8 @@ func (a *Adapter) Handler() http.Handler {
 	// of a bare 401 a browser cannot act on).
 	outer := http.NewServeMux()
 	outer.HandleFunc("/watch/ui", a.handleUI)
+	// The feed hook has its own token and is not a watch client.
+	outer.HandleFunc("/watch/feed/events", a.handleFeedEvent)
 	outer.Handle("/watch/", gated)
 	return outer
 }
@@ -433,7 +441,7 @@ func (a *Adapter) handlePing(w http.ResponseWriter, r *http.Request) {
 		"max_files": maxPostFiles,
 		// features: what a new app may use. "conversations" = side
 		// conversations, conv/scope reads, /watch/conversations (R4).
-		"features": []string{"conversations"},
+		"features": a.features(),
 		// pending_all counts side conversations too (operators, the app).
 		"pending_all": a.store.Pending(),
 	})
@@ -1046,3 +1054,12 @@ func joinText(a, b string) string {
 
 var _ channel.Adapter = (*Adapter)(nil)
 var _ notify.Sink = (*Adapter)(nil)
+
+// features lists what this server offers a client.
+func (a *Adapter) features() []string {
+	f := []string{"conversations"}
+	if a.feed != nil {
+		f = append(f, "feed")
+	}
+	return f
+}

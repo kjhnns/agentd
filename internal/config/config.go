@@ -81,6 +81,12 @@ type Channel struct {
 	// Mirror (watch channel) echoes every wrist transcript and reply into the
 	// Telegram chat, so the phone keeps the record and pushes replies.
 	Mirror bool `conf:"mirror"`
+	// FeedToken (watch channel) turns on the agent session feed: the token the
+	// Claude Code hook posts session events with (literal or "env:VAR").
+	FeedToken string `conf:"feed_token"`
+	// FeedNotify (watch channel) sends a Telegram line when a feed session
+	// needs Joe or is done.
+	FeedNotify bool `conf:"feed_notify"`
 	// Reactions toggles emoji progress feedback on the user's own inbound
 	// message (telegram: setMessageReaction 👀 -> ⚡ -> 👍 / 😱). Default true.
 	Reactions bool `conf:"reactions"`
