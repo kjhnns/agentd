@@ -146,6 +146,11 @@ func TestObserveStates(t *testing.T) {
 	if rows, _ := f.Snapshot(); rows[0].Title != "Spiderman" {
 		t.Fatalf("title: %+v", rows[0])
 	}
+	obs.Title, obs.TitleIsSet = "Build the feed", false // a restarted scan, not caught up yet
+	f.Observe([]SessionObs{obs}, true)
+	if rows, _ := f.Snapshot(); rows[0].Title != "Spiderman" {
+		t.Fatalf("a known rename must stay: %+v", rows[0])
+	}
 	// An incomplete scan ends nothing; a complete one without it does.
 	f.Observe(nil, false)
 	if rows, _ := f.Snapshot(); rows[0].State == FeedEnded {

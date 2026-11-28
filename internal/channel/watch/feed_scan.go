@@ -76,7 +76,8 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 		}
 		// The scan's title always wins over a hook's prompt title: the hook
 		// may only have seen a later prompt of an older session.
-		if o.Title != "" {
+		// A known rename stays while a restarted scanner catches up.
+		if o.Title != "" && (o.TitleIsSet || !r.CustomTitle) {
 			r.Title = clip(oneLine(o.Title), feedTitleCap)
 			r.CustomTitle = o.TitleIsSet
 			r.TitleFromScan = true
