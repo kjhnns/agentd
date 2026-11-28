@@ -84,6 +84,9 @@ type FeedSession struct {
 	Background    int    `json:"background,omitempty"`
 	CustomTitle   bool   `json:"custom_title,omitempty"`
 	TitleFromScan bool   `json:"title_from_scan,omitempty"`
+	// Live: the scanner saw the session's process in its last complete
+	// scan. A live session is never pruned, however old its last change.
+	Live bool `json:"live,omitempty"`
 }
 
 // FeedEvent is what the hook posts. Fields are the hook's own input, trimmed.
@@ -332,6 +335,9 @@ func (f *Feed) wakeLocked() {
 
 func (f *Feed) pruneLocked(now time.Time) {
 	for id, r := range f.rows {
+		if r.Live {
+			continue
+		}
 		age := now.Sub(r.UpdatedAt)
 		if (r.State == FeedEnded || r.Hidden) && age > feedEndedKeep ||
 			r.State != FeedWorking && age > feedDoneKeep {

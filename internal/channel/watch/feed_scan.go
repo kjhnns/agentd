@@ -64,6 +64,7 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 			changed = true
 		}
 		before := *r
+		r.Live = true
 		if o.Host != "" {
 			r.Host = clip(o.Host, 40)
 		}
@@ -120,6 +121,10 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 		}
 	}
 	for _, r := range f.rows {
+		if complete && !seen[r.ID] && r.Live {
+			r.Live = false
+			changed = true
+		}
 		if complete && !seen[r.ID] && r.State != FeedEnded && r.BridgeID != "" {
 			r.State, r.Need, r.Activity, r.Background = FeedEnded, "", "", 0
 			f.seq++

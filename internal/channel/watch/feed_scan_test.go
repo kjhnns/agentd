@@ -156,3 +156,12 @@ func TestObserveStates(t *testing.T) {
 		t.Fatalf("gone: %+v", rows[0])
 	}
 }
+
+func TestObserveKeepsOldLiveSessions(t *testing.T) {
+	f, now := newTestFeed(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	f.Observe([]SessionObs{{SessionID: "s-old", BridgeID: "session_x", StatusAt: old, StartedAt: old, Title: "Project Vestigia"}}, true)
+	if rows, _ := f.Snapshot(); len(rows) != 1 {
+		t.Fatalf("a live session idle for 10 days is still listed, got %+v", rows)
+	}
+}
