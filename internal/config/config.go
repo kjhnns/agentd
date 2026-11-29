@@ -45,6 +45,11 @@ type Harness struct {
 	MaxParallel int    `conf:"max_parallel"`
 	AccountRoot string `conf:"account_root"` // per-account workspaces with a caller-written context tree; "" = off
 	MaxRetries  int    `conf:"max_retries"`  // N > 0: end the turn after N provider retries; 0 = agy's own policy
+	// antigravity only: agy tools that ignore its permission system (web
+	// search, image generation, subagents) can act before agentd's kill
+	// lands, and all account trees share one uid. The harness refuses to
+	// start unless this key acknowledges that risk (review r203 HIGH).
+	AntigravityUnsafeToolsAck bool `conf:"antigravity_unsafe_tools_ack"`
 	// codex-exec only (with turn_dir, effort, max_parallel, account_root):
 	// the CODEX_HOME that holds the login (auth.json).
 	CodexHome string `conf:"codex_home"`

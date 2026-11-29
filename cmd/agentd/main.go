@@ -828,6 +828,11 @@ func configuredHarness(cfg *config.Config) (harness.Adapter, error) {
 		}
 		return codex.New(h.Bin), nil
 	case "antigravity":
+		if !h.AntigravityUnsafeToolsAck {
+			// Containment is detection after dispatch, not prevention: a tool
+			// can act before the kill. See wiki agentd-neon, "Antigravity gate".
+			return nil, fmt.Errorf("antigravity: refusing to start: its tool containment is kill-after-dispatch; set antigravity_unsafe_tools_ack = true only after reading the Antigravity gate")
+		}
 		a := antigravity.New(h.Bin, h.TurnDir, h.Model, h.Effort, config.ResolveToken(h.APIKey), h.MaxParallel)
 		if h.MaxRetries > 0 {
 			a.MaxRetries = h.MaxRetries

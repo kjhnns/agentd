@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kjhnns/agentd/internal/config"
@@ -55,6 +56,14 @@ func TestConfiguredHarnessAntigravity(t *testing.T) {
 	}
 	t.Setenv("NEON_TEST_KEY", "k-0123456789")
 	cfg, err := config.Parse([]byte("[[harness]]\nkind = \"antigravity\"\nbin = \"" + bin + "\"\nmodel = \"gemini-4-neon\"\neffort = \"low\"\nturn_dir = \"" + dir + "\"\napi_key = \"env:NEON_TEST_KEY\"\nmax_parallel = 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without the explicit risk acknowledgement the harness does not start.
+	if _, err := configuredHarness(cfg); err == nil || !strings.Contains(err.Error(), "antigravity_unsafe_tools_ack") {
+		t.Fatalf("antigravity started without the ack: %v", err)
+	}
+	cfg, err = config.Parse([]byte("[[harness]]\nkind = \"antigravity\"\nbin = \"" + bin + "\"\nmodel = \"gemini-4-neon\"\neffort = \"low\"\nturn_dir = \"" + dir + "\"\napi_key = \"env:NEON_TEST_KEY\"\nmax_parallel = 2\nantigravity_unsafe_tools_ack = true\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
