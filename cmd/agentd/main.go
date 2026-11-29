@@ -766,14 +766,12 @@ func consumeInbound(ctx context.Context, ch channel.Adapter, mgr *session.Manage
 	}
 }
 
+// redact says whether a secret is set; it never shows a fragment of it.
 func redact(s string) string {
 	if s == "" {
 		return "(none)"
 	}
-	if len(s) <= 4 {
-		return "****"
-	}
-	return s[:2] + "****"
+	return "set"
 }
 
 // configuredHarness preserves the default Claude backend for existing configs.

@@ -160,3 +160,28 @@ func TestPastSessionsEndpoint(t *testing.T) {
 		t.Fatalf("continue on unknown id = %d, want 409", rec3.Code)
 	}
 }
+
+// TestBearerCompareForms: prefixes, longer values and the right token in
+// every accepted form (header, query, cookie) through the constant-time check.
+func TestBearerCompareForms(t *testing.T) {
+	bus := eventbus.New()
+	s := New("secret-token", session.NewManager(nil, bus, nil), bus, func() bool { return true })
+	for _, tc := range []struct {
+		name string
+		set  func(*http.Request)
+		want bool
+	}{
+		{"header", func(r *http.Request) { r.Header.Set("Authorization", "Bearer secret-token") }, true},
+		{"prefix", func(r *http.Request) { r.Header.Set("Authorization", "Bearer secret") }, false},
+		{"longer", func(r *http.Request) { r.Header.Set("Authorization", "Bearer secret-token2") }, false},
+		{"query", func(r *http.Request) { r.URL.RawQuery = "token=secret-token" }, true},
+		{"cookie", func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "agentd_token", Value: "secret-token"}) }, true},
+		{"empty", func(r *http.Request) {}, false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/health", nil)
+		tc.set(r)
+		if got := s.authed(r); got != tc.want {
+			t.Fatalf("%s: authed=%v", tc.name, got)
+		}
+	}
+}

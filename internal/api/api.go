@@ -6,6 +6,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -100,16 +101,22 @@ func (s *Server) authed(r *http.Request) bool {
 	if s.bearer == "" {
 		return true
 	}
-	if strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == s.bearer {
+	if s.same(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")) {
 		return true
 	}
-	if r.URL.Query().Get("token") == s.bearer {
+	if s.same(r.URL.Query().Get("token")) {
 		return true
 	}
-	if c, err := r.Cookie("agentd_token"); err == nil && c.Value == s.bearer {
+	if c, err := r.Cookie("agentd_token"); err == nil && s.same(c.Value) {
 		return true
 	}
 	return false
+}
+
+// same compares a presented token with the bearer in constant time (no
+// early exit on the first differing byte).
+func (s *Server) same(got string) bool {
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.bearer)) == 1
 }
 
 // auth enforces the API bearer token (design 3.9). /health is also gated; a bare
