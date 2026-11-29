@@ -34,6 +34,8 @@ if dump:
                    "schema": json.load(open(arg("--json-schema"))),
                    "files": sorted(os.listdir(os.getcwd())), "prompt": prompt}, f)
 photos = re.findall(r"Photo \d+: (\S+)", prompt)
+tree = re.findall(r"^- (/\S+)$", prompt, re.M)
+conv = "0123abcd-4567-89ab" if "MODE=resume" in prompt else "c"
 def out(o):
     print(json.dumps(o), flush=True)
 out({"event": "init", "init": {"model": arg("--model"), "tools": ["read_file", "search_web"]}})
@@ -42,7 +44,7 @@ def step(kind, **kw):
     d.update(kw)
     out({"event": "step_update", "step_update": d})
 def result(status="SUCCESS", structured=None, error=None, denied=None):
-    r = {"conversation_id": "c", "status": status, "response": "", "usage": {"input_tokens": 9500, "output_tokens": 60, "thinking_tokens": 40, "cache_read_tokens": 0}}
+    r = {"conversation_id": conv, "status": status, "response": "", "usage": {"input_tokens": 9500, "output_tokens": 60, "thinking_tokens": 40, "cache_read_tokens": 0}}
     if structured is not None: r["structured_output"] = structured
     if error: r["error"] = error
     if denied: r["denied_actions"] = denied
@@ -50,7 +52,15 @@ def result(status="SUCCESS", structured=None, error=None, denied=None):
 for p in photos:
     step("tool", state="ACTIVE", tool_name="read_file", tool_info={"name": "read_file", "parameters": {"Path": p}})
     step("tool", tool_name="read_file", tool_info={"name": "read_file", "parameters": {"Path": p}})
-if mode == "ok":
+if mode in ("tree", "crossread", "resume"):
+    for p in tree:
+        step("tool", tool_name="read_file", tool_info={"name": "read_file", "parameters": {"Path": p}})
+    if mode == "crossread":
+        other = re.search(r"OTHER=(\S+)", prompt).group(1)
+        step("tool", state="ACTIVE", tool_name="read_file", tool_info={"name": "read_file", "parameters": {"Path": other}})
+        time.sleep(30)
+    result(structured={"reply": " ".join(sorted(os.path.basename(p) for p in tree)), "n": len(tree)})
+elif mode == "ok":
     result(structured={"reply": "pong", "n": len(photos)})
 elif mode == "denied":
     print("jetski: no output produced, a tool required the read_file permission", file=sys.stderr)
@@ -361,5 +371,108 @@ func TestRunStopsAfterMaxRetries(t *testing.T) {
 	defer cancel()
 	if _, err := a.Run(ctx, Turn{Prompt: "MODE=overload", Schema: json.RawMessage(testSchema)}); class(err) != ClassTimeout {
 		t.Fatalf("no limit: %v", err)
+	}
+}
+
+func TestAccountTreeWorkspace(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	a.AccountRoot = filepath.Join(t.TempDir(), "accounts")
+	if err := os.Mkdir(a.AccountRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{"today.json": []byte(`{"items":[]}`), "profile.md": []byte("# goals"), "photos/ph_1.json": []byte(`{}`)}
+	dump := filepath.Join(t.TempDir(), "dump.json")
+	turn := Turn{Prompt: "MODE=tree DUMP=" + dump, Schema: json.RawMessage(testSchema), Account: "ac_1", Files: files, Images: [][]byte{jpeg}}
+	res, err := a.Run(context.Background(), turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(res.Answer), "ph_1.json profile.md today.json") || res.ToolCalls != 4 {
+		t.Fatalf("answer %s reads %d", res.Answer, res.ToolCalls)
+	}
+	b, _ := os.ReadFile(dump)
+	var d struct {
+		Cwd      string `json:"cwd"`
+		Settings struct {
+			Permissions struct {
+				Allow []string `json:"allow"`
+			} `json:"permissions"`
+		} `json:"settings"`
+	}
+	_ = json.Unmarshal(b, &d)
+	ws := filepath.Join(a.AccountRoot, "ac_1", "ws")
+	if d.Cwd != ws || len(d.Settings.Permissions.Allow) != 4 {
+		t.Fatalf("cwd %s allow %v", d.Cwd, d.Settings.Permissions.Allow)
+	}
+	// The tree is exactly the caller's files of the latest turn.
+	turn.Files = map[string][]byte{"today.json": []byte(`{}`)}
+	turn.Prompt = "MODE=tree"
+	if _, err := a.Run(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "tree", "profile.md")); !os.IsNotExist(err) {
+		t.Fatal("a file of an earlier turn survived in the tree")
+	}
+	// Another account's tree is never readable: the read kills the turn.
+	other := filepath.Join(a.AccountRoot, "ac_2", "ws", "tree", "today.json")
+	if err := os.MkdirAll(filepath.Dir(other), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(other, []byte(`{"secret":1}`), 0o600)
+	start := time.Now()
+	_, err = a.Run(context.Background(), Turn{Prompt: "MODE=crossread OTHER=" + other, Schema: json.RawMessage(testSchema), Account: "ac_1", Files: files})
+	if class(err) != ClassToolDenied || time.Since(start) > 8*time.Second {
+		t.Fatalf("cross-account read: %v", err)
+	}
+	// Bad names and ids are refused before anything is written.
+	for name, bad := range map[string]Turn{
+		"traversal": {Prompt: "MODE=tree", Schema: json.RawMessage(testSchema), Account: "ac_1", Files: map[string][]byte{"../ac_2/x.json": nil}},
+		"deep path": {Prompt: "MODE=tree", Schema: json.RawMessage(testSchema), Account: "ac_1", Files: map[string][]byte{"a/b/c.json": nil}},
+		"account":   {Prompt: "MODE=tree", Schema: json.RawMessage(testSchema), Account: "../ac_2"},
+		"no acct":   {Prompt: "MODE=tree", Schema: json.RawMessage(testSchema), Files: files},
+		"resume":    {Prompt: "MODE=tree", Schema: json.RawMessage(testSchema), Account: "ac_1", Resume: "today"},
+	} {
+		if _, err := a.Run(context.Background(), bad); class(err) != ClassBadRequest {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestAccountResumeConversation(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	a.AccountRoot = t.TempDir()
+	dump := filepath.Join(t.TempDir(), "dump.json")
+	args := func() string {
+		b, _ := os.ReadFile(dump)
+		var d struct {
+			Args []string `json:"args"`
+			Env  map[string]string
+		}
+		_ = json.Unmarshal(b, &d)
+		return strings.Join(d.Args, " ") + " HOME=" + d.Env["HOME"]
+	}
+	turn := Turn{Prompt: "MODE=resume DUMP=" + dump, Schema: json.RawMessage(testSchema), Account: "ac_1", Resume: "2026-11-29", Files: map[string][]byte{"today.json": []byte(`{}`)}}
+	if _, err := a.Run(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(args(), "--conversation") {
+		t.Fatal("first turn of the day resumed something")
+	}
+	if _, err := a.Run(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(args(), "--conversation 0123abcd-4567-89ab") || !strings.Contains(args(), "home-2026-11-29") {
+		t.Fatalf("second turn did not resume: %s", args())
+	}
+	// A new day starts a new conversation and drops the old home.
+	turn.Resume = "2026-11-30"
+	if _, err := a.Run(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(args(), "--conversation") {
+		t.Fatal("new day resumed the old conversation")
+	}
+	if _, err := os.Stat(filepath.Join(a.AccountRoot, "ac_1", "home-2026-11-29")); !os.IsNotExist(err) {
+		t.Fatal("old day home kept")
 	}
 }

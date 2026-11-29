@@ -43,7 +43,8 @@ type Harness struct {
 	Effort      string `conf:"effort"`
 	APIKey      string `conf:"api_key"`
 	MaxParallel int    `conf:"max_parallel"`
-	MaxRetries  int    `conf:"max_retries"` // N > 0: end the turn after N provider retries; 0 = agy's own policy
+	AccountRoot string `conf:"account_root"` // per-account workspaces with a caller-written context tree; "" = off
+	MaxRetries  int    `conf:"max_retries"`  // N > 0: end the turn after N provider retries; 0 = agy's own policy
 }
 
 // Workspace is the [workspace] table: where agent workspaces live and which

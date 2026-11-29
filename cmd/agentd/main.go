@@ -828,6 +828,12 @@ func configuredHarness(cfg *config.Config) (harness.Adapter, error) {
 		if h.MaxRetries > 0 {
 			a.MaxRetries = h.MaxRetries
 		}
+		if h.AccountRoot != "" {
+			if !filepath.IsAbs(h.AccountRoot) {
+				return nil, fmt.Errorf("antigravity: account_root must be an absolute path")
+			}
+			a.AccountRoot = h.AccountRoot
+		}
 		if err := a.Check(); err != nil {
 			return nil, err
 		}

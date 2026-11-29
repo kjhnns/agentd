@@ -18,6 +18,10 @@ type TurnRequest struct {
 	Model     string          `json:"model,omitempty"`
 	Effort    string          `json:"effort,omitempty"`
 	TimeoutMS int             `json:"timeout_ms,omitempty"`
+	// Variant B: per-account workspace with a context tree (see Turn).
+	Account string            `json:"account,omitempty"`
+	Files   map[string]string `json:"files,omitempty"`
+	Resume  string            `json:"resume,omitempty"`
 }
 
 // TurnResponse is the 200 body of POST /oneshot.
@@ -90,7 +94,13 @@ func Handler(a *Adapter) http.Handler {
 			fail(ClassBadRequest, "too many images")
 			return
 		}
-		turn := Turn{Prompt: req.Prompt, Schema: req.Schema, Model: req.Model, Effort: req.Effort}
+		turn := Turn{Prompt: req.Prompt, Schema: req.Schema, Model: req.Model, Effort: req.Effort, Account: req.Account, Resume: req.Resume}
+		if len(req.Files) > 0 {
+			turn.Files = map[string][]byte{}
+			for name, content := range req.Files {
+				turn.Files[name] = []byte(content)
+			}
+		}
 		for _, s := range req.Images {
 			b, err := base64.StdEncoding.DecodeString(s)
 			if err != nil {
