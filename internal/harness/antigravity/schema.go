@@ -394,12 +394,22 @@ func (vd *validator) checkObject(s map[string]any, v any, path string) error {
 			return fmt.Errorf("%s: more than %v items", clip(path), n)
 		}
 		if u, _ := s["uniqueItems"].(bool); u {
-			for i := range x {
-				for j := i + 1; j < len(x); j++ {
-					if equal(x[i], x[j]) {
-						return fmt.Errorf("%s: items not unique", clip(path))
-					}
+			// Linear: one canonical encoding per item (normalized numbers,
+			// sorted object keys), each charged to the work budget.
+			seen := make(map[string]struct{}, len(x))
+			for _, e := range x {
+				vd.budget--
+				if vd.budget < 0 {
+					return errBudget
 				}
+				if vd.budget%256 == 0 && vd.ctx != nil && vd.ctx.Err() != nil {
+					return fmt.Errorf("validation cancelled")
+				}
+				key, _ := json.Marshal(normalize(e))
+				if _, dup := seen[string(key)]; dup {
+					return fmt.Errorf("%s: items not unique", clip(path))
+				}
+				seen[string(key)] = struct{}{}
 			}
 		}
 	case string:

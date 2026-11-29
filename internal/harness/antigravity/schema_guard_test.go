@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -71,5 +72,45 @@ func TestValidateBudgetAndCancel(t *testing.T) {
 	cancel()
 	if err := ValidateContext(ctx, []byte(schema), []byte(answer)); err == nil {
 		t.Fatal("cancelled validation passed")
+	}
+}
+
+// uniqueItems is linear and charged to the budget: 20,000 distinct items end
+// fast, duplicates (also 1 vs 1.0 and reordered keys) are found, and a
+// cancelled context stops the check (r205 MEDIUM).
+func TestUniqueItemsLinearAndBudgeted(t *testing.T) {
+	schema := []byte(`{"type":"array","uniqueItems":true}`)
+	var b strings.Builder
+	b.WriteString("[")
+	for i := 0; i < 20000; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"i":%d,"s":"x"}`, i)
+	}
+	b.WriteString("]")
+	start := time.Now()
+	if err := Validate(schema, []byte(b.String())); err != nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("distinct: %v after %s", err, time.Since(start))
+	}
+	for _, dup := range []string{`[1,2,1.0]`, `[{"a":1,"b":2},{"b":2,"a":1}]`} {
+		if err := Validate(schema, []byte(dup)); err == nil {
+			t.Fatalf("duplicate not found in %s", dup)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := ValidateContext(ctx, schema, []byte(b.String())); err == nil {
+		t.Fatal("cancelled check passed")
+	}
+	// More items than the budget: the budget ends the check.
+	var big strings.Builder
+	big.WriteString("[0")
+	for i := 1; i <= ValidationBudget; i++ {
+		fmt.Fprintf(&big, ",%d", i)
+	}
+	big.WriteString("]")
+	if err := Validate(schema, []byte(big.String())); !errors.Is(err, errBudget) {
+		t.Fatalf("budget: %v", err)
 	}
 }
