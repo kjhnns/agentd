@@ -276,7 +276,7 @@ func (a *Adapter) Run(ctx context.Context, t ag.Turn) (*ag.Result, error) {
 	if err != nil || len(answer) == 0 || answer[0] != '{' || !json.Valid(answer) {
 		return nil, &ag.TurnError{Class: ag.ClassInvalidAnswer, Detail: "no structured JSON object"}
 	}
-	if err := ag.Validate(t.Schema, answer); err != nil {
+	if err := ag.ValidateContext(ctx, t.Schema, answer); err != nil {
 		return nil, &ag.TurnError{Class: ag.ClassInvalidAnswer, Detail: err.Error(), Answer: json.RawMessage(answer)}
 	}
 	return &ag.Result{Answer: json.RawMessage(answer), Usage: st.usage, Model: model, Duration: time.Since(start), Steps: st.messages}, nil

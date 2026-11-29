@@ -422,7 +422,7 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 	if len(answer) == 0 || answer[0] != '{' || !json.Valid(answer) {
 		return nil, &TurnError{Class: ClassInvalidAnswer, Detail: "no structured JSON object"}
 	}
-	if err := Validate(t.Schema, answer); err != nil {
+	if err := ValidateContext(ctx, t.Schema, answer); err != nil {
 		return nil, &TurnError{Class: ClassInvalidAnswer, Detail: err.Error(), Answer: json.RawMessage(answer)}
 	}
 	if convFile != "" && convRe.MatchString(r.ConversationID) {
@@ -471,6 +471,9 @@ func validateTurn(t Turn) error {
 	var root map[string]any
 	if err := json.Unmarshal(t.Schema, &root); err != nil || root == nil {
 		return bad("schema is not a JSON object")
+	}
+	if err := CheckSchema(t.Schema); err != nil {
+		return bad(err.Error())
 	}
 	for _, img := range t.Images {
 		if len(img) == 0 || len(img) > MaxImageBytes || imageExt(img) == "" {
