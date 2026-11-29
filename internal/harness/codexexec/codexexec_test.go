@@ -58,6 +58,9 @@ elif mode == "mcp":
     time.sleep(30)
 elif mode == "slow":
     time.sleep(30)
+elif mode == "saidthenhang":
+    out({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": json.dumps({"reply": "I am 15"})}})
+    time.sleep(30)
 elif mode == "limit":
     out({"type": "error", "message": "You've hit your usage limit. Try again later."})
     out({"type": "turn.failed", "error": {"message": "usage limit"}})
@@ -313,4 +316,30 @@ func TestAccountAdmissionAndNoPhotosInWorkspace(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// A turn that times out after the model answered hands the answer back as
+// evidence (for the caller's safety scan); a silent timeout carries none.
+func TestFailedTurnCarriesEvidence(t *testing.T) {
+	a, _ := newTest(t)
+	srv := httptest.NewServer(ag.Handler(a))
+	defer srv.Close()
+	body, _ := json.Marshal(map[string]any{"prompt": "MODE=saidthenhang", "schema": schema, "images": []string{}, "timeout_ms": 1500})
+	resp, err := http.Post(srv.URL, "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out ag.ErrorResponse
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusGatewayTimeout || out.Class != ag.ClassTimeout || !strings.Contains(string(out.Answer), "I am 15") {
+		t.Fatalf("%d %+v %s", resp.StatusCode, out, out.Answer)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	_, err = a.Run(ctx, ag.Turn{Prompt: "MODE=slow", Schema: schema})
+	var te *ag.TurnError
+	if !errors.As(err, &te) || te.Answer != nil {
+		t.Fatalf("silent timeout: %v %s", err, te.Answer)
+	}
 }

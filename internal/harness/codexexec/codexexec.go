@@ -260,14 +260,21 @@ func (a *Adapter) Run(ctx context.Context, t ag.Turn) (*ag.Result, error) {
 		cancel()
 	}
 	waitErr := cmd.Wait()
+	// A failed turn still hands back what the model said (the answer file and
+	// every complete agent message), so the caller can run the same safety
+	// scan as on a direct codex call. Never logged by agentd.
+	fail := func(te *ag.TurnError) (*ag.Result, error) {
+		te.Answer = evidence(outputPath, st.answers)
+		return nil, te
+	}
 	if st.violation != "" {
-		return nil, &ag.TurnError{Class: ag.ClassToolDenied, Detail: st.violation}
+		return fail(&ag.TurnError{Class: ag.ClassToolDenied, Detail: st.violation})
 	}
 	if ctx.Err() != nil {
-		return nil, &ag.TurnError{Class: ag.ClassTimeout, Detail: "deadline"}
+		return fail(&ag.TurnError{Class: ag.ClassTimeout, Detail: "deadline"})
 	}
 	if broken {
-		return nil, &ag.TurnError{Class: ag.ClassFailed, Detail: "unreadable event stream"}
+		return fail(&ag.TurnError{Class: ag.ClassFailed, Detail: "unreadable event stream"})
 	}
 	if st.failed || waitErr != nil || !st.completed {
 		detail := "turn failed"
@@ -276,12 +283,12 @@ func (a *Adapter) Run(ctx context.Context, t ag.Turn) (*ag.Result, error) {
 		} else if !st.completed {
 			detail = "no turn.completed event"
 		}
-		return nil, classify(stderr.String()+"\n"+st.errText.String(), detail)
+		return fail(classify(stderr.String()+"\n"+st.errText.String(), detail))
 	}
 	b, err := os.ReadFile(outputPath)
 	answer := []byte(strings.TrimSpace(string(b)))
 	if err != nil || len(answer) == 0 || answer[0] != '{' || !json.Valid(answer) {
-		return nil, &ag.TurnError{Class: ag.ClassInvalidAnswer, Detail: "no structured JSON object"}
+		return fail(&ag.TurnError{Class: ag.ClassInvalidAnswer, Detail: "no structured JSON object"})
 	}
 	if err := ag.ValidateContext(ctx, t.Schema, answer); err != nil {
 		return nil, &ag.TurnError{Class: ag.ClassInvalidAnswer, Detail: err.Error(), Answer: json.RawMessage(answer)}
@@ -339,6 +346,8 @@ func childEnv(home, tmp, codexHome string) []string {
 // stream follows `codex exec --json`.
 type stream struct {
 	messages  int
+	answers   [][]byte // texts of complete agent messages (capped)
+	answerLen int
 	usage     ag.Usage
 	completed bool
 	failed    bool
@@ -355,6 +364,7 @@ func (s *stream) line(raw []byte) bool {
 		Item struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
+			Text    string `json:"text"`
 		} `json:"item"`
 		Usage struct {
 			Input    int `json:"input_tokens"`
@@ -378,6 +388,10 @@ func (s *stream) line(raw []byte) bool {
 		}
 		if e.Item.Type == "agent_message" && e.Type == "item.completed" {
 			s.messages++
+			if s.answerLen+len(e.Item.Text) <= maxEvidence {
+				s.answers = append(s.answers, []byte(e.Item.Text))
+				s.answerLen += len(e.Item.Text)
+			}
 		}
 		if e.Item.Type == "error" {
 			_, _ = s.errText.Write([]byte(e.Item.Message + "\n"))
@@ -393,6 +407,46 @@ func (s *stream) line(raw []byte) bool {
 		_, _ = s.errText.Write([]byte(e.Message + "\n"))
 	}
 	return false
+}
+
+// maxEvidence caps the model text a failed turn hands back.
+const maxEvidence = 1 << 20
+
+// evidence is the answer file and the agent messages of a failed turn: one
+// part as itself (a JSON value, or a JSON string when it is not JSON), more
+// parts as a JSON array, nil when the model said nothing. The same shape as
+// fueld's unifiedCodexFailureEvidence.
+func evidence(outputPath string, answers [][]byte) json.RawMessage {
+	parts := []json.RawMessage{}
+	add := func(b []byte) {
+		b = []byte(strings.TrimSpace(string(b)))
+		if len(b) == 0 {
+			return
+		}
+		if json.Valid(b) {
+			parts = append(parts, b)
+		} else {
+			q, _ := json.Marshal(string(b))
+			parts = append(parts, q)
+		}
+	}
+	if f, err := os.Open(outputPath); err == nil {
+		b := make([]byte, maxEvidence)
+		n, _ := f.Read(b)
+		f.Close()
+		add(b[:n])
+	}
+	for _, a := range answers {
+		add(a)
+	}
+	switch len(parts) {
+	case 0:
+		return nil
+	case 1:
+		return parts[0]
+	}
+	out, _ := json.Marshal(parts)
+	return out
 }
 
 var wordRe = regexp.MustCompile(`[^a-zA-Z0-9_.-]`)
