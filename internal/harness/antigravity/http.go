@@ -69,11 +69,26 @@ type Runner interface {
 	Run(ctx context.Context, t Turn) (*Result, error)
 	Name() string
 	TurnTimeout() time.Duration
+	Parallel() int // process slots; the handler admits twice as many requests
 }
+
+// Admission limits of the handler (variables for tests). A request waits at
+// most AdmitWait for one of 2*Parallel() admission slots BEFORE its body is
+// read, so concurrent large bodies cannot exhaust memory; the body must then
+// arrive within BodyReadTimeout.
+var (
+	AdmitWait       = 30 * time.Second
+	BodyReadTimeout = 30 * time.Second
+)
 
 // Handler serves POST /oneshot: one turn, one fresh harness process. Mount it
 // behind the API bearer; it carries no auth of its own.
 func Handler(a Runner) http.Handler {
+	slots := a.Parallel() * 2
+	if slots < 1 {
+		slots = 1
+	}
+	admit := make(chan struct{}, slots)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		write := func(code int, v any) {
 			w.Header().Set("Content-Type", "application/json")
@@ -89,15 +104,30 @@ func Handler(a Runner) http.Handler {
 			fail(ClassBadRequest, "method")
 			return
 		}
+		actx, acancel := context.WithTimeout(r.Context(), AdmitWait)
+		release, err := Acquire(actx, admit)
+		acancel()
+		if err != nil {
+			// The body stays unread: close the connection instead of letting
+			// the server drain it.
+			w.Header().Set("Connection", "close")
+			fail(ClassRateLimited, "admission full")
+			return
+		}
+		defer release()
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(BodyReadTimeout))
 		// Base64 grows by 4/3; the prompt and schema add at most a few MiB.
 		r.Body = http.MaxBytesReader(w, r.Body, int64(MaxImages*MaxImageBytes)*4/3+MaxPromptLen+MaxSchemaLen+1<<20)
 		var req TurnRequest
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
+			w.Header().Set("Connection", "close")
 			fail(ClassBadRequest, "body is not a turn request")
 			return
 		}
+		// The turn may run longer than the body deadline.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 		if len(req.Images) > MaxImages {
 			fail(ClassBadRequest, "too many images")
 			return

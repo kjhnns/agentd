@@ -31,4 +31,3 @@ func TestAccountPhotosRemovedAfterTurn(t *testing.T) {
 		t.Fatalf("cancel: account work dir survived: %v", err)
 	}
 }
-

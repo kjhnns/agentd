@@ -437,6 +437,9 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 	return &Result{Answer: json.RawMessage(answer), Usage: r.Usage, Model: model, Duration: time.Since(start), ToolCalls: st.reads, Steps: st.responses, Retries: st.errors}, nil
 }
 
+// Parallel is the number of agy processes that may run at once.
+func (a *Adapter) Parallel() int { return cap(a.sem) }
+
 // TurnTimeout is the deadline of a turn whose caller sets none.
 func (a *Adapter) TurnTimeout() time.Duration { return a.Timeout }
 

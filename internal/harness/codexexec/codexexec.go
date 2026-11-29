@@ -91,6 +91,9 @@ func New(bin, codexHome, turnRoot, model, effort string, maxParallel int) *Adapt
 
 func (*Adapter) Name() string { return "codexexec" }
 
+// Parallel is the number of codex processes that may run at once.
+func (a *Adapter) Parallel() int { return cap(a.sem) }
+
 // TurnTimeout is the deadline of a turn whose caller sets none.
 func (a *Adapter) TurnTimeout() time.Duration { return a.Timeout }
 
