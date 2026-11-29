@@ -95,7 +95,9 @@ type Result struct {
 	Usage     Usage           `json:"usage"`
 	Model     string          `json:"model"`
 	Duration  time.Duration   `json:"-"`
-	ToolCalls int             `json:"tool_calls"` // allowed photo reads
+	ToolCalls int             `json:"tool_calls"`  // allowed photo reads
+	Steps     int             `json:"model_steps"` // agent_response steps
+	Retries   int             `json:"retries"`     // error_message steps (provider errors agy retried)
 }
 
 // Adapter is the antigravity harness.
@@ -320,7 +322,7 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 	if err := Validate(t.Schema, answer); err != nil {
 		return nil, &TurnError{Class: ClassInvalidAnswer, Detail: err.Error()}
 	}
-	return &Result{Answer: json.RawMessage(answer), Usage: r.Usage, Model: model, Duration: time.Since(start), ToolCalls: st.reads}, nil
+	return &Result{Answer: json.RawMessage(answer), Usage: r.Usage, Model: model, Duration: time.Since(start), ToolCalls: st.reads, Steps: st.responses, Retries: st.errors}, nil
 }
 
 func validateTurn(t Turn) error {
@@ -363,6 +365,8 @@ func childEnv(home, tmp, key string) []string {
 type stream struct {
 	allowed   map[string]bool
 	reads     int
+	responses int // agent_response steps (model calls)
+	errors    int // error_message steps (agy retries after provider errors)
 	violation string
 	result    *resultEvent
 }
@@ -422,7 +426,15 @@ func (s *stream) line(raw []byte) bool {
 			}
 			s.violation = "tool " + safeWord(name)
 			return true
-		case "user_input", "agent_response", "finish", "error_message", "system_message", "":
+		case "agent_response":
+			if w.Step.State == "DONE" {
+				s.responses++
+			}
+			return false
+		case "error_message":
+			s.errors++
+			return false
+		case "user_input", "finish", "system_message", "":
 			return false
 		default:
 			// subagents, browser steps and anything new count as tools.

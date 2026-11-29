@@ -27,6 +27,8 @@ type TurnResponse struct {
 	Model      string          `json:"model"`
 	DurationMS int64           `json:"duration_ms"`
 	ToolCalls  int             `json:"tool_calls"`
+	Steps      int             `json:"model_steps"`
+	Retries    int             `json:"retries"`
 }
 
 // ErrorResponse is the body of every non-200 answer.
@@ -117,8 +119,8 @@ func Handler(a *Adapter) http.Handler {
 			fail(te.Class, te.Detail)
 			return
 		}
-		log.Printf("antigravity: turn class=ok duration=%s images=%d reads=%d in=%d out=%d thinking=%d cached=%d",
-			res.Duration.Round(time.Millisecond), len(turn.Images), res.ToolCalls, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.ThinkingTokens, res.Usage.CachedTokens)
-		write(http.StatusOK, TurnResponse{Answer: res.Answer, Usage: res.Usage, Model: res.Model, DurationMS: res.Duration.Milliseconds(), ToolCalls: res.ToolCalls})
+		log.Printf("antigravity: turn class=ok duration=%s images=%d reads=%d steps=%d retries=%d in=%d out=%d thinking=%d cached=%d",
+			res.Duration.Round(time.Millisecond), len(turn.Images), res.ToolCalls, res.Steps, res.Retries, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.ThinkingTokens, res.Usage.CachedTokens)
+		write(http.StatusOK, TurnResponse{Answer: res.Answer, Usage: res.Usage, Model: res.Model, DurationMS: res.Duration.Milliseconds(), ToolCalls: res.ToolCalls, Steps: res.Steps, Retries: res.Retries})
 	})
 }
