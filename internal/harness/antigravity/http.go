@@ -33,8 +33,9 @@ type TurnResponse struct {
 
 // ErrorResponse is the body of every non-200 answer.
 type ErrorResponse struct {
-	Class  string `json:"error_class"`
-	Detail string `json:"detail,omitempty"`
+	Class  string          `json:"error_class"`
+	Detail string          `json:"detail,omitempty"`
+	Answer json.RawMessage `json:"answer,omitempty"` // invalid_answer only: the object that failed the schema
 }
 
 // MaxTurnTimeout caps the deadline a caller may ask for.
@@ -116,7 +117,7 @@ func Handler(a *Adapter) http.Handler {
 				te = &TurnError{Class: ClassFailed}
 			}
 			log.Printf("antigravity: turn class=%s duration=%s images=%d detail=%q", te.Class, time.Since(start).Round(time.Millisecond), len(turn.Images), te.Detail)
-			fail(te.Class, te.Detail)
+			write(statusFor(te.Class), ErrorResponse{Class: te.Class, Detail: te.Detail, Answer: te.Answer})
 			return
 		}
 		log.Printf("antigravity: turn class=ok duration=%s images=%d reads=%d steps=%d retries=%d in=%d out=%d thinking=%d cached=%d",

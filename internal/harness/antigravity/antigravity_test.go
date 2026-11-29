@@ -292,6 +292,12 @@ func TestHandler(t *testing.T) {
 			t.Errorf("%s: provider text in the response", tc.mode)
 		}
 	}
+	// A schema failure returns the object, so a caller with its own validator can repair.
+	rec = post(TurnRequest{Prompt: "MODE=schema", Schema: json.RawMessage(testSchema)})
+	var inv ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &inv); err != nil || rec.Code != 422 || inv.Class != ClassInvalidAnswer || string(inv.Answer) != `{"reply":5}` {
+		t.Fatalf("invalid answer: %d %s", rec.Code, rec.Body)
+	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/oneshot", strings.NewReader(`{"prompt":"x","schema":{},"extra":1}`)))
 	if rec.Code != 400 {

@@ -55,6 +55,9 @@ const (
 type TurnError struct {
 	Class  string
 	Detail string
+	// Answer is set for ClassInvalidAnswer when agy produced a JSON object
+	// that fails the schema: a caller with its own validator may repair it.
+	Answer json.RawMessage
 }
 
 func (e *TurnError) Error() string {
@@ -320,7 +323,7 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 		return nil, &TurnError{Class: ClassInvalidAnswer, Detail: "no structured JSON object"}
 	}
 	if err := Validate(t.Schema, answer); err != nil {
-		return nil, &TurnError{Class: ClassInvalidAnswer, Detail: err.Error()}
+		return nil, &TurnError{Class: ClassInvalidAnswer, Detail: err.Error(), Answer: json.RawMessage(answer)}
 	}
 	return &Result{Answer: json.RawMessage(answer), Usage: r.Usage, Model: model, Duration: time.Since(start), ToolCalls: st.reads, Steps: st.responses, Retries: st.errors}, nil
 }
