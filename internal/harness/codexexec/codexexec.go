@@ -69,7 +69,7 @@ type Adapter struct {
 	AccountRoot string
 
 	sem      chan struct{}
-	accounts sync.Map // account -> *sync.Mutex
+	accounts ag.AccountLocks // one turn at a time per account
 }
 
 var _ harness.Adapter = (*Adapter)(nil)
@@ -177,12 +177,22 @@ func (a *Adapter) Run(ctx context.Context, t ag.Turn) (*ag.Result, error) {
 		ctx, cancel = context.WithTimeout(ctx, a.Timeout)
 		defer cancel()
 	}
-	select {
-	case a.sem <- struct{}{}:
-		defer func() { <-a.sem }()
-	case <-ctx.Done():
+	if t.Account != "" {
+		// One turn at a time per account, admitted before a global slot.
+		if a.AccountRoot == "" {
+			return nil, &ag.TurnError{Class: ag.ClassBadRequest, Detail: "account workspaces are off"}
+		}
+		unlock, err := a.accounts.Lock(ctx, t.Account)
+		if err != nil {
+			return nil, &ag.TurnError{Class: ag.ClassRateLimited, Detail: "account busy"}
+		}
+		defer unlock()
+	}
+	release, err := ag.Acquire(ctx, a.sem)
+	if err != nil {
 		return nil, &ag.TurnError{Class: ag.ClassRateLimited, Detail: "turn limit full"}
 	}
+	defer release()
 
 	dir := filepath.Join(a.TurnRoot, "c-"+newID())
 	home, work, tmp := filepath.Join(dir, "home"), filepath.Join(dir, "work"), filepath.Join(dir, "tmp")
@@ -195,12 +205,6 @@ func (a *Adapter) Run(ctx context.Context, t ag.Turn) (*ag.Result, error) {
 	cwd := work
 	var tree []string
 	if t.Account != "" {
-		if a.AccountRoot == "" {
-			return nil, &ag.TurnError{Class: ag.ClassBadRequest, Detail: "account workspaces are off"}
-		}
-		mu, _ := a.accounts.LoadOrStore(t.Account, &sync.Mutex{})
-		mu.(*sync.Mutex).Lock()
-		defer mu.(*sync.Mutex).Unlock()
 		var err error
 		if cwd, tree, err = a.prepareAccount(t); err != nil {
 			return nil, &ag.TurnError{Class: ag.ClassFailed, Detail: "account workspace"}

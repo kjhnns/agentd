@@ -133,7 +133,7 @@ type Adapter struct {
 	Sessions
 
 	sem      chan struct{}
-	accounts sync.Map // account -> *sync.Mutex: one turn at a time per account
+	accounts AccountLocks // one turn at a time per account
 }
 
 var _ harness.Adapter = (*Adapter)(nil)
@@ -265,13 +265,23 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 		ctx, cancel = context.WithTimeout(ctx, a.Timeout)
 		defer cancel()
 	}
+	if t.Account != "" {
+		// Variant B: one turn at a time per account, admitted before a slot.
+		if a.AccountRoot == "" {
+			return nil, &TurnError{Class: ClassBadRequest, Detail: "account workspaces are off"}
+		}
+		unlock, err := a.accounts.Lock(ctx, t.Account)
+		if err != nil {
+			return nil, &TurnError{Class: ClassRateLimited, Detail: "account busy"}
+		}
+		defer unlock()
+	}
 	// Bounded parallelism: a full slot table waits until the deadline.
-	select {
-	case a.sem <- struct{}{}:
-		defer func() { <-a.sem }()
-	case <-ctx.Done():
+	release, err := Acquire(ctx, a.sem)
+	if err != nil {
 		return nil, &TurnError{Class: ClassRateLimited, Detail: "turn limit full"}
 	}
+	defer release()
 
 	dir := filepath.Join(a.TurnRoot, "t-"+newID())
 	home, work := filepath.Join(dir, "home"), filepath.Join(dir, "work")
@@ -285,13 +295,7 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 	convFile := ""
 	cwd := ""
 	if t.Account != "" {
-		// Variant B: the account's persistent workspace. One turn at a time.
-		if a.AccountRoot == "" {
-			return nil, &TurnError{Class: ClassBadRequest, Detail: "account workspaces are off"}
-		}
-		mu, _ := a.accounts.LoadOrStore(t.Account, &sync.Mutex{})
-		mu.(*sync.Mutex).Lock()
-		defer mu.(*sync.Mutex).Unlock()
+		// Variant B: the account's persistent workspace (lock held above).
 		var err error
 		if cwd, work, tree, err = a.prepareAccount(t); err != nil {
 			return nil, &TurnError{Class: ClassFailed, Detail: "account workspace"}

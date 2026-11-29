@@ -273,3 +273,44 @@ func TestHandlerServesCodex(t *testing.T) {
 		t.Fatalf("tool turn status %d", resp2.StatusCode)
 	}
 }
+
+// A second turn of a busy account waits without a global slot and ends at
+// its deadline; a turn of another account runs meanwhile. No photo stays in
+// the account workspace (r203 MEDIUM).
+func TestAccountAdmissionAndNoPhotosInWorkspace(t *testing.T) {
+	a, dir := newTest(t)
+	a.AccountRoot = filepath.Join(dir, "accounts")
+	a.sem = make(chan struct{}, 2)
+	slow, cancelSlow := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelSlow()
+	done := make(chan struct{})
+	go func() {
+		_, _ = a.Run(slow, ag.Turn{Prompt: "MODE=slow", Schema: schema, Account: "ac_a", Images: [][]byte{jpeg}})
+		close(done)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelWait()
+	queued := make(chan error, 1)
+	go func() {
+		_, err := a.Run(waitCtx, ag.Turn{Prompt: "MODE=ok", Schema: schema, Account: "ac_a"})
+		queued <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	if _, err := a.Run(context.Background(), ag.Turn{Prompt: "MODE=ok", Schema: schema, Account: "ac_b"}); err != nil || time.Since(start) > 1500*time.Millisecond {
+		t.Fatalf("other account blocked: %v after %s", err, time.Since(start))
+	}
+	var te *ag.TurnError
+	if err := <-queued; !errors.As(err, &te) || te.Detail != "account busy" {
+		t.Fatalf("queued turn: %v", err)
+	}
+	cancelSlow()
+	<-done
+	filepath.Walk(a.AccountRoot, func(p string, info os.FileInfo, err error) error {
+		if err == nil && strings.HasPrefix(filepath.Base(p), "photo-") {
+			t.Fatalf("photo in account workspace: %s", p)
+		}
+		return nil
+	})
+}
