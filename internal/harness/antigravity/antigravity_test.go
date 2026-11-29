@@ -78,6 +78,16 @@ elif mode == "badkey":
     sys.exit(1)
 elif mode == "schema":
     result(structured={"reply": 5})
+elif mode in ("overload", "quotaretry"):
+    code, word = ("503", "UNAVAILABLE") if mode == "overload" else ("429", "RESOURCE_EXHAUSTED")
+    logdir = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "log")
+    os.makedirs(logdir)
+    with open(os.path.join(logdir, "cli-1.log"), "w") as f:
+        for i in range(1, 4):
+            f.write("I1129 run.go:308] Run: attempt %d failed (Error %s, Message: busy secret-prompt-text, Status: %s, Details: []), retrying in 4s\n" % (i, code, word))
+    for i in range(3):
+        step("error_message")
+    time.sleep(30)
 elif mode == "hang":
     time.sleep(60)
 elif mode == "crash":
@@ -329,5 +339,27 @@ func TestValidate(t *testing.T) {
 		if (err == nil) != want {
 			t.Errorf("%s: err %v, want valid=%v", answer, err, want)
 		}
+	}
+}
+
+func TestRunStopsAfterMaxRetries(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	a.MaxRetries = 1
+	for mode, want := range map[string]string{"overload": ClassUnavailable, "quotaretry": ClassRateLimited} {
+		start := time.Now()
+		_, err := run(t, a, "MODE="+mode, 0)
+		if class(err) != want || time.Since(start) > 8*time.Second {
+			t.Fatalf("%s: class %q after %s (%v)", mode, class(err), time.Since(start), err)
+		}
+		if strings.Contains(err.Error(), "secret-prompt-text") {
+			t.Fatal("provider message text in the error")
+		}
+	}
+	// Without a limit agy's own retries run on (here: until the deadline).
+	a.MaxRetries = -1
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if _, err := a.Run(ctx, Turn{Prompt: "MODE=overload", Schema: json.RawMessage(testSchema)}); class(err) != ClassTimeout {
+		t.Fatalf("no limit: %v", err)
 	}
 }

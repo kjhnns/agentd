@@ -111,6 +111,12 @@ type Adapter struct {
 	Effort   string        // default effort
 	APIKey   string        // Gemini API key handed to the child only
 	Timeout  time.Duration // default deadline when the caller has none
+	// MaxRetries bounds agy's own retries of provider errors (each one is an
+	// error_message step). agy backs off 4 s, 6 s, 14 s, 27 s, 30 s ... for
+	// minutes on a 503, which turns a busy provider into a caller timeout.
+	// At MaxRetries+1 provider errors the turn ends as unavailable or
+	// rate_limited at once. Negative means agy's own policy.
+	MaxRetries int
 
 	sem chan struct{}
 }
@@ -126,7 +132,7 @@ func New(bin, turnRoot, model, effort, apiKey string, maxParallel int) *Adapter 
 		maxParallel = 3
 	}
 	return &Adapter{Bin: bin, TurnRoot: turnRoot, Model: model, Effort: effort, APIKey: apiKey,
-		Timeout: 120 * time.Second, sem: make(chan struct{}, maxParallel)}
+		Timeout: 120 * time.Second, MaxRetries: -1, sem: make(chan struct{}, maxParallel)}
 }
 
 // Check reports a configuration that cannot run any turn.
@@ -281,22 +287,31 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 		return nil, &TurnError{Class: ClassFailed, Detail: "start agy"}
 	}
 	st := newStream(photos)
+	st.maxErrors = a.MaxRetries + 1
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 16<<20)
 	for sc.Scan() {
 		// After a violation keep reading (and ignoring) until the killed
 		// process closes its stdout, so Wait never races an open reader.
-		if st.violation == "" && st.line(sc.Bytes()) {
+		if st.violation == "" && !st.gaveUp && st.line(sc.Bytes()) {
 			cancel() // policy violation: stop the agent now
 		}
 	}
-	broken := sc.Err() != nil
+	broken := sc.Err() != nil && !st.gaveUp
 	if broken {
 		cancel()
 	}
 	waitErr := cmd.Wait()
 	if broken && st.violation == "" {
 		return nil, &TurnError{Class: ClassFailed, Detail: "unreadable event stream"}
+	}
+	if st.gaveUp {
+		// The provider's error is only in agy's log in the turn HOME.
+		te := classify(providerErrors(home), fmt.Sprintf("provider errors %d", st.errors))
+		if te.Class == ClassFailed {
+			te.Class = ClassUnavailable
+		}
+		return nil, te
 	}
 	if st.violation != "" {
 		return nil, &TurnError{Class: ClassToolDenied, Detail: st.violation}
@@ -370,6 +385,8 @@ type stream struct {
 	reads     int
 	responses int // agent_response steps (model calls)
 	errors    int // error_message steps (agy retries after provider errors)
+	maxErrors int // > 0: stop at this many error steps
+	gaveUp    bool
 	violation string
 	result    *resultEvent
 }
@@ -436,6 +453,10 @@ func (s *stream) line(raw []byte) bool {
 			return false
 		case "error_message":
 			s.errors++
+			if s.maxErrors > 0 && s.errors >= s.maxErrors {
+				s.gaveUp = true
+				return true
+			}
 			return false
 		case "user_input", "finish", "system_message", "":
 			return false
@@ -678,4 +699,23 @@ func (a *Adapter) Send(ctx context.Context, opaque harness.Handle, in harness.In
 	emit(eventbus.Event{Kind: eventbus.KindOutput, Text: reply.Reply})
 	emit(eventbus.Event{Kind: eventbus.KindResult, Status: "idle"})
 	return nil
+}
+
+var attemptRe = regexp.MustCompile(`attempt \d+ failed \((Error \d{3})(?:[^)]*?Status: ([A-Z_]+))?`)
+
+// providerErrors returns the status words of the provider errors agy logged
+// in this turn's HOME ("Error 503 UNAVAILABLE"), never the message text.
+func providerErrors(home string) string {
+	files, _ := filepath.Glob(filepath.Join(home, ".gemini", "antigravity-cli", "log", "*.log"))
+	var out []string
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, m := range attemptRe.FindAllStringSubmatch(string(b), -1) {
+			out = append(out, strings.TrimSpace(m[1]+" "+m[2]))
+		}
+	}
+	return strings.Join(out, "\n")
 }

@@ -825,6 +825,9 @@ func configuredHarness(cfg *config.Config) (harness.Adapter, error) {
 		return codex.New(h.Bin), nil
 	case "antigravity":
 		a := antigravity.New(h.Bin, h.TurnDir, h.Model, h.Effort, config.ResolveToken(h.APIKey), h.MaxParallel)
+		if h.MaxRetries > 0 {
+			a.MaxRetries = h.MaxRetries
+		}
 		if err := a.Check(); err != nil {
 			return nil, err
 		}
