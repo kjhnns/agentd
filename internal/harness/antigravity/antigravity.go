@@ -300,6 +300,8 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 		if cwd, work, tree, err = a.prepareAccount(t); err != nil {
 			return nil, &TurnError{Class: ClassFailed, Detail: "account workspace"}
 		}
+		// This turn's photos never outlive it: success, failure or cancel.
+		defer os.RemoveAll(work)
 		if t.Resume != "" {
 			// The day's agy home keeps the conversation; older days are removed.
 			acct := filepath.Join(a.AccountRoot, t.Account)
