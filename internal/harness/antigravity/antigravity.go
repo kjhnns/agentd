@@ -130,6 +130,8 @@ type Adapter struct {
 	// AccountRoot holds the per-account workspaces (variant B); empty = off.
 	AccountRoot string
 
+	Sessions
+
 	sem      chan struct{}
 	accounts sync.Map // account -> *sync.Mutex: one turn at a time per account
 }
@@ -144,8 +146,10 @@ func New(bin, turnRoot, model, effort, apiKey string, maxParallel int) *Adapter 
 	if maxParallel <= 0 {
 		maxParallel = 3
 	}
-	return &Adapter{Bin: bin, TurnRoot: turnRoot, Model: model, Effort: effort, APIKey: apiKey,
+	a := &Adapter{Bin: bin, TurnRoot: turnRoot, Model: model, Effort: effort, APIKey: apiKey,
 		Timeout: 120 * time.Second, MaxRetries: -1, sem: make(chan struct{}, maxParallel)}
+	a.Sessions = NewSessions(a.Run)
+	return a
 }
 
 // Check reports a configuration that cannot run any turn.
@@ -427,6 +431,12 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 	return &Result{Answer: json.RawMessage(answer), Usage: r.Usage, Model: model, Duration: time.Since(start), ToolCalls: st.reads, Steps: st.responses, Retries: st.errors}, nil
 }
 
+// TurnTimeout is the deadline of a turn whose caller sets none.
+func (a *Adapter) TurnTimeout() time.Duration { return a.Timeout }
+
+// ValidateTurn checks the limits every one-shot harness shares.
+func ValidateTurn(t Turn) error { return validateTurn(t) }
+
 func validateTurn(t Turn) error {
 	bad := func(d string) error { return &TurnError{Class: ClassBadRequest, Detail: d} }
 	switch {
@@ -664,6 +674,17 @@ func (b *tailBuffer) String() string {
 // between them (fresh HOME per turn), so Resume is false. A session turn has
 // no photos and asks for a plain {"reply": string} answer.
 
+// Sessions serves the session API of agentd on top of a one-shot runner. A
+// harness embeds it and sets the runner once (NewSessions).
+type Sessions struct {
+	run func(context.Context, Turn) (*Result, error)
+}
+
+// NewSessions wraps a one-shot run function.
+func NewSessions(run func(context.Context, Turn) (*Result, error)) Sessions {
+	return Sessions{run: run}
+}
+
 type handle struct {
 	cfg    harness.SessionConfig
 	mu     sync.Mutex
@@ -680,11 +701,11 @@ type handle struct {
 func (h *handle) ID() string { return h.cfg.SessionID }
 
 func (*Adapter) Name() string { return "antigravity" }
-func (*Adapter) Capabilities() harness.Capabilities {
+func (*Sessions) Capabilities() harness.Capabilities {
 	return harness.Capabilities{StructuredEvents: true, Interrupt: true}
 }
 
-func (a *Adapter) Start(ctx context.Context, cfg harness.SessionConfig) (harness.Handle, error) {
+func (a *Sessions) Start(ctx context.Context, cfg harness.SessionConfig) (harness.Handle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -694,27 +715,27 @@ func (a *Adapter) Start(ctx context.Context, cfg harness.SessionConfig) (harness
 	return &handle{cfg: cfg, events: make(chan eventbus.Event, 64), status: harness.StatusIdle, start: time.Now()}, nil
 }
 
-func (a *Adapter) Attach(ctx context.Context, existing string) (harness.Handle, error) {
+func (a *Sessions) Attach(ctx context.Context, existing string) (harness.Handle, error) {
 	return a.Start(ctx, harness.SessionConfig{SessionID: existing})
 }
 
-func (*Adapter) Events(h harness.Handle) <-chan eventbus.Event { return h.(*handle).events }
+func (*Sessions) Events(h harness.Handle) <-chan eventbus.Event { return h.(*handle).events }
 
-func (*Adapter) Status(h harness.Handle) harness.Status {
+func (*Sessions) Status(h harness.Handle) harness.Status {
 	hh := h.(*handle)
 	hh.mu.Lock()
 	defer hh.mu.Unlock()
 	return hh.status
 }
 
-func (*Adapter) Pressure(h harness.Handle) harness.ContextPressure {
+func (*Sessions) Pressure(h harness.Handle) harness.ContextPressure {
 	hh := h.(*handle)
 	hh.mu.Lock()
 	defer hh.mu.Unlock()
 	return harness.DefaultProxyBudget().Pressure(hh.turns, hh.bytes, time.Since(hh.start))
 }
 
-func (*Adapter) Interrupt(h harness.Handle) error {
+func (*Sessions) Interrupt(h harness.Handle) error {
 	hh := h.(*handle)
 	hh.mu.Lock()
 	defer hh.mu.Unlock()
@@ -724,7 +745,7 @@ func (*Adapter) Interrupt(h harness.Handle) error {
 	return nil
 }
 
-func (*Adapter) Teardown(h harness.Handle) error {
+func (*Sessions) Teardown(h harness.Handle) error {
 	hh := h.(*handle)
 	hh.mu.Lock()
 	hh.status = harness.StatusDead
@@ -745,7 +766,7 @@ func (*Adapter) Teardown(h harness.Handle) error {
 
 var replySchema = json.RawMessage(`{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"],"additionalProperties":false}`)
 
-func (a *Adapter) Send(ctx context.Context, opaque harness.Handle, in harness.Input) error {
+func (a *Sessions) Send(ctx context.Context, opaque harness.Handle, in harness.Input) error {
 	h := opaque.(*handle)
 	if in.Key == "ctrl-c" {
 		return a.Interrupt(h)
@@ -769,7 +790,7 @@ func (a *Adapter) Send(ctx context.Context, opaque harness.Handle, in harness.In
 	if h.cfg.SystemPrompt != "" {
 		prompt = h.cfg.SystemPrompt + "\n\n" + in.Text
 	}
-	res, err := a.Run(runCtx, Turn{Prompt: prompt, Schema: replySchema, Model: h.cfg.Model})
+	res, err := a.run(runCtx, Turn{Prompt: prompt, Schema: replySchema, Model: h.cfg.Model})
 	h.mu.Lock()
 	h.cancel = nil
 	if h.status != harness.StatusDead {

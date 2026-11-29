@@ -40,6 +40,7 @@ import (
 	"github.com/kjhnns/agentd/internal/harness/antigravity"
 	"github.com/kjhnns/agentd/internal/harness/claudecode"
 	"github.com/kjhnns/agentd/internal/harness/codex"
+	"github.com/kjhnns/agentd/internal/harness/codexexec"
 	"github.com/kjhnns/agentd/internal/media"
 	"github.com/kjhnns/agentd/internal/notify"
 	"github.com/kjhnns/agentd/internal/runlog"
@@ -496,10 +497,15 @@ func serve(args []string) {
 	srv := api.New(apiBearer, mgr, bus, func() bool { return transportUp.Load() })
 	srv.AttachScheduler(sched)
 	srv.AttachMedia(mediaSvc)
-	if ag, ok := adapter.(*antigravity.Adapter); ok {
+	switch one := adapter.(type) {
+	case *antigravity.Adapter:
 		// One-shot turns (one fresh agy process each), behind the API bearer.
-		srv.Mount("/oneshot", antigravity.Handler(ag))
-		log.Printf("agentd: one-shot route /oneshot on (antigravity, model %s)", ag.Model)
+		srv.Mount("/oneshot", antigravity.Handler(one))
+		log.Printf("agentd: one-shot route /oneshot on (antigravity, model %s)", one.Model)
+	case *codexexec.Adapter:
+		// One-shot turns (one `codex exec` each), behind the API bearer.
+		srv.Mount("/oneshot", antigravity.Handler(one))
+		log.Printf("agentd: one-shot route /oneshot on (codex-exec, model %s, effort %s)", one.Model, one.Effort)
 	}
 
 	cwd := ""
@@ -838,7 +844,14 @@ func configuredHarness(cfg *config.Config) (harness.Adapter, error) {
 			return nil, err
 		}
 		return a, nil
+	case "codex-exec":
+		a := codexexec.New(h.Bin, h.CodexHome, h.TurnDir, h.Model, h.Effort, h.MaxParallel)
+		a.AccountRoot = h.AccountRoot
+		if err := a.Check(); err != nil {
+			return nil, err
+		}
+		return a, nil
 	default:
-		return nil, fmt.Errorf("unsupported harness kind %q (use claude-code, codex or antigravity)", h.Kind)
+		return nil, fmt.Errorf("unsupported harness kind %q (use claude-code, codex, antigravity or codex-exec)", h.Kind)
 	}
 }

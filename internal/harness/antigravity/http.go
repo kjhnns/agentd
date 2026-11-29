@@ -63,9 +63,17 @@ func statusFor(class string) int {
 	return http.StatusInternalServerError
 }
 
-// Handler serves POST /oneshot: one turn, one fresh agy process. Mount it
+// Runner is a harness that runs one-shot turns: the antigravity adapter and
+// the codexexec adapter. Handler serves either.
+type Runner interface {
+	Run(ctx context.Context, t Turn) (*Result, error)
+	Name() string
+	TurnTimeout() time.Duration
+}
+
+// Handler serves POST /oneshot: one turn, one fresh harness process. Mount it
 // behind the API bearer; it carries no auth of its own.
-func Handler(a *Adapter) http.Handler {
+func Handler(a Runner) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		write := func(code int, v any) {
 			w.Header().Set("Content-Type", "application/json")
@@ -109,7 +117,7 @@ func Handler(a *Adapter) http.Handler {
 			}
 			turn.Images = append(turn.Images, b)
 		}
-		timeout := a.Timeout
+		timeout := a.TurnTimeout()
 		if req.TimeoutMS > 0 {
 			timeout = time.Duration(req.TimeoutMS) * time.Millisecond
 		}
@@ -126,12 +134,12 @@ func Handler(a *Adapter) http.Handler {
 			if !errors.As(err, &te) {
 				te = &TurnError{Class: ClassFailed}
 			}
-			log.Printf("antigravity: turn class=%s duration=%s images=%d detail=%q", te.Class, time.Since(start).Round(time.Millisecond), len(turn.Images), te.Detail)
+			log.Printf("%s: turn class=%s duration=%s images=%d detail=%q", a.Name(), te.Class, time.Since(start).Round(time.Millisecond), len(turn.Images), te.Detail)
 			write(statusFor(te.Class), ErrorResponse{Class: te.Class, Detail: te.Detail, Answer: te.Answer})
 			return
 		}
-		log.Printf("antigravity: turn class=ok duration=%s images=%d reads=%d steps=%d retries=%d in=%d out=%d thinking=%d cached=%d",
-			res.Duration.Round(time.Millisecond), len(turn.Images), res.ToolCalls, res.Steps, res.Retries, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.ThinkingTokens, res.Usage.CachedTokens)
+		log.Printf("%s: turn class=ok duration=%s images=%d reads=%d steps=%d retries=%d in=%d out=%d thinking=%d cached=%d",
+			a.Name(), res.Duration.Round(time.Millisecond), len(turn.Images), res.ToolCalls, res.Steps, res.Retries, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.ThinkingTokens, res.Usage.CachedTokens)
 		write(http.StatusOK, TurnResponse{Answer: res.Answer, Usage: res.Usage, Model: res.Model, DurationMS: res.Duration.Milliseconds(), ToolCalls: res.ToolCalls, Steps: res.Steps, Retries: res.Retries})
 	})
 }

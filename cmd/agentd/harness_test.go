@@ -8,6 +8,7 @@ import (
 
 	"github.com/kjhnns/agentd/internal/config"
 	"github.com/kjhnns/agentd/internal/harness/antigravity"
+	"github.com/kjhnns/agentd/internal/harness/codexexec"
 )
 
 func TestConfiguredHarness(t *testing.T) {
@@ -73,6 +74,36 @@ func TestConfiguredHarnessAntigravity(t *testing.T) {
 	cfg.Harness[0].APIKey, cfg.Harness[0].TurnDir = "literal-key", "turns"
 	if _, err := configuredHarness(cfg); err == nil {
 		t.Fatal("relative turn_dir accepted")
+	}
+}
+
+func TestConfiguredHarnessCodexExec(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "codex")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse([]byte("[[harness]]\nkind = \"codex-exec\"\nbin = \"" + bin + "\"\nmodel = \"gpt-6-astra\"\neffort = \"low\"\nturn_dir = \"" + dir + "\"\ncodex_home = \"" + dir + "/codex\"\naccount_root = \"" + dir + "/accounts\"\nmax_parallel = 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := configuredHarness(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx, ok := a.(*codexexec.Adapter)
+	if !ok || cx.Name() != "codexexec" || cx.CodexHome != dir+"/codex" || cx.Effort != "low" || cx.TurnRoot != dir || cx.AccountRoot != dir+"/accounts" {
+		t.Fatalf("adapter %+v", a)
+	}
+	for _, bad := range []func(){
+		func() { cfg.Harness[0].CodexHome = "codex" },
+		func() { cfg.Harness[0].CodexHome, cfg.Harness[0].TurnDir = dir, "turns" },
+		func() { cfg.Harness[0].TurnDir, cfg.Harness[0].AccountRoot = dir, "accounts" },
+	} {
+		bad()
+		if _, err := configuredHarness(cfg); err == nil {
+			t.Fatalf("bad config accepted: %+v", cfg.Harness[0])
+		}
 	}
 }
 
