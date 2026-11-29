@@ -1,0 +1,124 @@
+package antigravity
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"time"
+)
+
+// TurnRequest is the body of POST /oneshot.
+type TurnRequest struct {
+	Prompt    string          `json:"prompt"`
+	Schema    json.RawMessage `json:"schema"`
+	Images    []string        `json:"images"` // base64 (standard encoding) JPEG or PNG
+	Model     string          `json:"model,omitempty"`
+	Effort    string          `json:"effort,omitempty"`
+	TimeoutMS int             `json:"timeout_ms,omitempty"`
+}
+
+// TurnResponse is the 200 body of POST /oneshot.
+type TurnResponse struct {
+	Answer     json.RawMessage `json:"answer"`
+	Usage      Usage           `json:"usage"`
+	Model      string          `json:"model"`
+	DurationMS int64           `json:"duration_ms"`
+	ToolCalls  int             `json:"tool_calls"`
+}
+
+// ErrorResponse is the body of every non-200 answer.
+type ErrorResponse struct {
+	Class  string `json:"error_class"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// MaxTurnTimeout caps the deadline a caller may ask for.
+const MaxTurnTimeout = 180 * time.Second
+
+func statusFor(class string) int {
+	switch class {
+	case ClassBadRequest:
+		return http.StatusBadRequest
+	case ClassTimeout:
+		return http.StatusGatewayTimeout
+	case ClassRateLimited:
+		return http.StatusTooManyRequests
+	case ClassUnavailable:
+		return http.StatusServiceUnavailable
+	case ClassAuth:
+		return http.StatusBadGateway
+	case ClassInvalidAnswer, ClassToolDenied:
+		return http.StatusUnprocessableEntity
+	}
+	return http.StatusInternalServerError
+}
+
+// Handler serves POST /oneshot: one turn, one fresh agy process. Mount it
+// behind the API bearer; it carries no auth of its own.
+func Handler(a *Adapter) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		write := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		fail := func(class, detail string) {
+			write(statusFor(class), ErrorResponse{Class: class, Detail: detail})
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			fail(ClassBadRequest, "method")
+			return
+		}
+		// Base64 grows by 4/3; the prompt and schema add at most a few MiB.
+		r.Body = http.MaxBytesReader(w, r.Body, int64(MaxImages*MaxImageBytes)*4/3+MaxPromptLen+MaxSchemaLen+1<<20)
+		var req TurnRequest
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			fail(ClassBadRequest, "body is not a turn request")
+			return
+		}
+		if len(req.Images) > MaxImages {
+			fail(ClassBadRequest, "too many images")
+			return
+		}
+		turn := Turn{Prompt: req.Prompt, Schema: req.Schema, Model: req.Model, Effort: req.Effort}
+		for _, s := range req.Images {
+			b, err := base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				fail(ClassBadRequest, "image is not base64")
+				return
+			}
+			turn.Images = append(turn.Images, b)
+		}
+		timeout := a.Timeout
+		if req.TimeoutMS > 0 {
+			timeout = time.Duration(req.TimeoutMS) * time.Millisecond
+		}
+		if timeout > MaxTurnTimeout {
+			timeout = MaxTurnTimeout
+		}
+		// The request context ends when the caller hangs up: agy is killed then.
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		start := time.Now()
+		res, err := a.Run(ctx, turn)
+		if err != nil {
+			var te *TurnError
+			if !errors.As(err, &te) {
+				te = &TurnError{Class: ClassFailed}
+			}
+			log.Printf("antigravity: turn class=%s duration=%s images=%d detail=%q", te.Class, time.Since(start).Round(time.Millisecond), len(turn.Images), te.Detail)
+			fail(te.Class, te.Detail)
+			return
+		}
+		log.Printf("antigravity: turn class=ok duration=%s images=%d reads=%d in=%d out=%d thinking=%d cached=%d",
+			res.Duration.Round(time.Millisecond), len(turn.Images), res.ToolCalls, res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.ThinkingTokens, res.Usage.CachedTokens)
+		write(http.StatusOK, TurnResponse{Answer: res.Answer, Usage: res.Usage, Model: res.Model, DurationMS: res.Duration.Milliseconds(), ToolCalls: res.ToolCalls})
+	})
+}

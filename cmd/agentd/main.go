@@ -37,6 +37,7 @@ import (
 	"github.com/kjhnns/agentd/internal/config"
 	"github.com/kjhnns/agentd/internal/eventbus"
 	"github.com/kjhnns/agentd/internal/harness"
+	"github.com/kjhnns/agentd/internal/harness/antigravity"
 	"github.com/kjhnns/agentd/internal/harness/claudecode"
 	"github.com/kjhnns/agentd/internal/harness/codex"
 	"github.com/kjhnns/agentd/internal/media"
@@ -495,6 +496,11 @@ func serve(args []string) {
 	srv := api.New(apiBearer, mgr, bus, func() bool { return transportUp.Load() })
 	srv.AttachScheduler(sched)
 	srv.AttachMedia(mediaSvc)
+	if ag, ok := adapter.(*antigravity.Adapter); ok {
+		// One-shot turns (one fresh agy process each), behind the API bearer.
+		srv.Mount("/oneshot", antigravity.Handler(ag))
+		log.Printf("agentd: one-shot route /oneshot on (antigravity, model %s)", ag.Model)
+	}
 
 	cwd := ""
 	if len(cfg.Harness) > 0 {
@@ -690,9 +696,13 @@ func serve(args []string) {
 	log.Printf("agentd: notification hub has %d sink(s)", hub.Count())
 
 	httpSrv := &http.Server{Addr: cfg.Server.Bind, Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second}
+	apiLn, err := listenAPI(cfg.Server.Bind)
+	if err != nil {
+		log.Fatalf("http: %v", err)
+	}
 	go func() {
-		log.Printf("agentd: API listening on http://%s (bearer %s)", cfg.Server.Bind, redact(apiBearer))
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("agentd: API listening on %s (bearer %s)", apiLn.Addr().Network()+":"+apiLn.Addr().String(), redact(apiBearer))
+		if err := httpSrv.Serve(apiLn); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http: %v", err)
 		}
 	}()
@@ -761,6 +771,37 @@ func redact(s string) string {
 }
 
 // configuredHarness preserves the default Claude backend for existing configs.
+// listenAPI opens the API listener: TCP for "host:port", a unix socket for
+// "unix:/path". The socket gets mode 0660, so access is decided by the
+// socket's group (a setgid parent directory sets it) plus the bearer. A stale
+// socket file from an earlier run is replaced; any other file is refused.
+func listenAPI(bind string) (net.Listener, error) {
+	path, ok := strings.CutPrefix(bind, "unix:")
+	if !ok {
+		return net.Listen("tcp", bind)
+	}
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("unix socket path %q must be absolute", path)
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%s exists and is not a socket", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o660); err != nil {
+		ln.Close()
+		return nil, err
+	}
+	return ln, nil
+}
+
 func configuredHarness(cfg *config.Config) (harness.Adapter, error) {
 	var h config.Harness
 	if len(cfg.Harness) > 1 {
@@ -782,7 +823,13 @@ func configuredHarness(cfg *config.Config) (harness.Adapter, error) {
 			return nil, fmt.Errorf("prompt_dir is set but the codex harness cannot keep the prompt out of argv")
 		}
 		return codex.New(h.Bin), nil
+	case "antigravity":
+		a := antigravity.New(h.Bin, h.TurnDir, h.Model, h.Effort, config.ResolveToken(h.APIKey), h.MaxParallel)
+		if err := a.Check(); err != nil {
+			return nil, err
+		}
+		return a, nil
 	default:
-		return nil, fmt.Errorf("unsupported harness kind %q (use claude-code or codex)", h.Kind)
+		return nil, fmt.Errorf("unsupported harness kind %q (use claude-code, codex or antigravity)", h.Kind)
 	}
 }

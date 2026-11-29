@@ -1,8 +1,13 @@
 package main
 
 import (
-	"github.com/kjhnns/agentd/internal/config"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/kjhnns/agentd/internal/config"
+	"github.com/kjhnns/agentd/internal/harness/antigravity"
 )
 
 func TestConfiguredHarness(t *testing.T) {
@@ -38,5 +43,70 @@ func TestConfiguredHarness(t *testing.T) {
 	}
 	if _, err = configuredHarness(cfg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestConfiguredHarnessAntigravity(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NEON_TEST_KEY", "k-0123456789")
+	cfg, err := config.Parse([]byte("[[harness]]\nkind = \"antigravity\"\nbin = \"" + bin + "\"\nmodel = \"gemini-4-neon\"\neffort = \"low\"\nturn_dir = \"" + dir + "\"\napi_key = \"env:NEON_TEST_KEY\"\nmax_parallel = 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := configuredHarness(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, ok := a.(*antigravity.Adapter)
+	if !ok || ag.Name() != "antigravity" || ag.APIKey != "k-0123456789" || ag.Effort != "low" || ag.TurnRoot != dir {
+		t.Fatalf("adapter %+v", a)
+	}
+	// An empty key or a relative turn dir refuses to start.
+	cfg.Harness[0].APIKey = "env:NEON_TEST_UNSET"
+	if _, err := configuredHarness(cfg); err == nil {
+		t.Fatal("empty api key accepted")
+	}
+	cfg.Harness[0].APIKey, cfg.Harness[0].TurnDir = "literal-key", "turns"
+	if _, err := configuredHarness(cfg); err == nil {
+		t.Fatal("relative turn_dir accepted")
+	}
+}
+
+func TestListenAPIUnixSocket(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api.sock")
+	// A stale socket from an earlier run is replaced.
+	old, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.(*net.UnixListener).SetUnlinkOnClose(false)
+	old.Close()
+	ln, err := listenAPI("unix:" + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 || fi.Mode().Perm() != 0o660 {
+		t.Fatalf("socket mode %v err %v", fi.Mode(), err)
+	}
+	if ln.Addr().Network() != "unix" {
+		t.Fatal(ln.Addr().Network())
+	}
+	// A regular file at the path is never removed.
+	plain := filepath.Join(dir, "plain")
+	if err := os.WriteFile(plain, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listenAPI("unix:" + plain); err == nil {
+		t.Fatal("regular file replaced by a socket")
+	}
+	if _, err := listenAPI("unix:relative.sock"); err == nil {
+		t.Fatal("relative socket path accepted")
 	}
 }

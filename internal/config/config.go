@@ -19,7 +19,7 @@ import (
 
 // Server is the [server] table.
 type Server struct {
-	Bind      string `conf:"bind"`       // e.g. "127.0.0.1:8787"
+	Bind      string `conf:"bind"`       // e.g. "127.0.0.1:8787", or "unix:/run/x/api.sock" (socket mode 0660)
 	APIBearer string `conf:"api_bearer"` // bearer token gating the local API
 	StateDir  string `conf:"state_dir"`  // durable state dir (run-log, etc.)
 	// PublicBind is an OPTIONAL second listener that serves ONLY the public
@@ -37,6 +37,12 @@ type Harness struct {
 	Cwd             string `conf:"cwd"`              // default working dir for sessions
 	SkipPermissions bool   `conf:"skip_permissions"` // bypass the harness's own tool-approval prompts
 	PromptDir       string `conf:"prompt_dir"`       // claude-code: pass the system prompt through a 0600 file in this dir, not argv
+	// antigravity only: one agy process per turn in a fresh directory below
+	// TurnDir; APIKey (literal or env:VAR) goes to the child only.
+	TurnDir     string `conf:"turn_dir"`
+	Effort      string `conf:"effort"`
+	APIKey      string `conf:"api_key"`
+	MaxParallel int    `conf:"max_parallel"`
 }
 
 // Workspace is the [workspace] table: where agent workspaces live and which
