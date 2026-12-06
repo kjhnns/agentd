@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/kjhnns/agentd/vaultd/internal/passstore"
+	"github.com/kjhnns/agentd/vaultd/internal/procgroup"
 	"github.com/kjhnns/agentd/vaultd/internal/vault"
 )
 
@@ -139,15 +140,12 @@ func resolveSecret(ref string) (string, error) {
 		// running unit without listeners. The process group dies on timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "/usr/bin/pass", "show", "--", p)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		// procgroup kills the group on timeout and what is left of it when
+		// pass exits, without the pid-reuse race (hardening item 26).
+		cmd := procgroup.CommandContext(ctx, "/usr/bin/pass", "show", "--", p)
 		cmd.WaitDelay = 5 * time.Second
 		cmd.Stdin = nil
 		out, err := cmd.Output()
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
 		if err != nil {
 			return "", errors.New("pass show failed or timed out")
 		}
@@ -316,9 +314,9 @@ func runExec(args []string) int {
 	r.Secret = ""
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, rest[2], rest[3:]...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	// Its own process group: killed on timeout or signal, and descendants
+	// that outlive the leader die with the group (procgroup, item 26).
+	cmd := procgroup.CommandContext(ctx, rest[2], rest[3:]...)
 	cmd.Stdin = bytes.NewReader(append(secret, '\n'))
 	var buf capBuf
 	if *output == "redacted" {
@@ -332,10 +330,6 @@ func runExec(args []string) int {
 	}()
 	cmd.WaitDelay = 5 * time.Second
 	err = cmd.Run()
-	if cmd.Process != nil {
-		// Descendants that outlive the leader die with the group.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
 	if *output == "redacted" {
 		out := passstore.RedactAll(buf.b.Bytes(), [][]byte{secret})
 		_, _ = os.Stdout.Write(out)

@@ -10,14 +10,13 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/kjhnns/agentd/vaultd/internal/passstore"
+	"github.com/kjhnns/agentd/vaultd/internal/procgroup"
 	"github.com/kjhnns/agentd/vaultd/internal/vcrypto"
 	"github.com/kjhnns/agentd/vaultd/internal/wire"
 )
@@ -417,15 +416,10 @@ func (s *Server) notify(text string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd := procgroup.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.WaitDelay = 5 * time.Second
 		if err := cmd.Run(); err != nil {
 			log.Printf("vaultd: notify failed: %v", err)
-		}
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}()
 }

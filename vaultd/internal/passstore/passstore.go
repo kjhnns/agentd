@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kjhnns/agentd/vaultd/internal/procgroup"
 	"github.com/kjhnns/agentd/vaultd/internal/vcrypto"
 	"github.com/kjhnns/agentd/vaultd/internal/wire"
 )
@@ -107,10 +108,10 @@ func (g *GPG) run(ctx context.Context, stdin []byte, args ...string) ([]byte, er
 	}
 	ctx, cancel := context.WithTimeout(ctx, t)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.bin(), args...)
+	// Own process group: killed on timeout, and leftovers of the leader die
+	// with the group when gpg exits (procgroup, hardening item 26).
+	cmd := procgroup.CommandContext(ctx, g.bin(), args...)
 	cmd.Env = g.env()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	out := &capped{max: MaxPlain}
 	cmd.Stdout = out
 	cmd.Stderr = nil // never captured: it may echo content
@@ -119,10 +120,6 @@ func (g *GPG) run(ctx context.Context, stdin []byte, args ...string) ([]byte, er
 	}
 	cmd.WaitDelay = 5 * time.Second
 	err := cmd.Run()
-	if cmd.Process != nil {
-		// Leftover descendants of the leader die with the group.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
 	if err == nil && out.over {
 		err = errors.New("output too large")
 	}
