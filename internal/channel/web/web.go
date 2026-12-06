@@ -13,15 +13,18 @@
 // the WS from the shared event bus; scheduler/system notifications arrive over
 // the same socket via Notify.
 //
-// Auth is the existing API bearer, extended for browsers: a ?token= on first
-// load sets a same-origin httponly cookie, which then authenticates the page,
-// the JSON calls, and the WS handshake. See api.(*Server).authed and the README.
+// Auth is the existing API bearer, extended for browsers: the page's sign-in
+// form POSTs the bearer to /ui, which sets an httponly SameSite=Strict cookie
+// that then authenticates the page, the JSON calls, and the WS handshake. The
+// API gate demands a same-origin request for cookie writes and the WS
+// handshake. See api.(*Server).authed and the README.
 package web
 
 import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -121,40 +124,83 @@ func (a *Adapter) Notify(nn notify.Notification) error {
 
 // ---- HTTP handlers (mounted on the shared api server via api.Mount) ----
 
-// UIHandler serves the embedded single-page app. If ?token= is present it stores
-// it as a same-origin httponly cookie so the follow-up API/WS calls authenticate
-// without a header (the browser cannot set Authorization on navigation or WS).
-// Reaching this handler at all means the bearer already passed the api gate.
-func (a *Adapter) UIHandler() http.HandlerFunc {
+// UIHandler serves the embedded single-page app and owns its sign-in. It is
+// mounted BEFORE the bearer gate (api.MountOpen, main listener only):
+//   - GET/HEAD: the page, 200 when the request carries the bearer (authorized),
+//     else 401 with the same page, whose script then shows the login form. A
+//     ?token= in the URL is ignored (the script scrubs it from the address bar).
+//   - POST: the sign-in. Same-origin only (a foreign page must not sign this
+//     browser in to a token of its choosing); the bearer travels in the form
+//     body, check compares it in constant time, the cookie comes back and a
+//     303 lands on the clean URL.
+func (a *Adapter) UIHandler(check func(string) bool, authorized func(*http.Request) bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if tok := r.URL.Query().Get("token"); tok != "" {
+		pageHeaders(w)
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			code := http.StatusOK
+			if !authorized(r) {
+				code = http.StatusUnauthorized
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(code)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(uiHTML)
+			}
+		case http.MethodPost:
+			if !wsutil.SameOrigin(r) {
+				log.Printf("web: refused cross-origin sign-in with origin %q", r.Header.Get("Origin"))
+				http.Error(w, "cross-origin sign-in refused", http.StatusForbidden)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			tok := strings.TrimSpace(r.PostFormValue("token"))
+			if !check(tok) {
+				log.Printf("web: rejected sign-in from %s", r.RemoteAddr)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 			http.SetCookie(w, &http.Cookie{
 				Name:     "agentd_token",
 				Value:    tok,
 				Path:     "/",
 				HttpOnly: true,
-				SameSite: http.SameSiteLaxMode,
+				Secure:   r.TLS != nil,
+				SameSite: http.SameSiteStrictMode,
+				MaxAge:   30 * 24 * 3600,
 			})
+			http.Redirect(w, r, "/ui", http.StatusSeeOther)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(uiHTML)
 	}
 }
 
-// RootHandler redirects "/" to "/ui" (preserving a ?token=) and 404s anything
-// else that falls through to it.
+// pageHeaders: no caching, no framing (clickjacking from another local port),
+// no MIME sniffing, and a referrer policy under which a same-origin form post
+// still carries a real Origin header.
+func pageHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
+// RootHandler redirects "/" to "/ui" and 404s anything else that falls
+// through to it. It never forwards a token.
 func (a *Adapter) RootHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
-		target := "/ui"
-		if tok := r.URL.Query().Get("token"); tok != "" {
-			target += "?token=" + tok
-		}
-		http.Redirect(w, r, target, http.StatusFound)
+		http.Redirect(w, r, "/ui", http.StatusFound)
 	}
 }
 

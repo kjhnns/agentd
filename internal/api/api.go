@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,22 +37,29 @@ type Server struct {
 	media     *media.Service
 	mux       *http.ServeMux
 	pub       *http.ServeMux // routes that carry their OWN auth (see MountPublic)
+	open      *http.ServeMux // main-listener routes before the gate (see MountOpen)
 }
 
 // New builds the API server. transport may be nil (reported as unknown/false).
 func New(bearer string, mgr *session.Manager, bus *eventbus.Bus, transport TransportChecker) *Server {
-	s := &Server{bearer: bearer, mgr: mgr, bus: bus, transport: transport, mux: http.NewServeMux(), pub: http.NewServeMux()}
+	s := &Server{bearer: bearer, mgr: mgr, bus: bus, transport: transport, mux: http.NewServeMux(), pub: http.NewServeMux(), open: http.NewServeMux()}
 	s.routes()
 	return s
 }
 
 // Handler returns the bearer-gated http.Handler. Public routes (MountPublic)
 // are matched first and bypass the API bearer: they carry their own gate.
+// Open routes (MountOpen, the web UI sign-in) come next; everything else
+// passes the bearer gate.
 func (s *Server) Handler() http.Handler {
 	authed := s.auth(s.mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, pattern := s.pub.Handler(r); pattern != "" {
 			s.pub.ServeHTTP(w, r)
+			return
+		}
+		if _, pattern := s.open.Handler(r); pattern != "" {
+			s.open.ServeHTTP(w, r)
 			return
 		}
 		authed.ServeHTTP(w, r)
@@ -91,26 +99,62 @@ func (s *Server) Mount(pattern string, h http.Handler) { s.mux.Handle(pattern, h
 // http.ServeMux rules.
 func (s *Server) MountPublic(pattern string, h http.Handler) { s.pub.Handle(pattern, h) }
 
-// authed reports whether a request carries the API bearer. The header form
-// (Authorization: Bearer ...) is the canonical machine path. For BROWSERS, which
-// cannot set a header on navigation or a WebSocket handshake, the SAME bearer is
-// also accepted as a ?token= query param (used on first UI load) or an
-// agentd_token cookie (which the /ui handler sets from that query param). This is
-// still the single bearer secret; it is bound to 127.0.0.1 by default.
-func (s *Server) authed(r *http.Request) bool {
+// MountOpen registers a handler that runs BEFORE the bearer gate on the MAIN
+// listener only (never on the public one). It is for the web UI page and its
+// sign-in, which must answer a browser that has no cookie yet. The handler
+// owns its auth decisions (see Authorized and CheckBearer). Use exact
+// patterns ("/ui", "/{$}"): a subtree pattern such as "/" would take every
+// route out of the gate.
+func (s *Server) MountOpen(pattern string, h http.Handler) { s.open.Handle(pattern, h) }
+
+// Authorized reports whether r carries the API bearer (header or cookie).
+func (s *Server) Authorized(r *http.Request) bool {
+	ok, _ := s.authed(r)
+	return ok
+}
+
+// CheckBearer reports whether tok is the API bearer (constant time). An
+// empty token or an unset bearer never matches, so a sign-in cannot set an
+// empty cookie.
+func (s *Server) CheckBearer(tok string) bool {
+	return s.bearer != "" && tok != "" && s.same(tok)
+}
+
+// authed reports whether a request carries the API bearer, and whether it
+// came as the browser cookie. The header form (Authorization: Bearer ...) is
+// the machine path (CLI, agentd-fleet, fueld). BROWSERS use the agentd_token
+// cookie that a POST sign-in on /ui sets (SameSite=Strict, HttpOnly). A
+// ?token= query param is NOT accepted: a token in a URL ends up in history,
+// logs and Referer headers.
+func (s *Server) authed(r *http.Request) (ok, viaCookie bool) {
 	if s.bearer == "" {
-		return true
+		return true, false
 	}
 	if s.same(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")) {
+		return true, false
+	}
+	if c, err := r.Cookie(TokenCookie); err == nil && s.same(c.Value) {
+		return true, true
+	}
+	return false, false
+}
+
+// TokenCookie is the name of the browser cookie that carries the bearer.
+const TokenCookie = "agentd_token"
+
+// needsSameOrigin is true for a request that changes state or opens a
+// socket: any method but GET, HEAD and OPTIONS, and any request with an
+// Upgrade header (a WebSocket handshake is a GET, and browsers apply no CORS
+// to it).
+func needsSameOrigin(r *http.Request) bool {
+	if r.Header.Get("Upgrade") != "" {
 		return true
 	}
-	if s.same(r.URL.Query().Get("token")) {
-		return true
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
 	}
-	if c, err := r.Cookie("agentd_token"); err == nil && s.same(c.Value) {
-		return true
-	}
-	return false
+	return true
 }
 
 // same compares a presented token with the bearer in constant time (no
@@ -121,10 +165,22 @@ func (s *Server) same(got string) bool {
 
 // auth enforces the API bearer token (design 3.9). /health is also gated; a bare
 // liveness probe can be added unauthenticated later if needed.
+//
+// A cookie-authenticated write or WebSocket handshake must also be
+// same-origin. SameSite=Strict does not help here: cookies do not isolate by
+// port, so a page on any other 127.0.0.1 port is same-site and its requests
+// carry the cookie. The header form needs no such check (a foreign page
+// cannot set the header without a CORS preflight, which is never granted).
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authed(r) {
+		ok, viaCookie := s.authed(r)
+		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if viaCookie && needsSameOrigin(r) && !wsutil.SameOrigin(r) {
+			log.Printf("api: refused cookie %s %s with origin %q", r.Method, r.URL.Path, r.Header.Get("Origin"))
+			http.Error(w, "cross-origin request refused", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -205,6 +261,10 @@ func (s *Server) handleSessionSubpath(w http.ResponseWriter, r *http.Request) {
 	case "input":
 		s.handleInput(w, r, id)
 	case "interrupt":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		if err := s.mgr.Interrupt(id); err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return

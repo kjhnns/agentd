@@ -379,20 +379,24 @@ per web user). Outbound agent events stream back over the WS from the shared eve
 bus; the turn's final reply is also pushed as a `reply` message; notifications
 push over the same socket via the channel's `Notify`.
 
-**Auth flow.** The UI reuses the existing API bearer (`api_bearer`). Because a
-browser cannot set an `Authorization` header on navigation or a WebSocket
-handshake, the same bearer is ALSO accepted as a `?token=` query param or an
-`agentd_token` cookie (`(*Server).authed`). The flow: open
-`http://127.0.0.1:8787/ui?token=<api_bearer>` once; the `/ui` handler stores the
-token as a same-origin **httponly** cookie, which then authenticates the page, its
-JSON calls, and the WS handshake. The token is stripped from the URL after load.
-A bare `/ui` with no token/cookie returns 401 (so the surface is never
-unauthenticated). The server binds `127.0.0.1` by default and is reachable over
+**Auth flow.** The UI reuses the existing API bearer (`api_bearer`). Machines
+send it as `Authorization: Bearer`. A browser signs in once: open
+`http://127.0.0.1:8787/ui`, paste the bearer into the form, and the form POSTs it
+to `/ui` (same-origin only). The handler sets the `agentd_token` cookie
+(**HttpOnly**, **SameSite=Strict**, 30 days), which then authenticates the page,
+its JSON calls, and the WS handshake. A `?token=` query param is NOT accepted on
+any route (a token in a URL lands in history and logs). Cookies do not isolate by
+port, so the API gate also demands a same-origin request (`Sec-Fetch-Site:
+same-origin` or a matching `Origin`) for every cookie-authenticated write and
+WebSocket handshake. `/ui` without a cookie answers 401 with the page, which shows
+the login form. The UI is served on the main listener only (never on
+`public_bind`). The server binds `127.0.0.1` by default and is reachable over
 Tailscale like the rest of the API. It is registered as a `[[channel]]
 kind = "web"` block (default enabled; optional `title`).
 
 ```
-GET  /ui                 # the SPA (sets the auth cookie from ?token= on first load)
+GET  /ui                 # the SPA (401 + login form without the cookie)
+POST /ui                 # sign-in: form field token, same-origin; sets the cookie
 GET  /ws                 # WebSocket: streams events + notifications, receives typed input
 /                        # redirects to /ui
 ```
@@ -652,8 +656,8 @@ curl -s -H "Authorization: Bearer change-me-bearer" http://127.0.0.1:8787/health
 go run ./cmd/agentd run "Reply with exactly the word PONG and nothing else"
 go run ./cmd/agentd chat
 
-# open the web UI (sets the auth cookie from ?token= on first load):
-open "http://127.0.0.1:8787/ui?token=change-me-bearer"
+# open the web UI and sign in with the bearer in its form:
+open "http://127.0.0.1:8787/ui"
 
 # the web UI is bearer-gated: 401 without, 200 with:
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8787/ui                                  # 401

@@ -43,6 +43,28 @@ type Conn struct {
 	writeMu sync.Mutex
 }
 
+// SameOrigin is the CSRF check for cookie-authenticated browser requests. Two
+// signals prove a same-origin request and either is enough: Fetch Metadata's
+// `Sec-Fetch-Site: same-origin`, or an Origin header naming exactly this
+// scheme://Host. A missing or "null" Origin is a refusal. The scheme is https
+// only for a TLS connection: a forwarded-proto header is not trusted (the
+// listeners that use this are not behind a TLS proxy). Same rule as the watch
+// channel's sameOrigin.
+func SameOrigin(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "same-origin") {
+		return true
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" || origin == "null" || r.Host == "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return strings.EqualFold(origin, scheme+"://"+r.Host)
+}
+
 // Upgrade performs the server handshake and hijacks the connection.
 func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 	if !strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") ||

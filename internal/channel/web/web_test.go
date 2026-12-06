@@ -90,8 +90,10 @@ func newStackWith(t *testing.T, ha harness.Adapter) (*httptest.Server, *web.Adap
 	}
 
 	srv := api.New("tok", mgr, bus, func() bool { return true })
-	srv.Mount("/ui", webCh.UIHandler())
+	srv.MountOpen("/ui", webCh.UIHandler(srv.CheckBearer, srv.Authorized))
+	srv.MountOpen("/{$}", webCh.RootHandler())
 	srv.Mount("/ws", webCh.WSHandler())
+	srv.Mount("/", webCh.RootHandler())
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
@@ -174,24 +176,19 @@ func TestUIServedBehindBearerGate(t *testing.T) {
 		t.Fatalf("UI response missing app shell (len=%d)", len(body))
 	}
 
-	// ?token= load -> 200 and sets the httponly auth cookie.
+	// ?token= load -> 401 and NO cookie (sign-in is a POST since item 14).
 	resp3, err := http.Get(ts.URL + "/ui?token=tok")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp3.Body.Close()
-	if resp3.StatusCode != http.StatusOK {
-		t.Fatalf("GET /ui?token= = %d, want 200", resp3.StatusCode)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnauthorized || len(resp3.Cookies()) != 0 {
+		t.Fatalf("GET /ui?token= = %d with %d cookies, want 401 and none", resp3.StatusCode, len(resp3.Cookies()))
 	}
-	var gotCookie bool
-	for _, c := range resp3.Cookies() {
-		if c.Name == "agentd_token" && c.Value == "tok" {
-			gotCookie = true
-		}
-	}
-	if !gotCookie {
-		t.Fatal("GET /ui?token= did not set the agentd_token cookie")
-	}
+}
+
+func bearer() http.Header {
+	return http.Header{"Authorization": []string{"Bearer tok"}}
 }
 
 // TestWSInputRoundTrip: an authenticated Go WS client connects, sends a typed
@@ -201,7 +198,7 @@ func TestUIServedBehindBearerGate(t *testing.T) {
 func TestWSInputRoundTrip(t *testing.T) {
 	ts, webCh := newStack(t)
 
-	conn, err := wsutil.Dial(wsURL(ts, "/ws?token=tok"), nil)
+	conn, err := wsutil.Dial(wsURL(ts, "/ws"), bearer())
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
@@ -267,7 +264,7 @@ func (claudeLikeAdapter) Send(ctx context.Context, h harness.Handle, in harness.
 func TestSingleVisibleReplyPerTurn(t *testing.T) {
 	ts, webCh := newStackWith(t, claudeLikeAdapter{})
 
-	conn, err := wsutil.Dial(wsURL(ts, "/ws?token=tok"), nil)
+	conn, err := wsutil.Dial(wsURL(ts, "/ws"), bearer())
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
@@ -336,7 +333,7 @@ drain:
 func TestNotificationOverWS(t *testing.T) {
 	ts, webCh := newStack(t)
 
-	conn, err := wsutil.Dial(wsURL(ts, "/ws?token=tok"), nil)
+	conn, err := wsutil.Dial(wsURL(ts, "/ws"), bearer())
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
@@ -370,7 +367,7 @@ func TestNotificationOverWS(t *testing.T) {
 // path) broadcasts a reply envelope to connected clients.
 func TestWSDeliversReplyEnvelope(t *testing.T) {
 	ts, webCh := newStack(t)
-	conn, err := wsutil.Dial(wsURL(ts, "/ws?token=tok"), nil)
+	conn, err := wsutil.Dial(wsURL(ts, "/ws"), bearer())
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
@@ -457,7 +454,7 @@ func TestEndToEndSchedulerNotifyToWebClient(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	conn, err := wsutil.Dial(wsURL(ts, "/ws?token=tok"), nil)
+	conn, err := wsutil.Dial(wsURL(ts, "/ws"), bearer())
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}

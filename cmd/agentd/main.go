@@ -559,8 +559,11 @@ func serve(args []string) {
 				log.Printf("agentd: web start failed: %v", err)
 				continue
 			}
-			// Serve the UI + WS on the shared server (bearer-gated).
-			srv.Mount("/ui", webCh.UIHandler())
+			// The UI page and its sign-in run before the bearer gate on the
+			// main listener only; the WS and the rest stay behind the gate,
+			// which also demands same-origin for cookie writes and the WS.
+			srv.MountOpen("/ui", webCh.UIHandler(srv.CheckBearer, srv.Authorized))
+			srv.MountOpen("/{$}", webCh.RootHandler())
 			srv.Mount("/ws", webCh.WSHandler())
 			srv.Mount("/", webCh.RootHandler())
 			hub.Register(webCh) // web is a notify sink: notifications push over its WS

@@ -236,9 +236,9 @@
   }
   // --- end markdown renderer ---
 
-  // ---- auth: token comes in ?token= on first load; server set an httponly
-  // cookie from it, so subsequent fetch/WS are authenticated by the cookie.
-  // We strip it from the URL for cleanliness. A 401 shows the login field.
+  // ---- auth: the login form POSTs the bearer to /ui, which sets an httponly
+  // cookie; fetch/WS are authenticated by the cookie. A stray ?token= in the
+  // URL is ignored by the server and scrubbed here. A 401 shows the login field.
   const url = new URL(location.href);
   const urlToken = url.searchParams.get("token");
   if(urlToken){ url.searchParams.delete("token"); history.replaceState({}, "", url.toString()); }
@@ -258,7 +258,11 @@
       h("input",{id:"tok",type:"password",placeholder:"bearer token",onkeydown:e=>{if(e.key==="Enter")go();}}),
       h("button",{class:"primary",onclick:go},"Connect")
     ));
-    function go(){ const t=$("#tok").value.trim(); if(t) location.href = "/ui?token="+encodeURIComponent(t); }
+    // Sign-in is a same-origin form POST: the bearer travels in the body, never in a URL.
+    function go(){ const t=$("#tok").value.trim(); if(!t) return;
+      const f=document.createElement("form"); f.method="POST"; f.action="/ui";
+      const i=document.createElement("input"); i.type="hidden"; i.name="token"; i.value=t;
+      f.appendChild(i); document.body.appendChild(f); f.submit(); }
   }
 
   function fmtPct(p){ return Math.round((p||0)*100)+"%"; }

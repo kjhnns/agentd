@@ -242,14 +242,15 @@ func (c *Client) Reset(ctx context.Context, id string) error {
 
 // Events opens the session's event WebSocket (GET /sessions/:id/events) and
 // streams normalized events until the connection closes or stop is called.
-// The bearer rides as a ?token= query param: a WebSocket handshake from a
-// browser cannot set a header and the server accepts both forms.
+// The bearer rides in the Authorization header of the handshake (the server
+// no longer accepts a ?token= query param).
 func (c *Client) Events(id string) (<-chan eventbus.Event, func(), error) {
 	u := "ws://" + c.Addr + "/sessions/" + url.PathEscape(id) + "/events"
+	h := http.Header{}
 	if c.Token != "" {
-		u += "?token=" + url.QueryEscape(c.Token)
+		h.Set("Authorization", "Bearer "+c.Token)
 	}
-	conn, err := wsutil.Dial(u, http.Header{})
+	conn, err := wsutil.Dial(u, h)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: event stream: %v", ErrUnreachable, err)
 	}

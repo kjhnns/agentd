@@ -39,3 +39,31 @@ func TestMountPublicBypassesBearerAndPublicHandlerIsRestricted(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenRoutesStayOffThePublicListener (hardening item 14): a MountOpen
+// route (the web UI sign-in) is served before the gate on the main listener
+// and never by the public listener; an exact pattern does not open the rest.
+func TestOpenRoutesStayOffThePublicListener(t *testing.T) {
+	bus := eventbus.New()
+	s := New("tok", session.NewManager(nil, bus, nil), bus, func() bool { return true })
+	s.MountOpen("/ui", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(299) }))
+	s.MountOpen("/{$}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(298) }))
+	for _, tc := range []struct {
+		h    http.Handler
+		path string
+		want int
+	}{
+		{s.Handler(), "/ui", 299},
+		{s.Handler(), "/", 298},
+		{s.Handler(), "/sessions", http.StatusUnauthorized},
+		{s.Handler(), "/ui/x", http.StatusUnauthorized},
+		{s.PublicHandler(), "/ui", http.StatusNotFound},
+		{s.PublicHandler(), "/", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		tc.h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Errorf("%s = %d, want %d", tc.path, rec.Code, tc.want)
+		}
+	}
+}
