@@ -14,6 +14,7 @@ package watch
 // every read returns the whole list.
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -46,13 +47,20 @@ const (
 )
 
 const (
-	feedQuietAfter  = 20 * time.Minute
-	feedEndedKeep   = 24 * time.Hour
-	feedDoneKeep    = 7 * 24 * time.Hour
-	feedMaxRows     = 200
-	feedTextCap     = 280
-	feedTitleCap    = 100
-	feedMaxEventLen = 64 << 10
+	feedQuietAfter = 20 * time.Minute
+	// feedUnconfirmedKeep: how long a hook row may wait for the scanner to
+	// confirm it is a Remote Control session. A child process of an rc
+	// session (a headless `claude -p`, a test run) inherits
+	// CLAUDE_CODE_ENVIRONMENT_KIND=bridge, so its hooks post too; the
+	// scanner never confirms such a session (no bridgeSessionId), and its
+	// row goes after this time without ever being shown or counted.
+	feedUnconfirmedKeep = 10 * time.Minute
+	feedEndedKeep       = 24 * time.Hour
+	feedDoneKeep        = 7 * 24 * time.Hour
+	feedMaxRows         = 200
+	feedTextCap         = 280
+	feedTitleCap        = 100
+	feedMaxEventLen     = 64 << 10
 )
 
 // FeedSession is one row of the feed.
@@ -91,6 +99,16 @@ type FeedSession struct {
 	// "failed: ...", and when.
 	ReplyStatus string    `json:"reply_status,omitempty"`
 	ReplyAt     time.Time `json:"reply_at,omitempty"`
+	// pendingNote: a needs_input or done transition happened before the
+	// scanner confirmed the session; Observe sends it at confirmation.
+	// In memory only.
+	pendingNote bool
+}
+
+// feedFile is the store's on-disk form: the cursor and the rows.
+type feedFile struct {
+	Seq  int64          `json:"seq"`
+	Rows []*FeedSession `json:"rows"`
 }
 
 // FeedEvent is what the hook posts. Fields are the hook's own input, trimmed.
@@ -121,7 +139,24 @@ type Feed struct {
 	sockets map[string]string
 	relay   Relay
 	limits  relayLimits
+	// confirm is on while the scanner runs (RunScanner). Then a row counts as
+	// a session only when the scanner has seen its process with a claude.ai
+	// id (BridgeID): rows without one are not shown, not notified, and pruned
+	// after feedUnconfirmedKeep. Subagents never get a row (the hook skips
+	// agent_id), so a loop session with many subagents counts once.
+	confirm bool
 }
+
+// ConfirmByScanner turns on the confirm rule. Call it before the feed
+// serves requests and start RunScanner right after.
+func (f *Feed) ConfirmByScanner() {
+	f.mu.Lock()
+	f.confirm = true
+	f.mu.Unlock()
+}
+
+// counted reports whether a row is a confirmed session (see Feed.confirm).
+func (f *Feed) counted(r *FeedSession) bool { return !f.confirm || r.BridgeID != "" }
 
 // OpenFeed loads the feed file (a missing file is an empty feed).
 func OpenFeed(path string) (*Feed, error) {
@@ -134,14 +169,25 @@ func OpenFeed(path string) (*Feed, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rows []*FeedSession
-	if err := json.Unmarshal(b, &rows); err != nil {
+	// The file is {"seq":N,"rows":[...]}, so a deletion's cursor survives a
+	// restart. A file written before 2026-12-06 is a bare array of rows.
+	var file feedFile
+	if t := bytes.TrimSpace(b); len(t) > 0 && t[0] == '[' {
+		err = json.Unmarshal(t, &file.Rows)
+	} else {
+		err = json.Unmarshal(b, &file)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("feed %s: %w", path, err)
 	}
-	for _, r := range rows {
+	f.seq = file.Seq
+	for _, r := range file.Rows {
 		if r.ID == "" {
 			continue
 		}
+		// Live means "seen by THIS process's scanner": a session that ended
+		// while agentd was down is not live, and its end keeps its old time.
+		r.Live = false
 		f.rows[r.ID] = r
 		if r.Seq > f.seq {
 			f.seq = r.Seq
@@ -177,6 +223,10 @@ func (f *Feed) Apply(ev FeedEvent) error {
 			if r.LastPrompt == "" {
 				r.LastPrompt = clip(p, feedTextCap)
 			}
+			if !f.counted(r) {
+				f.mu.Unlock()
+				return nil
+			}
 			f.seq++
 			r.Seq = f.seq
 			err := f.saveLocked()
@@ -184,6 +234,13 @@ func (f *Feed) Apply(ev FeedEvent) error {
 			f.mu.Unlock()
 			return err
 		}
+		f.mu.Unlock()
+		return nil
+	}
+	if ev.Event == "end" && r != nil && !f.counted(r) {
+		// A session the scanner never confirmed (a headless child) ended:
+		// it was never shown, so its row just goes.
+		delete(f.rows, ev.SessionID)
 		f.mu.Unlock()
 		return nil
 	}
@@ -243,6 +300,15 @@ func (f *Feed) Apply(ev FeedEvent) error {
 	}
 	transition := (r.State == FeedNeeds || r.State == FeedDone) && ev.Event != "start" &&
 		(before != r.State || ev.Event == "permission" || ev.Event == "stop")
+	if !f.counted(r) {
+		// Not confirmed as an rc session (yet): kept in memory only, no
+		// cursor move, no save, no wake, no notice. If the scanner confirms
+		// it, Observe shows it and sends the notice it held back.
+		r.pendingNote = transition || r.pendingNote && r.State != FeedWorking
+		r.UpdatedAt = now
+		f.mu.Unlock()
+		return nil
+	}
 	if transition {
 		r.Unread = true
 	}
@@ -302,8 +368,8 @@ func (f *Feed) Snapshot() ([]FeedSession, int64) {
 	now := f.now()
 	out := make([]FeedSession, 0, len(f.rows))
 	for _, r := range f.rows {
-		if r.Hidden || r.Title == "" {
-			continue // a session that never got a prompt is not interesting
+		if r.Hidden || r.Title == "" || !f.counted(r) {
+			continue // a session that never got a prompt, or not an rc session
 		}
 		c := *r
 		c.Quiet = c.State == FeedWorking && c.Background == 0 && now.Sub(c.UpdatedAt) > feedQuietAfter
@@ -342,28 +408,56 @@ func (f *Feed) wakeLocked() {
 	f.wake = make(chan struct{})
 }
 
-func (f *Feed) pruneLocked(now time.Time) {
+// pruneLocked drops old rows. pruned is true when a counted (visible) row
+// went, so the caller moves the cursor.
+func (f *Feed) pruneLocked(now time.Time) (pruned bool) {
+	drop := func(id string) {
+		if f.counted(f.rows[id]) {
+			pruned = true
+		}
+		delete(f.rows, id)
+	}
 	for id, r := range f.rows {
 		if r.Live {
+			continue
+		}
+		if !f.counted(r) {
+			// Never confirmed by the scanner: no rc session. StartedAt is
+			// when the hook row was made (UpdatedAt moves with every event).
+			if now.Sub(r.StartedAt) > feedUnconfirmedKeep {
+				drop(id)
+			}
 			continue
 		}
 		age := now.Sub(r.UpdatedAt)
 		if (r.State == FeedEnded || r.Hidden) && age > feedEndedKeep ||
 			r.State != FeedWorking && age > feedDoneKeep {
-			delete(f.rows, id)
+			drop(id)
 		}
 	}
 	if len(f.rows) <= feedMaxRows {
 		return
 	}
+	// Over the cap: drop unconfirmed rows first, then the oldest. A live
+	// row is never dropped (before, a live idle session with an old status
+	// time was the "oldest" row and was dropped right after each scan).
 	rows := make([]*FeedSession, 0, len(f.rows))
 	for _, r := range f.rows {
-		rows = append(rows, r)
+		if !r.Live {
+			rows = append(rows, r)
+		}
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].UpdatedAt.Before(rows[j].UpdatedAt) })
-	for _, r := range rows[:len(rows)-feedMaxRows] {
-		delete(f.rows, r.ID)
+	sort.Slice(rows, func(i, j int) bool {
+		ci, cj := f.counted(rows[i]), f.counted(rows[j])
+		if ci != cj {
+			return !ci
+		}
+		return rows[i].UpdatedAt.Before(rows[j].UpdatedAt)
+	})
+	for i := 0; i < len(rows) && len(f.rows) > feedMaxRows; i++ {
+		drop(rows[i].ID)
 	}
+	return
 }
 
 func (f *Feed) saveLocked() (err error) {
@@ -373,10 +467,12 @@ func (f *Feed) saveLocked() (err error) {
 	defer func() { f.dirty = err != nil }()
 	rows := make([]*FeedSession, 0, len(f.rows))
 	for _, r := range f.rows {
-		rows = append(rows, r)
+		if f.counted(r) {
+			rows = append(rows, r) // unconfirmed rows stay in memory only
+		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Seq < rows[j].Seq })
-	b, err := json.Marshal(rows)
+	b, err := json.Marshal(feedFile{Seq: f.seq, Rows: rows})
 	if err != nil {
 		return err
 	}

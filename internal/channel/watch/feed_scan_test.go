@@ -170,3 +170,23 @@ func TestObserveKeepsOldLiveSessions(t *testing.T) {
 		t.Fatalf("a live session idle for 10 days is still listed, got %+v", rows)
 	}
 }
+
+// Neon R1 HIGH (part): a session file that stays unparseable for over a
+// minute is crash residue; it must not make every scan incomplete.
+func TestScanIgnoresOldBrokenSessionFile(t *testing.T) {
+	s, _ := fakeHost(t, "idle", false)
+	p := filepath.Join(s.SessionsDir, "400.json")
+	if err := os.WriteFile(p, []byte(`{"pid":4`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, complete := s.Scan(); complete {
+		t.Fatal("a fresh broken file must make the scan incomplete")
+	}
+	old := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, complete := s.Scan(); !complete {
+		t.Fatal("an old broken file must not block the scan")
+	}
+}

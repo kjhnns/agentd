@@ -670,6 +670,7 @@ func serve(args []string) {
 				}
 				if home, err := os.UserHomeDir(); err == nil {
 					host, _ := os.Hostname()
+					feed.ConfirmByScanner()
 					go feed.RunScanner(ctx, watch.NewScanner(home, host), 10*time.Second)
 				}
 				log.Printf("agentd: agent feed on (/watch/feed, notify=%v, scanner every 10s)", c.FeedNotify)

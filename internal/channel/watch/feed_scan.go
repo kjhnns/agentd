@@ -42,14 +42,25 @@ type SessionObs struct {
 }
 
 // Observe folds one scan into the feed. When the scan was complete, rows of
-// sessions not in live are ended (an incomplete scan ends nothing). It never
-// sends a notification: the hooks own those moments.
+// sessions not in live are ended (an incomplete scan ends nothing). The hooks
+// own the notification moments; Observe only sends one a hook event raised
+// before the session was confirmed (pendingNote).
 func (f *Feed) Observe(live []SessionObs, complete bool) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	var notes []FeedSession
+	defer func() {
+		f.mu.Unlock()
+		if f.notify != nil {
+			for _, n := range notes {
+				go f.notify(n)
+			}
+		}
+	}()
 	now := f.now()
 	seen := map[string]bool{}
+	bridgeOf := map[string]string{} // claude.ai id -> the live session id
 	changed := false
+	live = onePerBridge(live)
 	for _, o := range live {
 		if !validSessionID(o.SessionID) {
 			continue
@@ -77,6 +88,7 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 		}
 		if o.BridgeID != "" && validBridgeID(o.BridgeID) {
 			r.BridgeID = o.BridgeID
+			bridgeOf[o.BridgeID] = o.SessionID
 		}
 		// The scan's title always wins over a hook's prompt title: the hook
 		// may only have seen a later prompt of an older session.
@@ -116,6 +128,14 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 				r.State, r.Activity = FeedDone, ""
 			}
 		}
+		if before.BridgeID == "" && r.BridgeID != "" && r.pendingNote {
+			// Confirmed now: send the notice a hook event held back.
+			r.pendingNote = false
+			if r.State == FeedNeeds || r.State == FeedDone {
+				r.Unread = true
+				notes = append(notes, *r)
+			}
+		}
 		if *r != before {
 			f.seq++
 			r.Seq = f.seq
@@ -125,7 +145,17 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 			changed = true
 		}
 	}
-	for _, r := range f.rows {
+	for id, r := range f.rows {
+		// One claude.ai session, one row: after /clear or a resume the CLI
+		// gives the same rc session a new session id; the old row goes.
+		if cur, ok := bridgeOf[r.BridgeID]; ok && cur != id && !seen[id] {
+			delete(f.rows, id)
+			delete(f.sockets, id)
+			f.seq++
+			changed = true
+			continue
+		}
+		wasLive := r.Live
 		if complete && !seen[r.ID] && r.Live {
 			r.Live = false
 			delete(f.sockets, r.ID)
@@ -135,18 +165,52 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 			r.State, r.Need, r.Activity, r.Background = FeedEnded, "", "", 0
 			f.seq++
 			r.Seq = f.seq
-			r.UpdatedAt = now
+			if wasLive {
+				// Seen ending now. A session that ended while agentd was
+				// down keeps its last time (it must not count as today's).
+				r.UpdatedAt = now
+			}
 			changed = true
 		}
 	}
+	// Prune on every scan, so unconfirmed rows go on time even when no
+	// live row changed.
+	if f.pruneLocked(now) {
+		f.seq++ // a row left the list: clients must see a new cursor
+		changed = true
+	}
 	if changed {
-		f.pruneLocked(now)
 		_ = f.saveLocked()
 		f.wakeLocked()
 	}
 }
 
 const backgroundActivity = "Background task running"
+
+// onePerBridge keeps one observation per claude.ai id: the newest process
+// (StartedAt), then the larger session id. Two processes of one rc session
+// (an overlap during a resume) are one session.
+func onePerBridge(live []SessionObs) []SessionObs {
+	best := map[string]int{}
+	out := make([]SessionObs, 0, len(live))
+	for _, o := range live {
+		if o.BridgeID == "" {
+			out = append(out, o)
+			continue
+		}
+		i, ok := best[o.BridgeID]
+		if !ok {
+			best[o.BridgeID] = len(out)
+			out = append(out, o)
+			continue
+		}
+		c := out[i]
+		if o.StartedAt.After(c.StartedAt) || o.StartedAt.Equal(c.StartedAt) && o.SessionID > c.SessionID {
+			out[i] = o
+		}
+	}
+	return out
+}
 
 func validBridgeID(id string) bool {
 	return strings.HasPrefix(id, "session_") && validSessionID(id)
@@ -165,8 +229,9 @@ type Scanner struct {
 }
 
 const (
-	scanMaxLine   = 1 << 20 // a longer transcript line is skipped, never buffered whole
-	scanTitleKeep = 200     // runes of a title kept in the cache
+	scanBrokenAfter = time.Minute // an unparseable session file older than this is ignored
+	scanMaxLine     = 1 << 20     // a longer transcript line is skipped, never buffered whole
+	scanTitleKeep   = 200         // runes of a title kept in the cache
 )
 
 type titleCache struct {
@@ -237,7 +302,12 @@ func (s *Scanner) Scan() (out []SessionObs, complete bool) {
 		}
 		var sf sessionFile
 		if json.Unmarshal(b, &sf) != nil {
-			complete = false // most likely caught mid-write
+			// Most likely caught mid-write: then nothing may be taken as
+			// gone. A file that stays broken for a minute is residue of a
+			// crash and must not block every later scan.
+			if info, err := e.Info(); err != nil || time.Since(info.ModTime()) < scanBrokenAfter {
+				complete = false
+			}
 			continue
 		}
 		if sf.BridgeSessionID == "" || !validSessionID(sf.SessionID) || string(sf.ProcStart) == "" {
