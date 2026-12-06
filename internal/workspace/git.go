@@ -61,7 +61,8 @@ func (w *Workspace) git(args ...string) (string, error) {
 // gitCtx runs git in its own process group (procgroup). When ctx ends, the
 // whole group is killed (git may run hooks, pagers, ssh); when git exits,
 // what is left of its group (a hook's background job holding the pipe) is
-// killed too. git's own background gc detaches with setsid and keeps running.
+// killed too. Auto maintenance runs in the foreground (gitIdentity), under
+// the same deadline.
 func (w *Workspace) gitCtx(ctx context.Context, args ...string) (string, error) {
 	full := append([]string{"-C", w.Root}, append(gitIdentity, args...)...)
 	cmd := procgroup.CommandContext(ctx, "git", full...)
@@ -187,12 +188,15 @@ func statusPaths(out string) (paths, untracked []string) {
 }
 
 // nestedRepos finds untracked repositories without descending into them.
-func (w *Workspace) nestedRepos(untracked []string) ([]string, error) {
+func (w *Workspace) nestedRepos(ctx context.Context, untracked []string) ([]string, error) {
 	var nested []string
 	for _, path := range untracked {
 		err := filepath.WalkDir(filepath.Join(w.Root, path), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("scan for nested repos: %w", err) // the shared deadline
 			}
 			if !d.IsDir() {
 				return nil
@@ -230,7 +234,7 @@ func (w *Workspace) GitCommitAll(msg string) (string, error) {
 
 func (w *Workspace) commitStatus(ctx context.Context, msg, status string, summarize bool) (string, error) {
 	_, untracked := statusPaths(status)
-	nested, err := w.nestedRepos(untracked)
+	nested, err := w.nestedRepos(ctx, untracked)
 	if err != nil {
 		return "", err
 	}
