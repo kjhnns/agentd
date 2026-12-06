@@ -196,6 +196,8 @@ func (a *Adapter) Send(ctx context.Context, opaque harness.Handle, in harness.In
 	}()
 	cmd := exec.CommandContext(runCtx, a.bin, buildArgs(h.cfg, thread)...)
 	cmd.Dir = h.cfg.Cwd
+	// The model and its tools get an allow-listed environment, not agentd's.
+	cmd.Env = harness.CodexChildEnv()
 	cmd.Stdin = strings.NewReader(in.Text)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

@@ -221,6 +221,8 @@ func (a *Adapter) Start(ctx context.Context, cfg harness.SessionConfig) (harness
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
+	// The model and its tools get an allow-listed environment, not agentd's.
+	cmd.Env = harness.ClaudeChildEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()

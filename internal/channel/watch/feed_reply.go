@@ -29,6 +29,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/kjhnns/agentd/internal/harness"
 )
 
 const (
@@ -203,7 +205,9 @@ func ClaudeRelay(bin, guard, model string) Relay {
 			"--strict-mcp-config", "--setting-sources", "user", "--settings", string(hook),
 			"--no-session-persistence", prompt)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "SESSION_FEED=off",
+		// Allow-listed claude environment first, then the relay's own
+		// variables (later entries win, so the relay values cannot be shadowed).
+		cmd.Env = append(harness.ClaudeChildEnv(), "SESSION_FEED=off",
 			"AGENTD_RELAY_TO="+to, "AGENTD_RELAY_MSG_FILE="+msgFile, "AGENTD_RELAY_STATE="+filepath.Join(dir, "sent"))
 		// Its own process group, killed whole on timeout, and a bounded wait
 		// for pipes a stray child might hold.
