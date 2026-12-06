@@ -34,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kjhnns/agentd/internal/harness"
 	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
@@ -41,8 +42,20 @@ import (
 // user.name/user.email are unset. Auto maintenance runs in the foreground:
 // a detached gc would be killed with git's process group if git exited
 // before the gc child called setsid. It stays under the operation deadline.
+// The model can write .git/config and .git/hooks, so hooks and the fsmonitor
+// command are off for every workspace git call. Other repo-config exec paths
+// (filters, gpg.program, submodules) stay: they run as the same user the model
+// already is, and gitEnv keeps agentd's secrets out of their environment.
 var gitIdentity = []string{"-c", "user.name=agentd", "-c", "user.email=agentd@localhost",
-	"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"}
+	"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
+	"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
+
+// gitEnv is the environment of a workspace git call: the child env allow list
+// (no agentd secrets, no inherited GIT_* overrides), no credential prompt, and
+// no optional index.lock for status, so a killed status leaves no lock.
+func gitEnv() []string {
+	return append(harness.ChildEnv(os.Environ(), nil, nil), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+}
 
 // gitOpTimeout bounds one git OPERATION: a single helper call, or the whole
 // status-add-commit sequence of an autocommit. Several of them run under the
@@ -66,12 +79,10 @@ func (w *Workspace) git(args ...string) (string, error) {
 func (w *Workspace) gitCtx(ctx context.Context, args ...string) (string, error) {
 	full := append([]string{"-C", w.Root}, append(gitIdentity, args...)...)
 	cmd := procgroup.CommandContext(ctx, "git", full...)
-	// Never wait for a credential prompt; status takes no optional index.lock,
-	// so a killed status leaves no lock behind.
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = gitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return string(out), fmt.Errorf("git %s: timed out (operation bound %s, process group killed; a stale .git/index.lock may be left in %s): %w",
+		return string(out), fmt.Errorf("git %s: timed out (operation bound %s, process group killed; a stale .git/index.lock or .git/objects/maintenance.lock may be left in %s): %w",
 			strings.Join(args, " "), gitOpTimeout, w.Root, ctx.Err())
 	}
 	if err != nil {
@@ -284,11 +295,24 @@ func (w *Workspace) AutoCommit(prefix string) (string, error) {
 	if ok, err := w.isGitRepo(ctx); err != nil || !ok {
 		return "", err
 	}
+	w.noteStaleMaintenanceLock()
 	out, err := w.gitCtx(ctx, "status", "--porcelain", "-z")
 	if err != nil || out == "" {
 		return "", err
 	}
 	return w.commitStatus(ctx, prefix, out, true)
+}
+
+// noteStaleMaintenanceLock logs an objects/maintenance.lock older than two
+// operation bounds (a killed foreground maintenance can leave one; git then
+// skips maintenance). It never removes the lock: age does not prove that no
+// git process holds it, so removal is left to a human.
+func (w *Workspace) noteStaleMaintenanceLock() {
+	lock := filepath.Join(w.Root, ".git", "objects", "maintenance.lock")
+	if fi, err := os.Stat(lock); err == nil && time.Since(fi.ModTime()) > 2*gitOpTimeout {
+		log.Printf("workspace %s: %s is %s old; git skips auto maintenance until it is removed (left in place)",
+			w.Name, lock, time.Since(fi.ModTime()).Round(time.Second))
+	}
 }
 
 // summarizeChanges builds a compact, informative commit subject from changed

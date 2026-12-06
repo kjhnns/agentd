@@ -149,15 +149,15 @@ func TestAutoCommitCachesRepoAndCommitsPartialAdd(t *testing.T) {
 	script := `#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
-    status|--is-inside-work-tree) echo "$arg" >> "$J2_GIT_CALLS" ;;
+    status|--is-inside-work-tree) echo "$arg" >> 'CALLS' ;;
     add) adding=1 ;;
   esac
 done
-if [ "$adding" = 1 ] && [ "$J2_SKIP_ADD" = 1 ]; then
+if [ "$adding" = 1 ] && [ -e 'SKIP' ]; then
   echo "error: unable to index file 'bad-path'" >&2
   exit 1
 fi
-"$J2_REAL_GIT" "$@"
+'REALGIT' "$@"
 result=$?
 if [ "$adding" = 1 ] && [ "$result" = 0 ]; then
   echo "error: unable to index file 'bad-path'" >&2
@@ -165,11 +165,12 @@ if [ "$adding" = 1 ] && [ "$result" = 0 ]; then
 fi
 exit "$result"
 `
+	// Paths are baked in: workspace git gets only the child env allow list.
+	skip := filepath.Join(bin, "skip-add")
+	script = strings.NewReplacer("CALLS", calls, "SKIP", skip, "REALGIT", realGit).Replace(script)
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("J2_REAL_GIT", realGit)
-	t.Setenv("J2_GIT_CALLS", calls)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if err := os.WriteFile(w.ContextMD(), []byte("staged despite warning"), 0o644); err != nil {
 		t.Fatal(err)
@@ -193,7 +194,9 @@ exit "$result"
 	if err != nil || out != "staged despite warning" {
 		t.Fatalf("committed=%q err=%v", out, err)
 	}
-	t.Setenv("J2_SKIP_ADD", "1")
+	if err := os.WriteFile(skip, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(w.ContextMD(), []byte("cannot stage"), 0o644); err != nil {
 		t.Fatal(err)
 	}

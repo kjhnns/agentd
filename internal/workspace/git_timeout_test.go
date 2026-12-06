@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kjhnns/agentd/internal/harness"
 	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
@@ -133,4 +134,43 @@ func isZombie(pid int) bool {
 	s := string(b)
 	i := strings.LastIndexByte(s, ')')
 	return i >= 0 && i+2 < len(s) && s[i+2] == 'Z'
+}
+
+// TestGitEnvHoldsOnlyAllowList: a workspace git child gets the child env
+// allow list plus the two GIT_* switches agentd sets, never another variable
+// of agentd's environment (a fake secret, an inherited GIT_* override).
+func TestGitEnvHoldsOnlyAllowList(t *testing.T) {
+	dir := t.TempDir()
+	dump := filepath.Join(dir, "env")
+	// The fake git copies its exec-time environment (not the shell's view).
+	fakeGit(t, dir, "tr '\\0' '\\n' < /proc/$$/environ > "+dump+"\n")
+	t.Setenv("SECRET_X", "leak")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.hookspath=/tmp/evil'")
+	w := &Workspace{Name: "env", Root: dir}
+	if _, err := w.git("status"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{"GIT_TERMINAL_PROMPT": true, "GIT_OPTIONAL_LOCKS": true}
+	for _, kv := range harness.ChildEnv(os.Environ(), nil, nil) {
+		k, _, _ := strings.Cut(kv, "=")
+		allowed[k] = true
+	}
+	if allowed["SECRET_X"] || allowed["GIT_CONFIG_PARAMETERS"] {
+		t.Fatal("test setup: the allow list itself holds the probe variables")
+	}
+	var keys int
+	for _, kv := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		k, _, _ := strings.Cut(kv, "=")
+		keys++
+		if !allowed[k] {
+			t.Errorf("git child env holds %q, outside the allow list", k)
+		}
+	}
+	if keys < 2 || !strings.Contains(string(raw), "GIT_TERMINAL_PROMPT=0") {
+		t.Fatalf("env dump looks wrong:\n%s", raw)
+	}
 }
