@@ -3,7 +3,9 @@
 package workspace
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,8 +62,12 @@ func TestGitPipeHolderDoesNotBlock(t *testing.T) {
 			if took := time.Since(start); took > procgroup.DefaultWaitDelay {
 				t.Errorf("git took %s: the pipe holder was not killed", took)
 			}
-			if (err != nil) != (code == "1") {
-				t.Errorf("exit %s: err = %v", code, err)
+			var exit *exec.ExitError
+			if code == "1" && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+				t.Errorf("exit 1: err = %v, want exit status 1 through the wrap", err)
+			}
+			if code == "0" && err != nil {
+				t.Errorf("exit 0: err = %v", err)
 			}
 			waitGone(t, pidFile)
 		})

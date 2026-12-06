@@ -38,8 +38,11 @@ import (
 )
 
 // gitIdentity pins a commit identity so autocommits work even where
-// user.name/user.email are unset.
-var gitIdentity = []string{"-c", "user.name=agentd", "-c", "user.email=agentd@localhost"}
+// user.name/user.email are unset. Auto maintenance runs in the foreground:
+// a detached gc would be killed with git's process group if git exited
+// before the gc child called setsid. It stays under the operation deadline.
+var gitIdentity = []string{"-c", "user.name=agentd", "-c", "user.email=agentd@localhost",
+	"-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"}
 
 // gitOpTimeout bounds one git OPERATION: a single helper call, or the whole
 // status-add-commit sequence of an autocommit. Several of them run under the
