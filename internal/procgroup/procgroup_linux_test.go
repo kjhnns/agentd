@@ -144,7 +144,7 @@ func TestReapWaitsForInFlightKill(t *testing.T) {
 	}
 	pid := c.Process.Pid
 	done := make(chan error, 1)
-	go func() { done <- c.Wait() }()
+	go func() { done <- c.Wait(); close(done) }()
 	var released atomic.Bool
 	t.Cleanup(func() { // on an early failure: unblock the hook, join Wait
 		if released.CompareAndSwap(false, true) {
@@ -171,7 +171,6 @@ func TestReapWaitsForInFlightKill(t *testing.T) {
 	close(release)
 	select {
 	case <-done:
-		done <- nil // for the cleanup
 	case <-time.After(3 * time.Second):
 		t.Fatal("Wait did not return after the kill finished")
 	}
