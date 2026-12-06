@@ -82,21 +82,22 @@ func (c *Cmd) Run() error {
 }
 
 // Output runs the command and returns its stdout. Like exec.Cmd.Output, an
-// *exec.ExitError carries the stderr output when Stderr was not set.
+// *exec.ExitError carries stderr when Stderr was not set (the first 64 KiB).
 func (c *Cmd) Output() ([]byte, error) {
 	if c.Stdout != nil {
 		return nil, errors.New("exec: Stdout already set")
 	}
-	var out, stderr bytes.Buffer
+	var out bytes.Buffer
+	stderr := &capped{max: 64 << 10}
 	c.Stdout = &out
 	capture := c.Stderr == nil
 	if capture {
-		c.Stderr = &stderr
+		c.Stderr = stderr
 	}
 	err := c.Run()
 	var ee *exec.ExitError
 	if capture && errors.As(err, &ee) {
-		ee.Stderr = stderr.Bytes()
+		ee.Stderr = stderr.b.Bytes()
 	}
 	return out.Bytes(), err
 }
@@ -110,4 +111,17 @@ func (c *Cmd) CombinedOutput() ([]byte, error) {
 	c.Stdout, c.Stderr = &b, &b
 	err := c.Run()
 	return b.Bytes(), err
+}
+
+// capped keeps the first max bytes written and drops the rest.
+type capped struct {
+	b   bytes.Buffer
+	max int
+}
+
+func (w *capped) Write(p []byte) (int, error) {
+	if room := w.max - w.b.Len(); room > 0 {
+		w.b.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
 }

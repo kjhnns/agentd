@@ -92,8 +92,10 @@ func TestCancelHookAfterReapIsNoop(t *testing.T) {
 	defer cancel()
 	c := CommandContext(ctx, "true")
 	var hookErr error
+	entered := make(chan struct{})
 	orig := c.Cancel
 	c.Cancel = func() error {
+		close(entered)
 		for ppid(c.Process.Pid) == os.Getpid() { // until Wait reaped the leader
 			time.Sleep(time.Millisecond)
 		}
@@ -108,6 +110,7 @@ func TestCancelHookAfterReapIsNoop(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	cancel()
+	<-entered // the hook runs before Wait, so exec cannot skip it
 	if err := c.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
@@ -142,8 +145,19 @@ func TestReapWaitsForInFlightKill(t *testing.T) {
 	pid := c.Process.Pid
 	done := make(chan error, 1)
 	go func() { done <- c.Wait() }()
+	var released atomic.Bool
+	t.Cleanup(func() { // on an early failure: unblock the hook, join Wait
+		if released.CompareAndSwap(false, true) {
+			close(release)
+		}
+		<-done
+	})
 	cancel()
-	<-entered // SIGKILL sent, the hook still holds the lock
+	select {
+	case <-entered: // SIGKILL sent, the hook still holds the lock
+	case <-time.After(3 * time.Second):
+		t.Fatal("the Cancel hook did not run")
+	}
 	time.Sleep(300 * time.Millisecond)
 	select {
 	case err := <-done:
@@ -153,9 +167,11 @@ func TestReapWaitsForInFlightKill(t *testing.T) {
 	if ppid(pid) != os.Getpid() || state(pid) != 'Z' {
 		t.Fatalf("leader %d is not our unreaped zombie during the kill (state %q)", pid, state(pid))
 	}
+	released.Store(true)
 	close(release)
 	select {
 	case <-done:
+		done <- nil // for the cleanup
 	case <-time.After(3 * time.Second):
 		t.Fatal("Wait did not return after the kill finished")
 	}
