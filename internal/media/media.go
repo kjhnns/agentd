@@ -106,7 +106,7 @@ func (s *Service) record(event string, a Artifact, req Request, errMsg string) {
 	if s.Log == nil {
 		return
 	}
-	_ = s.Log.Append("media", map[string]any{
+	s.Log.Note("media", map[string]any{
 		"event": event, "id": a.ID, "source": req.Source, "chat": req.ChatLabel,
 		"kind": string(a.Kind), "mime": a.Mime, "name": a.Name, "bytes": a.Size,
 		"error": errMsg,
@@ -297,7 +297,7 @@ func (s *Service) Sweep() int {
 		}
 	}
 	if removed > 0 && s.Log != nil {
-		_ = s.Log.Append("media", map[string]any{"event": "swept", "removed": removed})
+		s.Log.Note("media", map[string]any{"event": "swept", "removed": removed})
 	}
 	return removed
 }

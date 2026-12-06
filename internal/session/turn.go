@@ -197,7 +197,7 @@ func (m *Manager) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, err
 		}
 	}
 	if m.log != nil {
-		_ = m.log.Append("input", map[string]string{"session": id, "text": req.Text})
+		m.log.Note("input", map[string]string{"session": id, "text": req.Text})
 	}
 
 	turnID := newID()
@@ -312,7 +312,7 @@ func (m *Manager) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, err
 		if cerr != nil {
 			log.Printf("session %s: workspace autocommit failed: %v", id, cerr)
 		} else if sha != "" && m.log != nil {
-			_ = m.log.Append("workspace_commit", map[string]string{"session": id, "workspace": s.ws.Name, "commit": sha})
+			m.log.Note("workspace_commit", map[string]string{"session": id, "workspace": s.ws.Name, "commit": sha})
 		}
 	}
 

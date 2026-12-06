@@ -22,6 +22,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -31,15 +32,44 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
 // gitIdentity pins a commit identity so autocommits work even where
 // user.name/user.email are unset.
 var gitIdentity = []string{"-c", "user.name=agentd", "-c", "user.email=agentd@localhost"}
 
+// gitOpTimeout bounds one git OPERATION: a single helper call, or the whole
+// status-add-commit sequence of an autocommit. Several of them run under the
+// session lock (post-turn autocommit, reset and idle checkpoints), so a hung
+// git must not wedge the session. A normal status in the main workspace takes
+// tens of milliseconds. A var so tests can shorten it.
+var gitOpTimeout = 2 * time.Minute
+
+// git runs one git command with its own gitOpTimeout bound.
 func (w *Workspace) git(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitOpTimeout)
+	defer cancel()
+	return w.gitCtx(ctx, args...)
+}
+
+// gitCtx runs git in its own process group (procgroup). When ctx ends, the
+// whole group is killed (git may run hooks, pagers, ssh); when git exits,
+// what is left of its group (a hook's background job holding the pipe) is
+// killed too. git's own background gc detaches with setsid and keeps running.
+func (w *Workspace) gitCtx(ctx context.Context, args ...string) (string, error) {
 	full := append([]string{"-C", w.Root}, append(gitIdentity, args...)...)
-	out, err := exec.Command("git", full...).CombinedOutput()
+	cmd := procgroup.CommandContext(ctx, "git", full...)
+	// Never wait for a credential prompt; status takes no optional index.lock,
+	// so a killed status leaves no lock behind.
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return string(out), fmt.Errorf("git %s: timed out (operation bound %s, process group killed; a stale .git/index.lock may be left in %s): %w",
+			strings.Join(args, " "), gitOpTimeout, w.Root, ctx.Err())
+	}
 	if err != nil {
 		return string(out), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -54,15 +84,27 @@ func GitAvailable() bool {
 
 // IsGitRepo reports whether the workspace root is inside a git work tree.
 func (w *Workspace) IsGitRepo() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), gitOpTimeout)
+	defer cancel()
+	ok, _ := w.isGitRepo(ctx)
+	return ok
+}
+
+// isGitRepo is IsGitRepo under the caller's deadline. A probe that ran out of
+// time is an error, not "not a repository".
+func (w *Workspace) isGitRepo(ctx context.Context) (bool, error) {
 	if w.gitRepo.Load() {
-		return true
+		return true, nil
 	}
-	out, err := w.git("rev-parse", "--is-inside-work-tree")
+	out, err := w.gitCtx(ctx, "rev-parse", "--is-inside-work-tree")
+	if err != nil && ctx.Err() != nil {
+		return false, err
+	}
 	ok := err == nil && strings.TrimSpace(out) == "true"
 	if ok {
 		w.gitRepo.Store(true)
 	}
-	return ok
+	return ok, nil
 }
 
 // gitignore keeps transient noise out of history while TRACKING everything
@@ -172,15 +214,18 @@ func (w *Workspace) nestedRepos(untracked []string) ([]string, error) {
 }
 
 // GitCommitAll stages everything and commits with msg, returning the short hash.
+// The whole sequence shares one gitOpTimeout deadline.
 func (w *Workspace) GitCommitAll(msg string) (string, error) {
-	out, err := w.git("status", "--porcelain", "-z")
+	ctx, cancel := context.WithTimeout(context.Background(), gitOpTimeout)
+	defer cancel()
+	out, err := w.gitCtx(ctx, "status", "--porcelain", "-z")
 	if err != nil || out == "" {
 		return "", err
 	}
-	return w.commitStatus(msg, out, false)
+	return w.commitStatus(ctx, msg, out, false)
 }
 
-func (w *Workspace) commitStatus(msg, status string, summarize bool) (string, error) {
+func (w *Workspace) commitStatus(ctx context.Context, msg, status string, summarize bool) (string, error) {
 	_, untracked := statusPaths(status)
 	nested, err := w.nestedRepos(untracked)
 	if err != nil {
@@ -190,8 +235,11 @@ func (w *Workspace) commitStatus(msg, status string, summarize bool) (string, er
 	for _, path := range nested {
 		args = append(args, ":(top,exclude,literal)"+path)
 	}
-	_, addErr := w.git(args...)
-	if _, err := w.git("diff", "--cached", "--quiet"); err == nil {
+	_, addErr := w.gitCtx(ctx, args...)
+	if addErr != nil && ctx.Err() != nil {
+		return "", addErr // out of time: report the add, not the next step
+	}
+	if _, err := w.gitCtx(ctx, "diff", "--cached", "--quiet"); err == nil {
 		return "", addErr
 	} else {
 		var exit *exec.ExitError
@@ -200,16 +248,16 @@ func (w *Workspace) commitStatus(msg, status string, summarize bool) (string, er
 		}
 	}
 	if summarize {
-		staged, err := w.git("diff", "--cached", "--name-only", "-z")
+		staged, err := w.gitCtx(ctx, "diff", "--cached", "--name-only", "-z")
 		if err != nil {
 			return "", err
 		}
 		msg += ": " + summarizeChanges(strings.Split(strings.TrimSuffix(staged, "\x00"), "\x00"))
 	}
-	if _, err := w.git("commit", "-m", msg); err != nil {
+	if _, err := w.gitCtx(ctx, "commit", "-m", msg); err != nil {
 		return "", err
 	}
-	out, err := w.git("rev-parse", "--short", "HEAD")
+	out, err := w.gitCtx(ctx, "rev-parse", "--short", "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -219,16 +267,21 @@ func (w *Workspace) commitStatus(msg, status string, summarize bool) (string, er
 	return strings.TrimSpace(out), nil
 }
 
-// AutoCommit commits changed workspace files and logs any partial staging failure.
+// AutoCommit commits changed workspace files and logs any partial staging
+// failure. The repo probe, status, add, diff, commit and rev-parse steps share one
+// gitOpTimeout deadline, so the caller's session lock is held for at most
+// about that long.
 func (w *Workspace) AutoCommit(prefix string) (string, error) {
-	if !w.IsGitRepo() {
-		return "", nil
+	ctx, cancel := context.WithTimeout(context.Background(), gitOpTimeout)
+	defer cancel()
+	if ok, err := w.isGitRepo(ctx); err != nil || !ok {
+		return "", err
 	}
-	out, err := w.git("status", "--porcelain", "-z")
+	out, err := w.gitCtx(ctx, "status", "--porcelain", "-z")
 	if err != nil || out == "" {
 		return "", err
 	}
-	return w.commitStatus(prefix, out, true)
+	return w.commitStatus(ctx, prefix, out, true)
 }
 
 // summarizeChanges builds a compact, informative commit subject from changed

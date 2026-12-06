@@ -30,6 +30,9 @@ type Log struct {
 	f      *os.File
 	path   string
 	broken error // a failed append could not be rolled back
+
+	failMu   sync.Mutex
+	failures map[string]int // Note failures per error kind
 }
 
 // Open opens (creating parent dirs as needed) the JSONL file for appending.
@@ -125,34 +128,95 @@ func (l *Log) Path() string { return l.path }
 // Append marshals payload, writes one JSON line, and fsyncs before returning.
 // The fsync makes the record durable against a crash the instant it returns.
 func (l *Log) Append(recordType string, payload any) error {
+	_, err := l.appendKind(recordType, payload)
+	return err
+}
+
+// Error kinds of a failed append, as Note counts them.
+const (
+	FailMarshal = "marshal"
+	FailRefused = "refused" // appends stopped after a failed rollback
+	FailStat    = "stat"
+	FailWrite   = "write"
+	FailFsync   = "fsync"
+)
+
+// appendKind is Append that also names the step that failed.
+func (l *Log) appendKind(recordType string, payload any) (string, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("runlog marshal payload: %w", err)
+		return FailMarshal, fmt.Errorf("runlog marshal payload: %w", err)
 	}
 	rec := Record{TS: time.Now().UTC(), Type: recordType, Data: data}
 	line, err := json.Marshal(rec)
 	if err != nil {
-		return fmt.Errorf("runlog marshal record: %w", err)
+		return FailMarshal, fmt.Errorf("runlog marshal record: %w", err)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.broken != nil {
-		return fmt.Errorf("runlog refuses appends after a failed rollback: %w", l.broken)
+		return FailRefused, fmt.Errorf("runlog refuses appends after a failed rollback: %w", l.broken)
 	}
 	st, err := l.f.Stat()
 	if err != nil {
-		return fmt.Errorf("runlog stat: %w", err)
+		return FailStat, fmt.Errorf("runlog stat: %w", err)
 	}
 	size := st.Size()
 	if _, err := l.f.Write(append(line, '\n')); err != nil {
 		l.rollback(size)
-		return fmt.Errorf("runlog write: %w", err)
+		return FailWrite, fmt.Errorf("runlog write: %w", err)
 	}
 	if err := l.f.Sync(); err != nil {
 		l.rollback(size)
-		return fmt.Errorf("runlog fsync: %w", err)
+		return FailFsync, fmt.Errorf("runlog fsync: %w", err)
 	}
-	return nil
+	return "", nil
+}
+
+// Note is Append for best-effort records whose caller goes on after a
+// failure. A failure is counted per error kind and logged at the 1st, 10th,
+// 100th, ... failure of that kind, so a broken disk shows up in the journal
+// without one line per record. The payload is never logged (it can hold
+// private message text). A nil Log is a no-op.
+func (l *Log) Note(recordType string, payload any) {
+	if l == nil {
+		return
+	}
+	kind, err := l.appendKind(recordType, payload)
+	if err == nil {
+		return
+	}
+	l.failMu.Lock()
+	if l.failures == nil {
+		l.failures = make(map[string]int)
+	}
+	l.failures[kind]++
+	n := l.failures[kind]
+	l.failMu.Unlock()
+	if !logWorthy(n) {
+		return
+	}
+	if kind == FailMarshal {
+		// A custom marshaler may put payload text into its error: log no text.
+		log.Printf("runlog: best-effort append failed: kind=%s record=%s failures_of_kind=%d: payload not encodable", kind, recordType, n)
+		return
+	}
+	log.Printf("runlog: best-effort append failed: kind=%s record=%s failures_of_kind=%d: %v", kind, recordType, n, err)
+}
+
+// Failures reports how many Note appends failed with the given error kind.
+func (l *Log) Failures(kind string) int {
+	l.failMu.Lock()
+	defer l.failMu.Unlock()
+	return l.failures[kind]
+}
+
+// logWorthy is true for 1, 10, 100, ...
+func logWorthy(n int) bool {
+	for n >= 10 && n%10 == 0 {
+		n /= 10
+	}
+	return n == 1
 }
 
 // rollback cuts a failed append back to the previous size, so its bytes

@@ -151,7 +151,7 @@ func (m *Manager) resetLocked(ctx context.Context, s *Session, reason string) er
 	go m.pump(s, h, gen)
 
 	if m.log != nil {
-		_ = m.log.Append("session_reset", map[string]any{
+		m.log.Note("session_reset", map[string]any{
 			"session":           s.ID,
 			"reason":            reason,
 			"pre_pressure":      prePressure.Fraction,
@@ -328,7 +328,7 @@ func (m *Manager) replaceProcess(ctx context.Context, s *Session, reason string,
 	}
 	go m.pump(s, h, gen)
 	if m.log != nil {
-		_ = m.log.Append("session_recover", map[string]any{"session": s.ID, "reason": reason, "generation": gen, "ts": now})
+		m.log.Note("session_recover", map[string]any{"session": s.ID, "reason": reason, "generation": gen, "ts": now})
 	}
 	return nil
 }
@@ -373,7 +373,9 @@ func (m *Manager) reclaimIdle(ctx context.Context, s *Session) {
 	}
 	commit := ""
 	if m.GitAutoCommit && s.ws != nil {
-		if sha, cerr := s.ws.AutoCommit("checkpoint (idle reclaim)"); cerr == nil {
+		if sha, cerr := s.ws.AutoCommit("checkpoint (idle reclaim)"); cerr != nil {
+			log.Printf("session %s: idle checkpoint autocommit failed: %v", s.ID, cerr)
+		} else {
 			commit = sha
 		}
 	}
@@ -389,7 +391,7 @@ func (m *Manager) reclaimIdle(ctx context.Context, s *Session) {
 	s.mu.Unlock()
 
 	if m.log != nil {
-		_ = m.log.Append("session_reclaim", map[string]any{
+		m.log.Note("session_reclaim", map[string]any{
 			"session":           s.ID,
 			"reason":            "idle",
 			"flush_skipped":     flushSkipped,

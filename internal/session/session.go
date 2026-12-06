@@ -340,7 +340,7 @@ func (m *Manager) CreateInLane(ctx context.Context, lane Lane, workspaceName, cw
 	m.mu.Unlock()
 
 	if m.log != nil {
-		_ = m.log.Append("session_create", map[string]string{"id": id, "harness": s.Harness, "title": title, "workspace": s.Workspace})
+		m.log.Note("session_create", map[string]string{"id": id, "harness": s.Harness, "title": title, "workspace": s.Workspace})
 	}
 	// Pump the adapter's per-session events onto the shared bus + run-log. The
 	// handle is passed explicitly so a reset can start a fresh pump for the new
@@ -389,7 +389,7 @@ func (m *Manager) pump(s *Session, h harness.Handle, gen uint64) {
 		s.mu.Unlock()
 		m.bus.Publish(e)
 		if m.log != nil {
-			_ = m.log.Append("event", e)
+			m.log.Note("event", e)
 		}
 	}
 }
@@ -585,7 +585,7 @@ func (m *Manager) Interrupt(id string) error {
 		return fmt.Errorf("session %s not found", id)
 	}
 	if m.log != nil {
-		_ = m.log.Append("interrupt", map[string]string{"session": id})
+		m.log.Note("interrupt", map[string]string{"session": id})
 	}
 	s.mu.Lock()
 	handle := s.handle
@@ -608,7 +608,7 @@ func (m *Manager) Teardown(id string) error {
 	delete(m.sessions, id)
 	m.mu.Unlock()
 	if m.log != nil {
-		_ = m.log.Append("session_teardown", map[string]string{"session": id})
+		m.log.Note("session_teardown", map[string]string{"session": id})
 	}
 	return err
 }
@@ -1052,7 +1052,7 @@ func (m *Manager) routeInbound(ctx context.Context, ch channel.Adapter, in chann
 	// them when no turn record was written.
 	ref := newID()
 	if m.log != nil {
-		_ = m.log.Append("inbound", inboundRecord{InboundMsg: in, Rec: recTurn, Ref: ref})
+		m.log.Note("inbound", inboundRecord{InboundMsg: in, Rec: recTurn, Ref: ref})
 	}
 
 	// Silence is never an outcome. Every error exit below leaves the user with
@@ -1083,7 +1083,7 @@ func (m *Manager) routeInbound(ctx context.Context, ch channel.Adapter, in chann
 					reacted = false
 				}
 			} else if m.log != nil {
-				_ = m.log.Append("outbound", map[string]string{
+				m.log.Note("outbound", map[string]string{
 					"session": sessionID, "chat": in.UserID, "text": text, "kind": "failure-notice", "rec": recTurn, "ref": ref,
 				})
 			}
@@ -1249,7 +1249,7 @@ func (m *Manager) deliverReply(ctx context.Context, ch channel.Adapter, in chann
 		}
 		*replied = true
 		if m.log != nil {
-			_ = m.log.Append("outbound", map[string]string{
+			m.log.Note("outbound", map[string]string{
 				"session": sessionID, "chat": in.UserID, "msg_id": rcpt.ID, "text": text, "rec": recTurn, "ref": ref,
 			})
 		}
