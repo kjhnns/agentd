@@ -33,11 +33,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/eventbus"
 	"github.com/kjhnns/agentd/internal/harness"
+	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
 // Failure classes of a one-shot turn. A caller maps them to its own wording.
@@ -358,16 +358,13 @@ func (a *Adapter) Run(ctx context.Context, t Turn) (*Result, error) {
 	// "--print=" must be last: agy takes the next argument as the prompt
 	// otherwise. The prompt itself goes over stdin, never argv.
 	args = append(args, "--print=")
-	cmd := exec.CommandContext(runCtx, a.Bin, args...)
+	cmd := procgroup.CommandContext(runCtx, a.Bin, args...)
 	cmd.Dir = work
 	if cwd != "" {
 		cmd.Dir = cwd // the account workspace: tree/ and work/ inside it
 	}
 	cmd.Env = childEnv(home, filepath.Join(dir, "tmp"), a.APIKey)
 	cmd.Stdin = strings.NewReader(string(msg) + "\n")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
 	var stderr tailBuffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()

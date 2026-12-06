@@ -35,11 +35,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/harness"
 	ag "github.com/kjhnns/agentd/internal/harness/antigravity"
+	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
 // Disabled is the feature list fueld disables for its direct Codex call
@@ -231,13 +231,10 @@ func (a *Adapter) Run(ctx context.Context, t ag.Turn) (*ag.Result, error) {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, a.Bin, args...)
+	cmd := procgroup.CommandContext(runCtx, a.Bin, args...)
 	cmd.Dir = cwd
 	cmd.Env = childEnv(home, tmp, a.CodexHome)
 	cmd.Stdin = strings.NewReader(prompt(t, tree, t.Files))
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
 	var stderr tailBuffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()

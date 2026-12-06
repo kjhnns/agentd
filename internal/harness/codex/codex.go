@@ -10,11 +10,11 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/kjhnns/agentd/internal/eventbus"
 	"github.com/kjhnns/agentd/internal/harness"
+	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
 type Adapter struct{ bin string }
@@ -194,14 +194,11 @@ func (a *Adapter) Send(ctx context.Context, opaque harness.Handle, in harness.In
 			}
 		}
 	}()
-	cmd := exec.CommandContext(runCtx, a.bin, buildArgs(h.cfg, thread)...)
+	cmd := procgroup.CommandContext(runCtx, a.bin, buildArgs(h.cfg, thread)...)
 	cmd.Dir = h.cfg.Cwd
 	// The model and its tools get an allow-listed environment, not agentd's.
 	cmd.Env = harness.CodexChildEnv()
 	cmd.Stdin = strings.NewReader(in.Text)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
 	var stderr tailBuffer
 	cmd.Stderr = &stderr
 	stdout, e := cmd.StdoutPipe()

@@ -22,15 +22,14 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/kjhnns/agentd/internal/harness"
+	"github.com/kjhnns/agentd/internal/procgroup"
 )
 
 const (
@@ -200,7 +199,7 @@ func ClaudeRelay(bin, guard, model string) Relay {
 		prompt := "You are a message relay. Read nothing else. Call SendMessage exactly once with to = " + to +
 			" and as message the text between the markers, word for word, without the markers. Then answer SENT, or FAILED and the error.\n\n" +
 			"BEGIN-RELAYED-TEXT\n" + msg + "\nEND-RELAYED-TEXT"
-		cmd := exec.CommandContext(ctx, bin, "-p", "--model", model, "--max-turns", "3",
+		cmd := procgroup.CommandContext(ctx, bin, "-p", "--model", model, "--max-turns", "3",
 			"--tools", "SendMessage", "--allowedTools", "SendMessage",
 			"--strict-mcp-config", "--setting-sources", "user", "--settings", string(hook),
 			"--no-session-persistence", prompt)
@@ -209,10 +208,8 @@ func ClaudeRelay(bin, guard, model string) Relay {
 		// variables (later entries win, so the relay values cannot be shadowed).
 		cmd.Env = append(harness.ClaudeChildEnv(), "SESSION_FEED=off",
 			"AGENTD_RELAY_TO="+to, "AGENTD_RELAY_MSG_FILE="+msgFile, "AGENTD_RELAY_STATE="+filepath.Join(dir, "sent"))
-		// Its own process group, killed whole on timeout, and a bounded wait
-		// for pipes a stray child might hold.
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		// procgroup: own process group, killed whole on timeout and on exit;
+		// a longer bounded wait for pipes a detached child might hold.
 		cmd.WaitDelay = 5 * time.Second
 		out, err := cmd.CombinedOutput()
 		res := strings.TrimSpace(string(out))
