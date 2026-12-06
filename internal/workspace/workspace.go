@@ -240,13 +240,27 @@ func readSection(path string, budget int) (string, error) {
 	s := strings.TrimSpace(string(data))
 	if filepath.Base(path) == "context.md" {
 		archives, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "context-archive", "*.md"))
-		if truncated || len(archives) > 0 {
-			s += "\n[truncated: older handoffs are in context-archive/]"
-		}
+		s += handoffNote(truncated, len(archives) > 0)
 	} else if truncated {
 		s += "\n[truncated: section exceeds injection budget]"
 	}
 	return s, nil
+}
+
+// handoffNote says where the handoff text that is not injected really is.
+// Only the newest part of context.md is injected. Until the first rotation
+// the older text is still in context.md below the cut; RotateContext moves
+// it to context-archive/.
+func handoffNote(truncated, archived bool) string {
+	switch {
+	case truncated && archived:
+		return "\n[truncated: older handoffs are further down in context.md, the oldest in context-archive/]"
+	case truncated:
+		return "\n[truncated: older handoffs are further down in context.md]"
+	case archived:
+		return "\n[older handoffs are in context-archive/]"
+	}
+	return ""
 }
 
 // sectionBoundary keeps complete lines within the injection budget.

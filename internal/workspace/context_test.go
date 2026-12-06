@@ -29,7 +29,10 @@ func TestRotateContext(t *testing.T) {
 				t.Fatal(err)
 			}
 			after, err := w.ComposeSystemPrompt()
-			if err != nil || before != after {
+			// Same injected text; only the note changes: the older text
+			// moved from context.md to context-archive/.
+			wantAfter := strings.Replace(before, handoffNote(true, false), handoffNote(false, true), 1)
+			if err != nil || wantAfter == before || after != wantAfter {
 				t.Fatalf("injection changed after rotation: %v", err)
 			}
 			cut := sectionBoundary(data, maxSectionBytes)
@@ -141,7 +144,7 @@ func TestStoreHandoffBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			handoff := strings.Split(prompt, "## Current handoff (context.md)\n\n")[1]
-			want := strings.TrimSpace(string(data[:budget])) + "\n[truncated: older handoffs are in context-archive/]\n"
+			want := strings.TrimSpace(string(data[:budget])) + "\n[truncated: older handoffs are further down in context.md]\n"
 			if handoff != want {
 				t.Fatalf("handoff content differs from %d-byte prefix", budget)
 			}
@@ -187,5 +190,56 @@ func TestHandoffOptionRange(t *testing.T) {
 		if w.handoffBudget() != want {
 			t.Fatalf("WithHandoffKiB(%d): %d, want %d", kib, w.handoffBudget(), want)
 		}
+	}
+}
+
+// The handoff note names where the text that is not injected really is:
+// context.md before the first rotation, context-archive/ after it.
+func TestHandoffNoteBeforeAndAfterRotation(t *testing.T) {
+	w, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := w.handoffBudget()
+	note := func() string {
+		t.Helper()
+		got, err := readSection(w.ContextMD(), budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := strings.LastIndex(got, "\n[")
+		if i < 0 {
+			return ""
+		}
+		return got[i+1:]
+	}
+	small := []byte("newest handoff\n")
+	if err := os.WriteFile(w.ContextMD(), small, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := note(); got != "" {
+		t.Fatalf("small file, no archive: note %q", got)
+	}
+	big := bytes.Repeat([]byte("handoff line\n"), 3*budget/13)
+	if err := os.WriteFile(w.ContextMD(), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := note(); got != "[truncated: older handoffs are further down in context.md]" {
+		t.Fatalf("before the first rotation: %q", got)
+	}
+	if strings.Contains(note(), "context-archive") {
+		t.Fatal("points to context-archive/ before it exists")
+	}
+	if err := w.RotateContext(); err != nil {
+		t.Fatal(err)
+	}
+	if got := note(); got != "[older handoffs are in context-archive/]" {
+		t.Fatalf("after rotation, within budget: %q", got)
+	}
+	if err := os.WriteFile(w.ContextMD(), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := note(); got != "[truncated: older handoffs are further down in context.md, the oldest in context-archive/]" {
+		t.Fatalf("after rotation, over budget again: %q", got)
 	}
 }
