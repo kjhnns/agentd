@@ -6,14 +6,16 @@
 // the group id is a free number, and kill(-pgid) can hit an unrelated group.
 //
 // The fix: a process id, and so the group id of the group it leads, cannot be
-// reused while the leader is a zombie. Wait first waits for the leader to
-// exit WITHOUT reaping it (waitid WNOWAIT), marks it exited under a lock,
-// kills what is left of its group, and only then reaps. Cancel takes the same
-// lock and signals the group only while the leader is not marked exited, so
-// every group kill happens while the leader is alive or a zombie.
+// reused while the leader is a zombie. Right after Start, a watcher waits for
+// the leader to exit WITHOUT reaping it (waitid WNOWAIT), marks it exited
+// under a lock and kills what is left of its group (for example a child that
+// still holds stdout, so a reader of StdoutPipe gets EOF). Wait reaps only
+// after the watcher is done. Cancel takes the same lock and signals the group
+// only while the leader is not marked exited, so every group kill happens
+// while the leader is alive or a zombie.
 //
-// Use Cmd like exec.Cmd, but always through its own Wait, Run, Output or
-// CombinedOutput (never c.Cmd.Wait or c.Process.Wait).
+// Use Cmd like exec.Cmd, but always through its own Start, Wait, Run, Output
+// or CombinedOutput (never c.Cmd.Start, c.Cmd.Wait or c.Process.Wait).
 package procgroup
 
 import (
@@ -35,7 +37,8 @@ const DefaultWaitDelay = 2 * time.Second
 type Cmd struct {
 	*exec.Cmd
 	mu     sync.Mutex
-	exited bool // the leader exited; it may already be reaped
+	exited bool          // the leader exited; it may already be reaped
+	held   chan struct{} // closed when the exit watcher is done
 }
 
 // CommandContext is exec.CommandContext with the child in its own process
@@ -48,11 +51,24 @@ func CommandContext(ctx context.Context, name string, args ...string) *Cmd {
 	return c
 }
 
-// Wait waits for the leader to exit, kills the rest of its group, then reaps
-// the leader and returns what exec.Cmd.Wait returns.
-func (c *Cmd) Wait() error {
-	if c.Process != nil && c.ProcessState == nil {
+// Start starts the command and the exit watcher.
+func (c *Cmd) Start() error {
+	if err := c.Cmd.Start(); err != nil {
+		return err
+	}
+	c.held = make(chan struct{})
+	go func() {
+		defer close(c.held)
 		c.holdExit()
+	}()
+	return nil
+}
+
+// Wait waits for the exit watcher (the leader exited, its group is killed),
+// then reaps the leader and returns what exec.Cmd.Wait returns.
+func (c *Cmd) Wait() error {
+	if c.held != nil {
+		<-c.held
 	}
 	return c.Cmd.Wait()
 }
@@ -65,15 +81,24 @@ func (c *Cmd) Run() error {
 	return c.Wait()
 }
 
-// Output runs the command and returns its stdout.
+// Output runs the command and returns its stdout. Like exec.Cmd.Output, an
+// *exec.ExitError carries the stderr output when Stderr was not set.
 func (c *Cmd) Output() ([]byte, error) {
 	if c.Stdout != nil {
 		return nil, errors.New("exec: Stdout already set")
 	}
-	var b bytes.Buffer
-	c.Stdout = &b
+	var out, stderr bytes.Buffer
+	c.Stdout = &out
+	capture := c.Stderr == nil
+	if capture {
+		c.Stderr = &stderr
+	}
 	err := c.Run()
-	return b.Bytes(), err
+	var ee *exec.ExitError
+	if capture && errors.As(err, &ee) {
+		ee.Stderr = stderr.Bytes()
+	}
+	return out.Bytes(), err
 }
 
 // CombinedOutput runs the command and returns stdout and stderr together.

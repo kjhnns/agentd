@@ -3,11 +3,13 @@ package procgroup
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -79,6 +81,116 @@ func TestCancelRacingExitNeverSignalsAfterReap(t *testing.T) {
 	if afterReap() != 0 {
 		t.Fatalf("%d of %d group kills ran after the leader was reaped", afterReap(), calls())
 	}
+}
+
+// TestCancelHookAfterReapIsNoop forces the dangerous order: exec's Cancel
+// hook runs only after Wait reaped the leader. The hook must then send no
+// signal (deterministic version of the race test above).
+func TestCancelHookAfterReapIsNoop(t *testing.T) {
+	calls, afterReap := watchKills(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := CommandContext(ctx, "true")
+	var hookErr error
+	orig := c.Cancel
+	c.Cancel = func() error {
+		for ppid(c.Process.Pid) == os.Getpid() { // until Wait reaped the leader
+			time.Sleep(time.Millisecond)
+		}
+		n := calls()
+		hookErr = orig()
+		if calls() != n {
+			t.Error("the Cancel hook signalled the group after the reap")
+		}
+		return hookErr
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	cancel()
+	if err := c.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if !errors.Is(hookErr, os.ErrProcessDone) {
+		t.Fatalf("Cancel hook after the reap = %v, want os.ErrProcessDone", hookErr)
+	}
+	if afterReap() != 0 {
+		t.Fatalf("%d group kills ran after the leader was reaped", afterReap())
+	}
+}
+
+// TestReapWaitsForInFlightKill: while the Cancel hook is inside a group kill,
+// the leader stays an unreaped zombie and Wait does not return.
+func TestReapWaitsForInFlightKill(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var n atomic.Int32
+	orig := killGroup
+	killGroup = func(pid int) error {
+		err := orig(pid)
+		if n.Add(1) == 1 { // only the first call (the Cancel hook) blocks
+			close(entered)
+			<-release
+		}
+		return err
+	}
+	t.Cleanup(func() { killGroup = orig })
+	ctx, cancel := context.WithCancel(context.Background())
+	c := CommandContext(ctx, "sleep", "30")
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pid := c.Process.Pid
+	done := make(chan error, 1)
+	go func() { done <- c.Wait() }()
+	cancel()
+	<-entered // SIGKILL sent, the hook still holds the lock
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Wait returned (%v) while a group kill was in flight", err)
+	default:
+	}
+	if ppid(pid) != os.Getpid() || state(pid) != 'Z' {
+		t.Fatalf("leader %d is not our unreaped zombie during the kill (state %q)", pid, state(pid))
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Wait did not return after the kill finished")
+	}
+	if ppid(pid) == os.Getpid() {
+		t.Fatalf("leader %d not reaped after Wait", pid)
+	}
+}
+
+// TestStdoutReaderGetsEOFWhenLeaderExits: the callers read StdoutPipe to EOF
+// before Wait. A child that keeps stdout open after the leader exited is
+// killed by the exit watcher, so the reader is not stuck until a deadline.
+func TestStdoutReaderGetsEOFWhenLeaderExits(t *testing.T) {
+	pidFile := t.TempDir() + "/pid"
+	c := CommandContext(context.Background(), "sh", "-c", "sleep 300 & echo $! > "+pidFile+"; echo hi")
+	stdout, err := c.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan []byte, 1)
+	go func() { b, _ := io.ReadAll(stdout); read <- b }()
+	select {
+	case b := <-read:
+		if strings.TrimSpace(string(b)) != "hi" {
+			t.Errorf("stdout = %q", b)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stdout reader blocked: the pipe holder was not killed when the leader exited")
+	}
+	if err := c.Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	waitGone(t, pidFile)
 }
 
 // TestCancelKillsWholeGroup: a timeout kills the leader and its child.

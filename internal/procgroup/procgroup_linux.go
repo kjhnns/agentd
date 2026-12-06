@@ -20,7 +20,8 @@ func (c *Cmd) cancel() error {
 }
 
 // holdExit blocks until the leader exits and leaves it unreaped (waitid
-// WNOWAIT), so its pid and group id stay pinned. It then marks the leader
+// WNOWAIT), so its pid and group id stay pinned. The exit watcher started by
+// Start runs it; Wait reaps only after it returned. It then marks the leader
 // exited and kills what is left of the group (a child that holds a pipe, a
 // hook's background job). If waitid fails, nothing is pinned: the leader is
 // only marked exited, no signal is sent.
