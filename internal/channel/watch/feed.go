@@ -61,6 +61,12 @@ const (
 	feedTextCap         = 280
 	feedTitleCap        = 100
 	feedMaxEventLen     = 64 << 10
+	// feedLoopGrace: how long after its planned wake a looping session may
+	// stay quiet before the feed calls the loop over (a wake that never came,
+	// or an iteration that runs long without a hook event).
+	feedLoopGrace   = 10 * time.Minute
+	feedLoopMinWake = 60 * time.Second
+	feedLoopMaxWake = time.Hour
 )
 
 // FeedSession is one row of the feed.
@@ -99,6 +105,17 @@ type FeedSession struct {
 	// "failed: ...", and when.
 	ReplyStatus string    `json:"reply_status,omitempty"`
 	ReplyAt     time.Time `json:"reply_at,omitempty"`
+	// A /loop session (ScheduleWakeup): between two iterations it is idle
+	// but not done. Looping is true while it sleeps until its next wake
+	// (a new turn clears it); LoopWake is when that wake is planned. The
+	// hook clocks LoopSetTS, LastStopTS and PrevStopTS tell whether a wake
+	// was set by the turn a stop ends, also when the hook children deliver
+	// the two events out of order.
+	Looping    bool      `json:"looping,omitempty"`
+	LoopWake   time.Time `json:"loop_wake,omitempty"`
+	LoopSetTS  int64     `json:"loop_set_ts,omitempty"`
+	LastStopTS int64     `json:"last_stop_ts,omitempty"`
+	PrevStopTS int64     `json:"prev_stop_ts,omitempty"`
 	// pendingNote: a needs_input or done transition happened before the
 	// scanner confirmed the session; Observe sends it at confirmation.
 	// In memory only.
@@ -113,7 +130,7 @@ type feedFile struct {
 
 // FeedEvent is what the hook posts. Fields are the hook's own input, trimmed.
 type FeedEvent struct {
-	Event       string `json:"event"` // start | prompt | activity | permission | stop | end
+	Event       string `json:"event"` // start | prompt | activity | permission | stop | end | loop
 	SessionID   string `json:"session_id"`
 	Host        string `json:"host"`
 	Cwd         string `json:"cwd"`
@@ -122,6 +139,10 @@ type FeedEvent struct {
 	Message     string `json:"message,omitempty"`      // permission: the notification text
 	LastMessage string `json:"last_message,omitempty"` // stop: the final reply
 	TS          int64  `json:"ts,omitempty"`           // hook clock, ns; orders events of one session
+	// loop: the ScheduleWakeup call of a /loop session. WakeIn is its delay
+	// in seconds; LoopStop is its stop flag (the loop ends).
+	WakeIn   int  `json:"wake_in,omitempty"`
+	LoopStop bool `json:"loop_stop,omitempty"`
 }
 
 // Feed is the store.
@@ -201,7 +222,72 @@ func OpenFeed(path string) (*Feed, error) {
 // feed serves requests.
 func (f *Feed) OnTransition(fn func(FeedSession)) { f.notify = fn }
 
-var feedEvents = map[string]bool{"start": true, "prompt": true, "activity": true, "permission": true, "stop": true, "end": true}
+var feedEvents = map[string]bool{"start": true, "prompt": true, "activity": true, "permission": true, "stop": true, "end": true, "loop": true}
+
+// loopActivity is the status line of a session that sleeps between two
+// iterations of a /loop. Box local time: the app shows it as it is.
+func loopActivity(wake time.Time) string {
+	return "Looping, next run " + wake.In(time.Local).Format("15:04")
+}
+
+// loopPending reports whether a wake set after the stop at afterTS is still
+// ahead (or inside its grace).
+func (r *FeedSession) loopPending(afterTS int64, now time.Time) bool {
+	return !r.LoopWake.IsZero() && r.LoopSetTS > afterTS && now.Before(r.LoopWake.Add(feedLoopGrace))
+}
+
+// loopExpired: a sleeping loop whose wake (plus grace) has passed.
+func (r *FeedSession) loopExpired(now time.Time) bool {
+	return r.Looping && r.State == FeedWorking && !now.Before(r.LoopWake.Add(feedLoopGrace))
+}
+
+// clearLoop ends the loop. LoopSetTS stays: it orders later loop events.
+func (r *FeedSession) clearLoop() {
+	r.Looping, r.LoopWake = false, time.Time{}
+}
+
+// sleepLoop shows a stopped turn as a loop waiting for its next wake.
+func (r *FeedSession) sleepLoop() {
+	r.State, r.Need = FeedWorking, ""
+	r.Looping, r.Activity = true, loopActivity(r.LoopWake)
+	r.Hidden = false
+}
+
+// applyLoopLocked folds a ScheduleWakeup event in by its own clock, never by
+// LastTS: a newer activity or stop that arrived first must not drop it. It
+// reports whether the row changed.
+func (f *Feed) applyLoopLocked(r *FeedSession, ev FeedEvent, now time.Time) bool {
+	ts := ev.TS
+	if ts == 0 {
+		ts = now.UnixNano()
+	}
+	if ts <= r.LoopSetTS {
+		return false // an older loop event than the one applied
+	}
+	r.LoopSetTS = ts
+	if ev.LoopStop {
+		r.clearLoop()
+		return true // LoopSetTS moved: persist it, so a replayed older wake stays out
+	}
+	d := time.Duration(ev.WakeIn) * time.Second
+	if d < feedLoopMinWake {
+		d = feedLoopMinWake
+	}
+	if d > feedLoopMaxWake {
+		d = feedLoopMaxWake
+	}
+	r.LoopWake = now.Add(d)
+	// Late: the stop of the turn that set this wake is already applied and
+	// nothing newer happened since. That stop made the row done (and may
+	// have sent its notice); it is a sleeping loop.
+	if r.LastStopTS > ts && ts > r.PrevStopTS && r.LastTS == r.LastStopTS &&
+		(r.State == FeedDone || r.State == FeedNeeds && r.Need == NeedQuestion) {
+		r.sleepLoop()
+		r.Unread = false
+		r.pendingNote = false // the held "done" notice is void
+	}
+	return true
+}
 
 // Apply folds one hook event into the feed.
 func (f *Feed) Apply(ev FeedEvent) error {
@@ -214,6 +300,19 @@ func (f *Feed) Apply(ev FeedEvent) error {
 	f.mu.Lock()
 	now := f.now()
 	r := f.rows[ev.SessionID]
+	if r != nil && ev.Event == "loop" {
+		if !f.applyLoopLocked(r, ev, now) || !f.counted(r) {
+			f.mu.Unlock()
+			return nil
+		}
+		f.seq++
+		r.Seq = f.seq
+		r.UpdatedAt = now
+		err := f.saveLocked()
+		f.wakeLocked()
+		f.mu.Unlock()
+		return err
+	}
 	if r != nil && ev.TS != 0 && ev.TS <= r.LastTS {
 		// Late: a newer event of this session is already applied. A late
 		// first prompt still gives the row its title (else it stays hidden).
@@ -275,7 +374,12 @@ func (f *Feed) Apply(ev FeedEvent) error {
 		r.State, r.Need, r.Detail, r.Activity = FeedWorking, "", "", ""
 		r.TurnStartedAt = now
 		r.Hidden = false
+		r.Looping = false // a new turn: the loop is awake
 	case "activity":
+		if r.Looping {
+			r.Looping = false // the wake came without a prompt event
+			r.TurnStartedAt = now
+		}
 		if r.State != FeedWorking {
 			// A turn without a prompt (a background task reported back).
 			r.State, r.Need, r.Detail = FeedWorking, "", ""
@@ -289,14 +393,34 @@ func (f *Feed) Apply(ev FeedEvent) error {
 		r.Hidden = false
 	case "stop":
 		r.Activity = ""
+		stopTS := ev.TS
+		if stopTS == 0 {
+			stopTS = now.UnixNano()
+		}
+		looping := r.loopPending(r.LastStopTS, now)
+		r.PrevStopTS, r.LastStopTS = r.LastStopTS, stopTS
+		if looping {
+			// An iteration of a /loop ended and the next wake is set: the
+			// session is not done and asks nothing (a loop goes on by
+			// itself), so no notice and no "done" count between wakes.
+			r.Detail = leadLine(ev.LastMessage)
+			r.sleepLoop()
+			break
+		}
+		r.clearLoop()
 		if q := trailingQuestion(ev.LastMessage); q != "" {
 			r.State, r.Need, r.Detail = FeedNeeds, NeedQuestion, q
 		} else {
 			r.State, r.Need, r.Detail = FeedDone, "", leadLine(ev.LastMessage)
 		}
 		r.Hidden = false
+	case "loop":
+		// The first event of a row we never saw. The turn goes on; its
+		// stop decides.
+		f.applyLoopLocked(r, ev, now)
 	case "end":
 		r.State, r.Need, r.Activity = FeedEnded, "", ""
+		r.clearLoop()
 	}
 	transition := (r.State == FeedNeeds || r.State == FeedDone) && ev.Event != "start" &&
 		(before != r.State || ev.Event == "permission" || ev.Event == "stop")
@@ -372,7 +496,7 @@ func (f *Feed) Snapshot() ([]FeedSession, int64) {
 			continue // a session that never got a prompt, or not an rc session
 		}
 		c := *r
-		c.Quiet = c.State == FeedWorking && c.Background == 0 && now.Sub(c.UpdatedAt) > feedQuietAfter
+		c.Quiet = c.State == FeedWorking && c.Background == 0 && !c.Looping && now.Sub(c.UpdatedAt) > feedQuietAfter
 		out = append(out, c)
 	}
 	rank := map[string]int{FeedNeeds: 0, FeedWorking: 1, FeedDone: 2, FeedEnded: 3}

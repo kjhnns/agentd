@@ -105,10 +105,26 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 		fresh := r.LastTS == 0 || o.StatusAt.UnixNano() > r.LastTS
 		switch {
 		case o.Busy && fresh:
+			if r.Looping {
+				// The wake came: a new turn of the loop runs.
+				r.Looping, r.Activity = false, ""
+				r.TurnStartedAt = now
+			}
 			if r.State != FeedWorking && !(r.State == FeedNeeds && r.Need == NeedApprove) {
 				r.State, r.Need, r.Detail = FeedWorking, "", ""
 				r.TurnStartedAt = now
 			}
+		case r.loopExpired(now):
+			// A sleeping loop whose wake (plus grace) passed with no new
+			// turn: the loop stopped without saying so. Done, with one
+			// notice. A background shell that still runs turns the row back
+			// to working on the next scan, as for any finished turn. (A
+			// stale busy status says nothing new and does not block this.)
+			r.clearLoop()
+			r.State, r.Activity = FeedDone, ""
+			r.Unread = true
+			r.pendingNote = false
+			notes = append(notes, *r)
 		case o.Background > 0:
 			// Only a row the shell alone keeps working gets the marker; an
 			// active turn keeps its own activity (and its hook freshness).
@@ -118,6 +134,9 @@ func (f *Feed) Observe(live []SessionObs, complete bool) {
 			}
 		case o.Busy:
 			// A stale busy with no background work: nothing new to say.
+		case r.Looping && r.State == FeedWorking:
+			// Idle between two iterations of a /loop, wake still ahead:
+			// working.
 		default:
 			// Idle. A working row ends when the CLI says so after the last
 			// hook event, or when it was working only because of a
